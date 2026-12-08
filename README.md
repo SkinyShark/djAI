@@ -1,3 +1,9 @@
+<!-- namesake-heads-up -->
+> [!NOTE]
+> **Want your goggles' video on a PC / in OBS?** There's a separate, unrelated project with the same name for that: **[LeZed97/OpenG3](https://github.com/LeZed97/OpenG3)** — a DJI Goggles 3 desktop suite for mirroring and live-broadcasting goggle content to a PC and OBS. Different project, same name.
+
+---
+
 # OpenDJI-Analog
 
 > **Fork Notice:** This repository ([`codeberg.org/yi5/OpenDJI-Analog`](https://codeberg.org/yi5/OpenDJI-Analog)) is an open-source fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (MIT-licensed). All original upstream research, Sparrow2 die bringup, DUML/root tooling, and `odji-mods` framework credit belongs to [LAP87](https://github.com/LAP87/OpenDJI). This fork builds on upstream `OpenDJI` with Goggles 3 `v8.0` real-time 37–45 FPS analog FPV, native `Status -> Switch Aircraft -> Analog FPV` integration, the redesigned 2-tab glassmorphic Quick HUD, `/vendor/odji` boot persistence, and a cross-platform one-click installer with 4-tier recovery.
