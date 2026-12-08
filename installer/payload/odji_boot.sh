@@ -98,7 +98,13 @@ export EXTERNAL_STORAGE=/sdcard
 export ASEC_MOUNTPOINT=/mnt/asec
 export DOWNLOAD_CACHE=/data/cache
 
-LD_PRELOAD="$VENDOR_DIR/mods/mod_display_hook.so:$VENDOR_DIR/libodji_loader.so" \
+# NOTE: mod_display_hook.so is intentionally NOT preloaded. It triggers a
+# SIGSEGV in the stock McTutorial first-run state machine (runStateMachine,
+# fault addr 0x7c) when the modded UI launches at boot, crash-looping back to
+# the stock UI via the watchdog. Dropping it from LD_PRELOAD lets the modded UI
+# boot cleanly (analog RF + menu verified on G3). Re-add once display_hook.c's
+# null-surface bug during first-run is fixed.
+LD_PRELOAD="$VENDOR_DIR/libodji_loader.so" \
 ODJI_MODS_DIR="$VENDOR_DIR/mods" \
 ODJI_STATE_DIR="$STATE_DIR" \
 /system/bin/dji_glasses -g -f >"$STATE_DIR/ui.log" 2>&1 </dev/null &
