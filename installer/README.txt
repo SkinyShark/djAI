@@ -9,12 +9,29 @@ BEFORE YOU START (Firmware Requirement):
     intentionally includes ZERO proprietary DJI firmware images.)
   - The installer verifies firmware compatibility both before rooting (DUML)
     and over ADB, and aborts safely on mismatch.
-  - Note on SELinux: Android 9 SELinux Enforcing blocks u:r:su:s0 from writing
-    vendor_file even after /vendor is remounted rw. The installer runs a safe
-    pre-flight write test first and immediately remounts /vendor ro if denied.
-    Before permanent /vendor install/reinstall/uninstall on a fresh boot, put
-    the goggles into SELinux Permissive mode (e.g. with toolya):
-      adb kill-server && toolya selinux permissive --yes && adb start-server
+  - Note on SELinux (how the /vendor write actually works): Android 9 Enforcing
+    lets u:r:su:s0 remount /vendor rw but a neverallow blocks su from writing
+    vendor_file, and the SELinux enforce node is policy-gated shut even to root su
+    (so `su` itself CANNOT flip to Permissive). The install writes /vendor the
+    simple way — su cp/mkdir/chcon/mv — which only succeeds when SELinux is
+    PERMISSIVE. Permissive is set by toolya (grom-labs) via a /dev/mem devmem write
+    over the goggles' ADB USB interface. Because toolya claims that USB interface
+    directly, the adb server must release it first, so the sequence is:
+        adb kill-server  ->  toolya selinux permissive --yes  ->  adb start-server
+    Permissive is a volatile kernel flag (resets on reboot) but persists for the
+    session, so once set, su can write vendor_file for the rest of that boot.
+
+    The installer does this automatically in its /vendor pre-flight: it enables
+    ADB root, finds su cannot write (Enforcing), runs the kill-server/toolya/
+    start-server sequence above, re-checks, and then installs via su. Requirements:
+      * toolya must be findable: on PATH, or set ODJI_TOOLYA=/path/to/toolya
+        (auto-searched under ~/coding/*/toolya/target/release/toolya and ~/.cargo/bin).
+        Get it from grom-labs (https://toolya.dev) — AGPL-3.0, built separately; this
+        repo intentionally does not vendor its binary.
+      * Close DJI Assistant 2 and any other adb client, so toolya can claim USB.
+    Permissive resets on reboot, so re-run the installer (which re-applies it) after
+    any power cycle. If the goggles are stuck in acm,adb mode with no OTG menu entry
+    (after a prior adb-enable), run `--recover` and physically power-cycle them first.
     For session-only volatile Analog FPV without touching /vendor, use
     ../sdr/odji_analog_start.sh.
 
@@ -22,6 +39,10 @@ PREREQUISITES (one-time on PC/Mac):
   - macOS   : brew install android-platform-tools libusb
   - Linux   : sudo apt install android-tools-adb libusb-1.0-0 python3-venv
   - Windows : Python 3 + Android Platform-Tools (adb.exe) + libusb driver
+  - toolya  : REQUIRED to set SELinux Permissive (see the SELinux note above).
+              Third-party, built separately (grom-labs, https://toolya.dev, AGPL-3.0).
+              Put it on PATH or export ODJI_TOOLYA=/path/to/toolya before running.
+              (pyusb is auto-bootstrapped by install.sh into a local .venv.)
   (The Python package 'pyusb' is auto-installed into .venv on first run.)
 
 ONE-CLICK INSTALLATION:

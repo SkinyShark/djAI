@@ -9,8 +9,11 @@ Features:
      compatibility (01.00.1600); warns safely if a DJI Assistant 2 update is needed.
   3. Automatically enables session ADB Root Shell (DUML 0x1b / 07 / 60..6f)
      and waits for ADB root re-enumeration.
-  4. Runs a pre-flight /vendor write check (immediately remounts ro if SELinux
-     Enforcing denies vendor_file writes from u:r:su:s0).
+  4. Runs a pre-flight /vendor write check and AUTO-SELECTS the writable domain:
+     su can remount /vendor rw but a neverallow blocks su from writing vendor_file,
+     so writes are routed through the dji_services domain (blackbox RCE, the same
+     two-domain path as tools/root/vendor_push.py) with no manual steps. Remounts
+     /vendor back to ro and aborts only if neither domain can write.
   5. Upgrades or freshly installs the complete permanent /vendor/odji v8.0
      Analog FPV stack (zero /system writes, zero proprietary DJI blobs shipped):
        - Full local + on-device backup of stock /vendor/lib64/gps.default.so
@@ -381,6 +384,73 @@ def file_sha256(path: Path) -> str:
 
 # ---- Connection & Root Acquisition ----
 
+def find_toolya() -> str | None:
+    """Locate the toolya binary (grom-labs): sets SELinux Permissive via DUML devmem,
+    which su cannot do (the enforce node is policy-gated). Checked: $ODJI_TOOLYA,
+    PATH, then common dev/cargo locations under $HOME."""
+    env = os.environ.get("ODJI_TOOLYA")
+    if env and os.path.isfile(env) and os.access(env, os.X_OK):
+        return env
+    w = shutil.which("toolya")
+    if w:
+        return w
+    home = Path.home()
+    for pat in (
+        "coding/*/toolya/target/release/toolya",
+        "coding/toolya/target/release/toolya",
+        "*/toolya/target/release/toolya",
+        ".cargo/bin/toolya",
+    ):
+        for p in sorted(home.glob(pat)):
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return None
+
+
+def ensure_selinux_permissive_via_toolya(adb: Adb) -> bool:
+    """Set SELinux Permissive with toolya while the goggles are in acm,adb mode.
+
+    toolya's `selinux` is a /dev/mem devmem write that claims the goggles' ADB USB
+    interface directly — so the adb server must release that interface first
+    (adb kill-server), then be restarted afterwards (adb start-server). This is the
+    working recipe (same as the manual `adb kill-server; toolya selinux permissive
+    --yes; adb start-server`). su cannot flip SELinux itself (the enforce node is
+    policy-gated shut even to root); Permissive is what lets su write vendor_file.
+    Returns True only if toolya reports success. No-op (False) if toolya is absent.
+    """
+    tp = find_toolya()
+    if not tp:
+        info("toolya not found — cannot auto-set SELinux Permissive "
+             "(set $ODJI_TOOLYA=/path/to/toolya, or boot the device Permissive first).")
+        return False
+    info(f"Setting SELinux Permissive via toolya ({tp}) [adb server bounced for USB claim]...")
+    r = None
+    try:
+        subprocess.run([adb.adb_bin, "kill-server"], capture_output=True, timeout=15)
+        time.sleep(1)
+        r = subprocess.run([tp, "selinux", "permissive", "--yes"],
+                           capture_output=True, text=True, timeout=60)
+        for ln in (r.stdout + r.stderr).strip().splitlines()[:8]:
+            print(f"    {ln}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        warn(f"toolya could not run ({e}).")
+    finally:
+        subprocess.run([adb.adb_bin, "start-server"], capture_output=True, timeout=15)
+    # Re-establish the adb connection after the server bounce.
+    for _ in range(15):
+        time.sleep(1)
+        devs = adb.devices()
+        if devs:
+            adb.serial = adb.serial if (adb.serial and adb.serial in devs) else devs[0]
+            if adb.shell("id", check=False, timeout=10).returncode == 0:
+                break
+    if r is not None and r.returncode == 0:
+        ok("toolya reports SELinux set Permissive.")
+        return True
+    warn("toolya did not set SELinux Permissive.")
+    return False
+
+
 def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: bool, assume_yes: bool) -> Adb:
     adb = Adb(adb_bin, serial)
     info("Waiting for DJI Goggles 3 over USB-C / OTG (ADB or standard DJI mode)...")
@@ -558,42 +628,141 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     return {"prod": prod, "dji_ver": dji_ver, "inc": inc}
 
 
-def check_vendor_writable(adb: Adb) -> None:
-    """
-    Pre-flight check that the current ADB shell context can actually write to /vendor
-    before attempting rm/cp/mv. If Android 9 SELinux Enforcing blocks u:r:su:s0 from
-    writing vendor_file, immediately remount /vendor back to ro and abort cleanly!
-    """
-    info("Checking /vendor write permissions (SELinux pre-flight)...")
+def _su_can_write_vendor(adb: Adb) -> tuple[bool, str]:
+    """su: remount rw and try to create+delete a flat probe file in /vendor root."""
     probe = adb.shell(
         "mount -o remount,rw /vendor && "
         "touch /vendor/.odji_rw_probe && rm -f /vendor/.odji_rw_probe",
         check=False,
     )
-    if probe.returncode == 0:
+    return probe.returncode == 0, (probe.stdout + probe.stderr).strip()
+
+
+def _load_rce():
+    """Import the dji_services blackbox-RCE runner from tools/root/vendor_push.py.
+
+    That runner (DUML 0x5d / 0x19 / 0x31) executes commands inside the
+    u:r:dji_services:s0 domain, which — unlike su — is permitted to write
+    vendor_file. Returns the rce_cmd callable, or None if it can't be loaded.
+    """
+    import importlib.util
+    vp = ROOT.parent / "tools" / "root" / "vendor_push.py"
+    if not vp.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("odji_vendor_push", vp)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return getattr(mod, "rce_cmd", None)
+    except Exception:  # noqa: BLE001 - optional dependency; fall back to su path
+        return None
+
+
+def _dji_can_write_vendor(adb: Adb) -> tuple[bool, str]:
+    """dji_services (via blackbox RCE): remount rw as su, then write+verify+rm a
+    flat probe file in /vendor root from the dji_services domain."""
+    if adb._rce is None:
+        return False, "blackbox RCE runner unavailable (tools/root/vendor_push.py or duml transport missing)"
+    adb.shell("mount -o remount,rw /vendor", check=False)
+    rc, out, err = adb._rce("touch /vendor/.odji_rw_probe", serial=adb.serial, timeout=30)
+    if rc != 0:
+        return False, f"dji_services RCE not reachable ({err or out})"
+    seen = adb.shell("[ -e /vendor/.odji_rw_probe ] && echo YES || echo NO", check=False).stdout.strip()
+    adb._rce("rm -f /vendor/.odji_rw_probe", serial=adb.serial, timeout=30)
+    return seen == "YES", "" if seen == "YES" else "dji_services could not create a file in /vendor root"
+
+
+def vendor_write(adb: Adb, body: str, *, keep_ro: bool = True) -> None:
+    """Run a /vendor write script in the domain that can actually write vendor_file.
+
+    su owns `mount -o remount` but a neverallow blocks su from writing vendor_file;
+    dji_services can write vendor_file but can't remount. So: su remounts rw, the
+    file ops run in the domain the pre-flight selected (dji_services via RCE when
+    su can't write), then su remounts ro. Verify the result afterwards with su
+    (su CAN read vendor_file) — the RCE reply only carries a status byte.
+    """
+    adb.shell("mount -o remount,rw /vendor", check=False)
+    try:
+        if getattr(adb, "vendor_via_rce", False):
+            oneline = " && ".join(
+                ln.strip() for ln in body.strip().splitlines()
+                if ln.strip() and ln.strip() != "set -e"
+            )
+            rc, out, err = adb._rce(oneline, serial=adb.serial, timeout=180)
+            if rc != 0:
+                raise RuntimeError(f"dji_services /vendor write failed (rc={rc}): {err}\n{out}")
+        else:
+            adb.shell("set -e\n" + body)
+    finally:
+        if keep_ro:
+            adb.shell("sync; mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+        else:
+            adb.shell("sync", check=False)
+
+
+def check_vendor_writable(adb: Adb) -> None:
+    """
+    Pre-flight: pick the domain that can write vendor_file, with NO manual steps.
+
+    On the Goggles 3 (Android 9) the su cp/mkdir/mv install only works when SELinux
+    is PERMISSIVE: Enforcing has a neverallow on su writing vendor_file, and su can't
+    flip SELinux itself (the enforce node is policy-gated shut even to root). So:
+      1. if su can already write (Permissive), use it;
+      2. else set Permissive with toolya (devmem over the adb USB interface) and retry su;
+      3. else fall back to the dji_services blackbox RCE (adb.vendor_via_rce);
+      4. else abort, restoring /vendor ro.
+    """
+    if not hasattr(adb, "_rce"):
+        adb._rce = _load_rce()
+    adb.vendor_via_rce = False
+
+    info("Checking /vendor write permissions (SELinux pre-flight)...")
+
+    # 1. Does su already have vendor_file write? (true when SELinux is Permissive.)
+    su_ok, su_err = _su_can_write_vendor(adb)
+    if su_ok:
         adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
-        ok("/vendor write pre-flight passed.")
+        ok("/vendor write pre-flight passed (SELinux Permissive — su writes vendor_file).")
         return
 
-    # Always restore read-only mount before aborting!
+    # 2. Enforcing: set SELinux Permissive via toolya (devmem over the adb USB iface),
+    #    then re-probe su. This is the path the original manual install used.
+    info("su cannot write vendor_file (SELinux Enforcing); setting Permissive via toolya...")
+    if ensure_selinux_permissive_via_toolya(adb):
+        su_ok, su_err = _su_can_write_vendor(adb)
+        if su_ok:
+            adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+            ok("/vendor write pre-flight passed (SELinux set Permissive via toolya — su writes).")
+            return
+
+    # 3. Last-resort fallback: write via the dji_services domain (blackbox RCE).
+    info("su still cannot write; trying the dji_services RCE write path as a fallback...")
+    dji_ok, dji_err = _dji_can_write_vendor(adb)
     adb.shell("sync; mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+    if dji_ok:
+        adb.vendor_via_rce = True
+        ok("/vendor write pre-flight passed (two-domain: su remount + dji_services write).")
+        return
+
+    # Neither domain can write — restore ro and abort with the real reason.
     ctx = adb.shell("id -Z 2>/dev/null || id", check=False).stdout.strip()
-    err = (probe.stdout + probe.stderr).strip()
-    rerun_cmd = " ".join(sys.argv)
     raise SystemExit(
-        "ABORT: Current ADB shell cannot write to /vendor (remounted /vendor back to read-only).\n"
-        f"  Context : {ctx}\n"
-        f"  Error   : {err}\n"
-        "  Reason  : On Android 9 with SELinux Enforcing, u:r:su:s0 can remount /vendor rw but\n"
-        "            SELinux policy (neverallow on vendor_file write) blocks su from creating or\n"
-        "            modifying files in /vendor.\n\n"
-        "  How to fix (run these commands, then re-run the installer):\n"
-        "    1. Put the goggles into SELinux Permissive mode (e.g. via toolya):\n"
-        "         adb kill-server\n"
-        "         toolya selinux permissive --yes\n"
-        "         adb start-server\n"
-        "    2. Re-run the installer:\n"
-        f"         python3 {rerun_cmd}\n\n"
+        "ABORT: /vendor is not writable — SELinux is still Enforcing (remounted back to ro).\n"
+        f"  Context  : {ctx}\n"
+        f"  su write : denied ({su_err or 'neverallow on vendor_file'})\n"
+        "  Reason   : The su cp/mkdir/mv install only works when SELinux is PERMISSIVE. su\n"
+        "             cannot flip SELinux itself (enforce node policy-gated shut even to root).\n"
+        "             Permissive is set by toolya (devmem over the adb USB interface); the\n"
+        "             installer tried that here and su still could not write.\n\n"
+        "  Fix      : ensure toolya is findable and working, then re-run the installer:\n"
+        "             1. Locate toolya (set ODJI_TOOLYA=/path/to/toolya if not on PATH).\n"
+        "             2. Confirm it works manually (goggles in acb,adb/root-adb mode):\n"
+        "                  adb kill-server && toolya selinux permissive --yes && adb start-server\n"
+        "                  adb shell getenforce        # expect: Permissive\n"
+        "             3. Re-run:  ./install.sh --reinstall\n"
+        "             If toolya can't claim USB, close DJI Assistant 2 / other adb clients.\n"
+        "             (Permissive is per-session — it resets on reboot; the installer re-applies\n"
+        "             it each run.)\n\n"
         "  Alternative (no /vendor writes, session-only volatile Analog FPV):\n"
         "    ../sdr/odji_analog_start.sh"
     )
@@ -760,9 +929,12 @@ def run_install(
             check=False,
         )
 
-    stage = "/data/local/tmp/odji_install_stage"
+    # Stage under /data/dji (system_data_file): su can push here AND the
+    # dji_services domain can read it (it cannot read /data/local/tmp shell_data_file),
+    # so the same staging dir works whichever domain performs the /vendor write.
+    stage = "/data/dji/odji_install_stage"
     info("Pushing v8.0 files to temporary staging folder on the goggles...")
-    adb.shell(f"rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes /data/local/tmp/odji_backup")
+    adb.shell(f"mkdir -p /data/dji; rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes /data/local/tmp/odji_backup")
 
     for rel in REQUIRED_PAYLOAD:
         adb.push(PAYLOAD_DIR / rel, f"{stage}/{rel}")
@@ -778,9 +950,10 @@ def run_install(
 
     # Phase 1: Install /vendor/odji/* (WITHOUT touching /vendor/lib64/gps.default.so yet!)
     info("Installing /vendor/odji/ (v8.0 stack + UI mods + boot launcher)...")
-    install_odji_cmd = f"""set -e
-mount -o remount,rw /vendor
-rm -rf /vendor/odji
+    # One command per line (no `\` continuations): vendor_write joins these with
+    # ` && ` when the dji_services RCE performs the write. chcon is `|| true`
+    # because files created by dji_services already inherit the vendor_file label.
+    install_odji_cmd = f"""rm -rf /vendor/odji
 mkdir -p /vendor/odji/mods /vendor/odji/themes
 cp {stage}/s2_ap_hook_g3.bin /vendor/odji/
 cp {stage}/s2_ap_hook.bin /vendor/odji/
@@ -794,17 +967,11 @@ cp {stage}/odji_boot.sh /vendor/odji/
 cp {stage}/uninstall.sh /vendor/odji/
 cp {stage}/gps.default.so.stock /vendor/odji/
 cp {stage}/mods/*.so /vendor/odji/mods/
-cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true
-chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes \
-          /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe \
-          /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
-chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so \
-          /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so
-chcon -R u:object_r:vendor_file:s0 /vendor/odji
-sync
-mount -o remount,ro /vendor 2>/dev/null || true
-"""
-    adb.shell(install_odji_cmd)
+sh -c "cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true"
+chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
+chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so
+sh -c "chcon -R u:object_r:vendor_file:s0 /vendor/odji || true\""""
+    vendor_write(adb, install_odji_cmd, keep_ro=True)
 
     # Verify MD5 of every installed binary in /vendor/odji/
     info("Verifying MD5 checksums of all installed /vendor/odji files...")
@@ -838,15 +1005,13 @@ mount -o remount,ro /vendor 2>/dev/null || true
     if (not already_patched) or force_reinstall:
         info("Installing/repairing surgical 18-byte boot hook in /vendor/lib64/gps.default.so...")
         want_gps_md5 = file_md5(patched_gps)
-        adb.shell(f"""set -e
-mount -o remount,rw /vendor
-cp {stage}/gps.default.so.patched /vendor/lib64/gps.default.so.new
+        # /vendor/lib64 is an existing dir, so a flat-file write there is permitted
+        # for dji_services; vendor_write routes it through the selected domain.
+        vendor_write(adb, f"""cp {stage}/gps.default.so.patched /vendor/lib64/gps.default.so.new
 chmod 644 /vendor/lib64/gps.default.so.new
-chcon u:object_r:vendor_file:s0 /vendor/lib64/gps.default.so.new
+sh -c "chcon u:object_r:vendor_file:s0 /vendor/lib64/gps.default.so.new || true"
 sync
-mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so
-sync
-""")
+mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so""", keep_ro=False)
         got_gps_md5 = adb.shell("md5sum /vendor/lib64/gps.default.so").stdout.strip().split()[0]
         if got_gps_md5 != want_gps_md5:
             raise RuntimeError(f"MD5 mismatch on /vendor/lib64/gps.default.so: {got_gps_md5} != {want_gps_md5}")
@@ -988,8 +1153,10 @@ def run_restore_backup(adb: Adb, explicit_path: str | None, dry_run: bool, assum
         check_vendor_writable(adb)
         stop_existing_analog_safely(adb)
 
-        stage = "/data/local/tmp/odji_restore_stage"
-        adb.shell(f"rm -rf {stage} && mkdir -p {stage}")
+        # Stage under /data/dji so the dji_services domain can read the stock ELF
+        # when it performs the /vendor write (it can't read /data/local/tmp).
+        stage = "/data/dji/odji_restore_stage"
+        adb.shell(f"mkdir -p /data/dji; rm -rf {stage} && mkdir -p {stage}")
         adb.push(candidate, f"{stage}/gps.default.so.stock")
         adb.push(PAYLOAD_DIR / "test_dlopen_gps", f"{stage}/test_dlopen_gps")
         adb.shell(f"chmod 755 {stage}/test_dlopen_gps")
@@ -1004,16 +1171,12 @@ def run_restore_backup(adb: Adb, explicit_path: str | None, dry_run: bool, assum
         ok("Stock ELF check passed (HMI=gps, no boot hook)!")
 
         info("Restoring stock /vendor/lib64/gps.default.so and removing /vendor/odji...")
-        adb.shell(f"""set -e
-mount -o remount,rw /vendor
-cp {stage}/gps.default.so.stock /vendor/lib64/gps.default.so.restore
+        vendor_write(adb, f"""cp {stage}/gps.default.so.stock /vendor/lib64/gps.default.so.restore
 chmod 644 /vendor/lib64/gps.default.so.restore
-chcon u:object_r:vendor_file:s0 /vendor/lib64/gps.default.so.restore
+sh -c "chcon u:object_r:vendor_file:s0 /vendor/lib64/gps.default.so.restore || true"
 sync
 mv -f /vendor/lib64/gps.default.so.restore /vendor/lib64/gps.default.so
-rm -rf /vendor/odji /vendor/lib64/libodji_boot.so
-sync
-""")
+rm -rf /vendor/odji /vendor/lib64/libodji_boot.so""", keep_ro=False)
         got_md5 = adb.shell("md5sum /vendor/lib64/gps.default.so").stdout.strip().split()[0]
         if got_md5 != cand_md5:
             raise RuntimeError(f"MD5 mismatch after restore: {got_md5} != {cand_md5}")
@@ -1052,15 +1215,97 @@ def run_uninstall(adb: Adb, dry_run: bool, assume_yes: bool) -> None:
     run_restore_backup(adb, None, dry_run=False, assume_yes=assume_yes)
 
 
+def _try_software_reboot(adb: Adb) -> bool:
+    """Attempt a software reboot through several paths; return True only if the
+    device actually drops off ADB (i.e. the reboot was NOT blocked by SELinux)."""
+    for cmd in ("reboot", "svc power reboot", "setprop sys.powerctl reboot"):
+        adb.shell(cmd, check=False, timeout=10)
+        time.sleep(3)
+        alive = adb.shell("echo alive", check=False, timeout=5)
+        if alive.returncode != 0 or "alive" not in alive.stdout:
+            return True
+    return False
+
+
+def run_recover(adb: Adb) -> None:
+    """Recover goggles stuck in 'acm,adb' USB mode with no OTG/DUML interfaces.
+
+    Root cause (see logs): the DUML ADB-enable sets sys.usb.config=acm,adb, which
+    drops the DJI OTG/bulk/DUML interfaces — so the dji_services RCE pipe (MI4)
+    disappears AND the goggles' own OTG / Wired Connection menu entry is gone,
+    which in turn blocks the /vendor write path and leaves the user unable to flip
+    USB modes from the UI. On Android 9 Enforcing, u:r:su:s0 cannot set sys.powerctl
+    (reboot) or sys.usb.config, so the only reliable reset is a PHYSICAL power cycle.
+    This makes that power cycle land on a clean 100% stock boot and tells the user
+    exactly what to do. Needs only adb (no DUML/MI4), so it works in the stuck state.
+    """
+    info("OpenDJI recovery: returning the goggles to a clean stock state...")
+
+    # 1. Kill switch: next boot stays 100% stock (the hook loads, reads the flag, exits).
+    adb.shell("mkdir -p /data/local/tmp/odji && touch /data/local/tmp/odji/DISABLED", check=False)
+    ok("Kill switch set (/data/local/tmp/odji/DISABLED) — OpenDJI stays bypassed on next boot.")
+
+    # 2. Revert RF to stock digital, then stop any modded/duplicate dji_glasses and
+    #    bring a single stock UI back up via init.
+    stop_existing_analog_safely(adb)
+    info("Stopping any modded/duplicate dji_glasses and restoring the stock UI...")
+    adb.shell(
+        "touch /data/local/tmp/odji/MANUAL_UI_STOP 2>/dev/null || true; "
+        "setprop dji.glasses_service 0; sleep 1; "
+        "pkill -x dji_glasses 2>/dev/null || true; sleep 1; "
+        "rm -f /data/local/tmp/odji/MANUAL_UI_STOP; "
+        "setprop dji.glasses_service 1",
+        check=False, timeout=25,
+    )
+    ok("Stock UI service restarted (single instance).")
+
+    # 3. Try to restore the stock USB gadget config directly (usually SELinux-blocked).
+    STOCK_USB = "rndis,mass_storage,bulk,acm"  # DJI OTG/DUML interface set
+    before = adb.shell("getprop sys.usb.config", check=False).stdout.strip()
+    info(f"USB gadget config is '{before or '?'}'; trying to restore '{STOCK_USB}'...")
+    adb.shell(f"setprop sys.usb.config {STOCK_USB}", check=False)
+    time.sleep(2)
+    after = adb.shell("getprop sys.usb.config", check=False).stdout.strip()
+    if after == STOCK_USB:
+        ok(f"USB gadget config restored to stock ({after}) — OTG/DUML interfaces should be back!")
+        info("Reconnect USB-C, then verify with: python3 tools/root/vendor_push.py --probe")
+        return
+
+    # 4. Try a software reboot (works only if the firmware lets su set sys.powerctl).
+    info("USB reconfig blocked by SELinux (expected); attempting a software reboot...")
+    if _try_software_reboot(adb):
+        ok("Reboot accepted — the goggles are restarting into stock USB/OTG mode.")
+        return
+
+    # 5. All software paths blocked: a physical power cycle is the only reset.
+    warn("Software reboot AND USB reconfig are both blocked by SELinux Enforcing (u:r:su:s0).")
+    print()
+    print(c("33;1", "  ACTION REQUIRED — physically power-cycle the goggles:"))
+    print("    1. Press the power button once, then press & hold until they power OFF")
+    print("       (or unplug power). Wait ~3 seconds.")
+    print("    2. Power them back on.")
+    print()
+    print("  Why a power cycle: the DUML ADB-enable left USB in 'acm,adb' mode, which")
+    print("  removed the DJI OTG/DUML interfaces. SELinux blocks su from setting")
+    print("  sys.powerctl / sys.usb.config, so only a power cycle resets the USB gadget.")
+    print("  The kill switch is set, so the goggles boot 100% stock and the OTG / Wired")
+    print("  Connection menu entry returns.")
+    print()
+    print("  After the power cycle, reconnect USB-C and verify the RCE pipe is back:")
+    print("    python3 tools/root/vendor_push.py --probe        (expect: blackbox RCE alive)")
+    print("  then re-run the installer with --uninstall or --reinstall.")
+
+
 def run_recovery_menu(adb: Adb, hashes: dict[str, str], dry_run: bool, skip_fw_check: bool, assume_yes: bool) -> None:
     print(c("36;1", "  Maintenance & Recovery Menu:"))
     print("    [1] Uninstall        — Remove completely & restore 100% stock /vendor")
     print("    [2] Reinstall/Repair — Cleanly reinstall v8.0 (repairs files, SELinux, crash guard)")
     print("    [3] Backup Restore   — Emergency stock restore from backup (or 18-byte inverse)")
     print("    [4] Show Status      — Read-only device, firmware & RF status check")
+    print("    [5] Recover          — Unstick USB/OTG mode & restore stock (power-cycle guide)")
     print("    [0] Cancel")
     print()
-    choice = input("  Select [1/2/3/4/0]: ").strip()
+    choice = input("  Select [1/2/3/4/5/0]: ").strip()
     print()
     if choice == "1":
         run_uninstall(adb, dry_run, assume_yes)
@@ -1070,6 +1315,8 @@ def run_recovery_menu(adb: Adb, hashes: dict[str, str], dry_run: bool, skip_fw_c
         run_restore_backup(adb, None, dry_run, assume_yes)
     elif choice == "4":
         run_status(adb)
+    elif choice == "5":
+        run_recover(adb)
     else:
         info("Cancelled — no changes were made.")
 
@@ -1095,8 +1342,11 @@ def main() -> int:
     ap.add_argument("--reinstall", action="store_true", help="Cleanly reinstall / repair v8.0 (files, SELinux, crash guard)")
     ap.add_argument("--restore-backup", nargs="?", const="", default=None, metavar="PATH",
                     help="Emergency restore of stock gps.default.so from backup (or 18-byte inverse)")
-    ap.add_argument("--menu", action="store_true", help="Interactive menu (Uninstall / Reinstall / Backup Restore / Status)")
+    ap.add_argument("--menu", action="store_true", help="Interactive menu (Uninstall / Reinstall / Backup Restore / Status / Recover)")
     ap.add_argument("--status", action="store_true", help="Show current installation and RF status")
+    ap.add_argument("--recover", action="store_true",
+                    help="Unstick goggles left in acm,adb USB mode (no OTG/DUML): set kill switch, "
+                         "stop modded UI, restore stock USB/reboot, else guide a physical power cycle")
     ap.add_argument("--yes", action="store_true", help="Non-interactive mode (no prompts)")
     ap.add_argument("--skip-fw-check", action="store_true", help="Skip firmware version guard (at your own risk)")
     ap.add_argument("--serial", default=None, help="Target a specific ADB serial number")
@@ -1127,6 +1377,9 @@ def main() -> int:
 
     if args.status:
         run_status(adb)
+        return 0
+    if args.recover:
+        run_recover(adb)
         return 0
     if args.menu:
         run_recovery_menu(adb, hashes, args.dry_run, args.skip_fw_check, args.yes)
