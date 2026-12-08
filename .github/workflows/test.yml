@@ -13,10 +13,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: mod control-plane tests
-        run: python3 -m unittest discover -s mods/tests -p 'test_odji_ctl.py' -v
-      - name: sdr host tests
+      - name: mod control-plane & installer tests
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 -m unittest discover -s mods/tests -p 'test_odji_ctl.py' -v
+          python3 installer/installer.py --selftest
+      - name: sdr host tests (routes, FM-S8, DVR, rolling half-field TBC)
         run: |
           cd sdr
-          gcc -O2 -Wall analog_routes.c test_analog_routes.c -o /tmp/t_ar && /tmp/t_ar
-          gcc -O2 -Wall test_fm_s8_ap.c -lm -o /tmp/t_fm && /tmp/t_fm
+          gcc -O2 -Wall -Wextra analog_routes.c test_analog_routes.c -o /tmp/t_ar && /tmp/t_ar
+          gcc -O2 -Wall -Wextra test_fm_s8_ap.c -lm -o /tmp/t_fm && /tmp/t_fm
+          gcc -O2 -Wall -Wextra test_dvr_mjpeg.c -o /tmp/t_dvr && /tmp/t_dvr
+          gcc -O3 -Wall -Wextra fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/t_cvbs && /tmp/t_cvbs
+      - name: mods host unit tests
+        run: |
+          make -C mods test-host
