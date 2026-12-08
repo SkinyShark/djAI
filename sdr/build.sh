@@ -2,41 +2,60 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+fsize() { wc -c < "$1" | tr -d ' '; }
+
+AARCH64_CC="${AARCH64_CC:-}"
+if [ -z "$AARCH64_CC" ]; then
+    if command -v aarch64-linux-android28-clang >/dev/null 2>&1; then
+        AARCH64_CC="aarch64-linux-android28-clang"
+    elif [ "$(uname -s)" = "Darwin" ] && ls "$HOME"/Library/Android/sdk/ndk/*/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android28-clang >/dev/null 2>&1; then
+        AARCH64_CC="$(ls -d "$HOME"/Library/Android/sdk/ndk/*/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android28-clang | tail -n 1)"
+    elif command -v clang >/dev/null 2>&1; then
+        AARCH64_CC="clang --target=aarch64-linux-gnu"
+    fi
+fi
+
 CFLAGS="-mcpu=cortex-m7 -mthumb -Os -ffreestanding -fno-builtin -nostdlib -Wall -Wextra"
 
 arm-none-eabi-gcc $CFLAGS -T s2_sdr.ld s2_sdr_agent.c -o s2_sdr_agent.elf
 arm-none-eabi-objcopy -O binary s2_sdr_agent.elf s2_sdr_agent.bin
-echo "Built s2_sdr_agent.bin ($(stat -c%s s2_sdr_agent.bin) bytes)"
+echo "Built s2_sdr_agent.bin ($(fsize s2_sdr_agent.bin) bytes)"
 
 arm-none-eabi-gcc $CFLAGS -T s2_ap_hook.ld s2_ap_hook.c -o s2_ap_hook.elf
 arm-none-eabi-objcopy -O binary s2_ap_hook.elf s2_ap_hook.bin
-echo "Built s2_ap_hook.bin ($(stat -c%s s2_ap_hook.bin) bytes)"
+echo "Built s2_ap_hook.bin ($(fsize s2_ap_hook.bin) bytes)"
 
 # Check entry symbol is exact 0x00051000
 arm-none-eabi-nm s2_ap_hook.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 
 arm-none-eabi-gcc $CFLAGS -DTARGET_G3_1400 -T s2_ap_hook.ld s2_ap_hook.c -o s2_ap_hook_g3.elf
 arm-none-eabi-objcopy -O binary s2_ap_hook_g3.elf s2_ap_hook_g3.bin
-echo "Built s2_ap_hook_g3.bin ($(stat -c%s s2_ap_hook_g3.bin) bytes)"
+echo "Built s2_ap_hook_g3.bin ($(fsize s2_ap_hook_g3.bin) bytes)"
 
 arm-none-eabi-nm s2_ap_hook_g3.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 
-# Cross-compile freestanding static aarch64 USB 3.0 client & SDR daemon for N3 E3T Linux
-if command -v clang >/dev/null 2>&1; then
-    AARCH64_FLAGS="--target=aarch64-linux-gnu -mcpu=cortex-a53 -O2 -Wall -Wextra -fno-stack-protector -nostdlib -nostdinc -fno-builtin -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096"
+# Cross-compile freestanding static aarch64 USB 3.0 client & SDR daemon for N3/G3 E3T Linux
+if [ -n "$AARCH64_CC" ]; then
+    AARCH64_FLAGS="-mcpu=cortex-a53 -O2 -Wall -Wextra -fno-stack-protector -nostdlib -nostdinc -fno-builtin -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096"
     if [ -f s2_usb3_ctl.c ]; then
-        clang $AARCH64_FLAGS -o s2_usb3_ctl s2_usb3_ctl.c
-        echo "Built s2_usb3_ctl ($(stat -c%s s2_usb3_ctl) bytes)"
+        $AARCH64_CC $AARCH64_FLAGS -o s2_usb3_ctl s2_usb3_ctl.c
+        echo "Built s2_usb3_ctl ($(fsize s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
-        echo "Built s2_sdr_daemon ($(stat -c%s s2_sdr_daemon) bytes)"
+        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
+        echo "Built s2_sdr_daemon ($(fsize s2_sdr_daemon) bytes)"
     fi
     if [ -f fm_cvbs_demod.c ]; then
-        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O3 -Wall -Wextra -ffreestanding -fno-builtin -c fm_cvbs_demod.c -o /tmp/fm_cvbs_demod_aarch64.o
-        echo "Verified aarch64 cross-compile of fm_cvbs_demod.c ($(stat -c%s /tmp/fm_cvbs_demod_aarch64.o) bytes)"
+        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -ffreestanding -fno-builtin -c fm_cvbs_demod.c -o /tmp/fm_cvbs_demod_aarch64.o
+        echo "Verified aarch64 cross-compile of fm_cvbs_demod.c ($(fsize /tmp/fm_cvbs_demod_aarch64.o) bytes)"
         rm -f /tmp/fm_cvbs_demod_aarch64.o
     fi
+fi
+
+if [ -f dvr_mjpeg.h ] && [ -f test_dvr_mjpeg.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra test_dvr_mjpeg.c -o /tmp/test_dvr_mjpeg_build
+    /tmp/test_dvr_mjpeg_build
+    rm -f /tmp/test_dvr_mjpeg_build
 fi
 
 if [ -f fm_cvbs_demod.c ] && [ -f test_fm_cvbs.c ] && command -v gcc >/dev/null 2>&1; then
@@ -65,7 +84,7 @@ if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
     ODJI_DUMP_IQ16=/tmp/odji_iq16.bin /tmp/test_fm_cvbs_dump >/dev/null
     /tmp/analog_offline_build host16 /tmp/odji_iq16.bin /tmp/odji_iq16.ppm 15360000 0 >/dev/null
     if [ -s /tmp/odji_phase.ppm ] && [ -s /tmp/odji_iq16.ppm ]; then
-        echo "analog_offline ap8/host16 smoke: OK ($(stat -c%s /tmp/odji_phase.ppm) / $(stat -c%s /tmp/odji_iq16.ppm) B PPM)"
+        echo "analog_offline ap8/host16 smoke: OK ($(fsize /tmp/odji_phase.ppm) / $(fsize /tmp/odji_iq16.ppm) B PPM)"
     else
         echo "analog_offline smoke: FAIL" >&2
         exit 1
@@ -73,11 +92,11 @@ if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
     rm -f /tmp/test_fm_cvbs_dump /tmp/odji_phase.bin /tmp/odji_phase.ppm /tmp/odji_iq16.bin /tmp/odji_iq16.ppm
 fi
 
-if [ -f die-usb/build.sh ] && command -v clang >/dev/null 2>&1; then
-    sh die-usb/build.sh
+if [ -f die-usb/build.sh ] && [ -n "$AARCH64_CC" ]; then
+    AARCH64_CC="$AARCH64_CC" sh die-usb/build.sh
 fi
 
-if [ -f odji_boot.c ] && command -v clang >/dev/null 2>&1; then
-    clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -Os -Wall -Wextra -fPIC -nostdlib -nostdinc -fno-builtin -fno-stack-protector -shared -Wl,-soname,libodji_boot.so -Wl,--build-id=none -Wl,-z,max-page-size=4096 -o libodji_boot.so odji_boot.c
-    echo "Built libodji_boot.so ($(wc -c < libodji_boot.so) bytes)"
+if [ -f odji_boot.c ] && [ -n "$AARCH64_CC" ]; then
+    $AARCH64_CC -mcpu=cortex-a53 -Os -Wall -Wextra -fPIC -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -shared -Wl,-soname,libodji_boot.so -Wl,--build-id=none -Wl,-z,max-page-size=4096 -o libodji_boot.so odji_boot.c
+    echo "Built libodji_boot.so ($(fsize libodji_boot.so) bytes)"
 fi

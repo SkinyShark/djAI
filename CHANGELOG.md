@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased (Goggles 3 v8.0 Permanent Analog FPV, One-Click Installer & Public Cleanup)
+## v9.0 (AnalG3N Rebrand & End-to-End Low-Latency Video Pipeline Rework)
+
+- **Rebrand to `AnalG3N` (**Anal**og + **G3** + **N**3):**
+  - Rebranded UI, mixed-case 5×7 OLED bitmap fonts (added full lowercase `'a'..'z'` glyphs across `analog_menu.c`, `sdr_view.c`, and `s2_sdr_daemon.c` so `AnalG3N` always renders in mixed case), 7 OLED wallpapers (`analg3n_*.jpg`), Analog DVR output (`/sdcard/DCIM/AnalG3N/AnalG3N_XXXX.avi`), `tools/g3_mirror.py` (`AG3N` mirror protocol + OLED keep-awake), installer (`v9.0`), and repository links to [`https://codeberg.org/yi5/AnalG3N`](https://codeberg.org/yi5/AnalG3N).
+- **Complete end-to-end low-latency video processing rework (Sparrow2 M7 → USB3 → `s2_sdr_daemon` → `fm_cvbs_demod` → `mod_sdr_view`):**
+  - **Sparrow2 Cortex-M7 (`sdr/s2_ap_hook.c`):** Replaced `8 × 32 KiB` (`2.13 ms`/slot) async TX ring with **`32 × 8 KiB` (`0.533 ms`/slot)** + contiguous multi-slot coalescing (up to `32 KiB` per DWC3 transfer), added zero-wait warm-DMA header emission via continuous `g_warm_mean_abs` tracking, lowered DMA polling granularity to `512` samples (`33 µs`), and enabled multi-field streaming epochs (`s2_ap_hook_g3.bin`: `15,583 B <= 16 KiB`; `s2_ap_hook.bin`: `13,815 B`).
+  - **Rolling Half-Field Beam-Racing TBC & AArch64 NEON demod (`sdr/fm_cvbs_demod.{c,h}`):** Added `fm_cvbs_decode_slice_tbc_i8()` for seamless top/bottom half-field beam-racing (`~10 ms` PAL / `~8.3 ms` NTSC per slice, automatic 6 ms DMA-pause dropout recovery), replaced 172,800 scalar divisions/frame in the 4:3 scaler with fused AArch64 NEON `vld4q_u32`/`vst3q_u32` band blitting (`fm_cvbs_blit_band_640x360_aspect`), removed duplicate LM1881 duty scans, cached circular-phase lock parameters (~26× fewer trig evals), parallelized line analysis across 3 cores, and vectorized `tbc_pp_chaos_slice()` in NEON.
+  - **Zero-queue USB3 streaming daemon (`sdr/s2_sdr_daemon.c`):** Eliminated the 2-slot blocking field FIFO (`+25–45 ms` stale queue latency) in favor of a **1 MiB lock-free circular baseband ring** fed live on every `2048 B` (`133 µs`) async USB3 URB completion with sample-accurate wakeups and cross-process `SYS_futex(FUTEX_WAKE)` notifications to `mod_sdr_view`.
+  - **3-Core NEON dirty-band OLED presenter (`mods/mods/sdr-view/sdr_view.c`):** Replaced `usleep(1000)` polling with cross-process `SYS_futex(FUTEX_WAIT)` (`< 30 µs` wakeup), added 64-byte ABI-compatible `dirty_y0`/`dirty_y1` SHM fields, and parallelized the 3× NEON upscale + write-combining DMA-BUF blit across 3 persistent threads restricted to only the active dirty half-field band.
+
+## v8.0–v8.2 (Goggles 3 Permanent Analog FPV, QoL Suite, Screen Mirror & One-Click Installer)
 
 - **Goggles 3 `v8.0` real-time Analog FPV stack (`e3t_zv902`, fw `01.00.1600`):**
   - **Cortex-M7 overlapped USB3 TX + warm DMA + zero-spill Thumb-2 loop (`sdr/s2_ap_hook.c`):** Added zero-wait-state 6×6 ITCM atan2 LUT (`sdr/atan2_6x6_itcm.h`), hand-scheduled `m7_fm_loop4_asm`, continuous warm RXDFE DMA, and overlapped bulk TX (`s2_ap_hook_g3.bin` `15,996 B <= 16 KB`, `0` overruns).

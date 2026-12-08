@@ -128,6 +128,16 @@ typedef struct {
     int      color_locked;
     float    last_burst_amp;
     float    est_snr_db;
+
+    /* Streaming rolling-TBC lock state (exported by full-field & slice TBC) */
+    double   tbc_L_exact;
+    double   tbc_vsync_off;
+    float    tbc_sync_thr;
+    float    tbc_span;
+    float    tbc_frame_sync_h;
+    float    tbc_frame_blank;
+    float    tbc_best_R;
+    int      tbc_has_vsync;
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
@@ -148,14 +158,23 @@ int  fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t 
  *   - Top-to-bottom active-line render with true adjacent-line PAL delay comb
  * Returns 1 if locked field decoded, 0 if no valid CVBS lock (snow). */
 int  fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
+/* Streaming Rolling Half-Field Beam-Racing TBC decoder (AnalG3N v9.0):
+ *   slice_idx == 0 (Top Half):    verifies/snaps broad V-sync at *io_vsync_rel, renders y=[0..half_h]
+ *   slice_idx == 1 (Bottom Half): warms up PAL 2D comb/post-proc with 2-line overlap, renders [half_h..active_h)
+ * Returns 1 on clean lock, 0 if a 6.000 ms DMA pause or sync dropout occurred (caller runs 1 full TBC re-lock). */
+int  fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
+                                 int slice_idx, double *io_vsync_rel);
 void fm_cvbs_begin_disjoint_field(fm_cvbs_demod_t *d, int start_line);
 int  fm_cvbs_find_vsync_end_i8(const int8_t *bb, uint32_t count, int invert_fm);
 int  fm_cvbs_find_vsync_end_iq8(const int8_t *iq, uint32_t count, int invert_fm);
 int  fm_cvbs_find_vsync_end_iq16(const int16_t *iq, uint32_t count, int invert_fm);
 
-/* Blit active field (640 x out_h) into a 640x360 ARGB canvas.
+/* Blit active field (640 x out_h) or a vertical band [dst_y0..dst_y1) into a 640x360 ARGB canvas.
  * aspect_16_9 = 1 -> 16:9 widescreen (full 640x360)
  * aspect_16_9 = 0 -> 4:3 native FPV (480x360 centered, pillarboxed with black bars) */
+void fm_cvbs_blit_band_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_argb,
+                                      int dst_stride_px, int aspect_16_9,
+                                      int dst_y0, int dst_y1);
 void fm_cvbs_blit_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_argb,
                                  int dst_stride_px, int aspect_16_9);
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);

@@ -23,9 +23,19 @@ static uint64_t rd64(const uint8_t *p)
 
 int main(void)
 {
-    /* suppression decision */
+    /* suppression decision + post-close cooldown */
     assert(ig_should_suppress(0) == 0);
     assert(ig_should_suppress(1) == 1);
+    {
+        long until = 0;
+        assert(ig_should_suppress_timed(0, 1000, &until, 250) == 0);
+        assert(ig_should_suppress_timed(1, 1000, &until, 250) == 1 && until == 1250);
+        /* flag just cleared: still suppressed during 250 ms cooldown */
+        assert(ig_should_suppress_timed(0, 1100, &until, 250) == 1);
+        assert(ig_should_suppress_timed(0, 1250, &until, 250) == 1);
+        /* after cooldown expires: forwarded cleanly again */
+        assert(ig_should_suppress_timed(0, 1251, &until, 250) == 0);
+    }
 
     /* absolute jump encoding: ldr x16,#8 ; br x16 ; .quad target */
     uint8_t j[16];

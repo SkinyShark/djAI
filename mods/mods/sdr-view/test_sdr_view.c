@@ -65,6 +65,26 @@ int main(int argc, char **argv)
     assert(fb[1079 * SV_FRAME_W + 1919] == 0xffaabbccu);
     assert(fb[1077 * SV_FRAME_W + 1917] == 0xffaabbccu);
 
+    /* 3x direct dirty-band rolling half-field blit (top [0..180) + bottom [180..360) == full!) */
+    uint32_t *fb_band = (uint32_t *)calloc((size_t)SV_FRAME_W * SV_FRAME_H, 4u);
+    assert(fb_band);
+    for (int y = 0; y < (int)SV_CANVAS_H; y++) {
+        for (int x = 0; x < (int)SV_CANVAS_W; x++) {
+            int is_bar = (y >= 16 && (x < 80 || x >= 560));
+            src[(size_t)y * SV_CANVAS_W + (size_t)x] = is_bar ? 0xff000000u : (0xff000000u | ((uint32_t)(y * 131 + x * 7) & 0x00ffffffu));
+        }
+    }
+    sv_blit_3x_fullscreen(fb, SV_FRAME_W, SV_FRAME_H, src, (int)SV_CANVAS_W, (int)SV_CANVAS_H);
+    uint32_t *surfs[1] = { fb_band };
+    sv_blit_3x_direct_rows(surfs, 1, src, 0, 180, 0, 1);
+    sv_blit_3x_direct_rows(surfs, 1, src, 180, 360, 0, 1);
+    assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+    /* 4:3 pillarbox-skip pass must leave pillarboxes untouched & match active region bit-exact */
+    sv_blit_3x_direct_rows(surfs, 1, src, 0, 180, 1, 0);
+    sv_blit_3x_direct_rows(surfs, 1, src, 180, 360, 1, 0);
+    assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+    free(fb_band);
+
     /* Popup parsing tests */
     sv_popup_t pop;
     assert(sv_parse_popup("SETUP|62|SETTING UP ANALOG RF...|STAGING VOLATILE FIRMWARE (8/12)\n", &pop) == 1);

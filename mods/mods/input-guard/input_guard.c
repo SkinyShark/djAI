@@ -1,28 +1,24 @@
 /*
- * mod_input-guard — suppress stock EW input while the overlay panel is open
+ * mod_input-guard — suppress stock EW input while AnalG3N menu or Analog video is active
  * (original MIT code).
  *
- * The E420Z overlay notes document that kernel EVIOCGRAB is denied on the N3,
- * so input must be suppressed above evdev. The two BSP entry points are
- * exported by libew_gls.so and called through its GOT/PLT:
+ * Kernel EVIOCGRAB is denied by SELinux, so stock input is suppressed cleanly at
+ * libew_gls.so's PLT boundary (verified R_AARCH64_JUMP_SLOT on Goggles 3 01.00.1600
+ * and Goggles N3 01.00.0900):
  *
  *     void EwBspKeyEventProcess  (void *, void *, void *, void *);
- *     void EwBspTouchEventProcess(void *, void *, void *, void *);
+ *     void EwBspTouchEventProcess(void *, void *, void *, void *, void *);
  *
- * This mod is therefore plain LD_PRELOAD symbol interposition, like
- * mod_sounds/mod_background: while /data/local/tmp/odji/overlay-on exists
- * the exported entry points return without forwarding; otherwise they call
- * the real libew_gls implementation through dlsym(RTLD_NEXT, ...).
+ * MUST be listed in LD_PRELOAD alongside libodji_loader.so (same path as
+ * ODJI_MODS_DIR so Bionic deduplicates dlopen). While suppressed (any flag file
+ * present or within the 250 ms post-close cooldown), we ALSO drain
+ * EwBspGetKeyCommand / EwBspGetTouchEvent so queued presses never replay into
+ * stock DJI UI after closing our menu.
  *
- * The earlier inline-hook implementation needed an executable trampoline,
- * and mprotect(RX) on that mapping is denied in the injected su domain on
- * the N3 ("mprotect trampoline failed"). The GOT/PLT route needs no code
- * pages and works in both the su and dji_services domains.
+ * Early LD_PRELOAD safety: no constructor runs fopen/pthread_create; the
+ * interposition hot path uses only lock-free atomics and raw syscalls.
  *
- * The overlay panel reads /dev/input/event0+event3 directly, so it keeps
- * working while the stock UI is muted.
- *
- * License: MIT. No E420Z/natartos code is copied.
+ * License: MIT. Original code; no vendor code is copied.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -34,18 +30,21 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <time.h>
 
 #include "../../api.h"
 
-#define IG_STATE_DIR "/data/local/tmp/odji"
-#define IG_FLAG      IG_STATE_DIR "/overlay-on"
-#define IG_FLAG_ANLG IG_STATE_DIR "/analog-on"
-#define IG_FLAG_POP  "/tmp/odji-rf-popup.txt"
-#define IG_FLAG_VID  "/tmp/odji-sdr-canvas.bin"
-#define IG_LOG       IG_STATE_DIR "/input-guard.log"
-#define IG_STATE     IG_STATE_DIR "/input-guard.state"
+#define IG_STATE_DIR  "/data/local/tmp/odji"
+#define IG_FLAG       IG_STATE_DIR "/overlay-on"
+#define IG_FLAG_ANLG  IG_STATE_DIR "/analog-on"
+#define IG_FLAG_POP   "/tmp/odji-rf-popup.txt"
+#define IG_FLAG_VID   "/tmp/odji-sdr-canvas.bin"
+#define IG_FLAG_SHM   "/tmp/odji-sdr-shm.bin"
+#define IG_LOG        IG_STATE_DIR "/input-guard.log"
+#define IG_STATE      IG_STATE_DIR "/input-guard.state"
 
-#define IG_JUMP_LEN 16
+#define IG_JUMP_LEN     16
+#define IG_COOLDOWN_MS  250L
 
 /* ------------------------------------------------------------- pure logic */
 
@@ -54,9 +53,26 @@ int ig_should_suppress(int flag_present)
     return flag_present ? 1 : 0;
 }
 
+/* Stateful cooldown decision: while flag_present is true, extend
+ * *suppress_until_ms = now_ms + cooldown_ms and suppress. Once cleared,
+ * keep suppressing until now_ms > *suppress_until_ms so the final BACK
+ * key-up cannot trigger stock DJI UI right as the menu closes. */
+int ig_should_suppress_timed(int flag_present, long now_ms,
+                             long *suppress_until_ms, long cooldown_ms)
+{
+    if (!suppress_until_ms) return flag_present ? 1 : 0;
+    if (flag_present) {
+        if (now_ms > 0) *suppress_until_ms = now_ms + cooldown_ms;
+        return 1;
+    }
+    long until = *suppress_until_ms;
+    if (until > 0 && now_ms > 0 && now_ms <= until)
+        return 1;
+    return 0;
+}
+
 /* ldr x16, #8 ; br x16 ; .quad target  — a 16-byte absolute branch.
- * Kept for the host test and older loaders; the live path no longer patches
- * code (see the interposition runtime below). */
+ * Kept for the host test and older loaders; the live path uses PLT interposition. */
 void ig_encode_jump(uint8_t out[IG_JUMP_LEN], uint64_t target)
 {
     uint32_t insn[2];
@@ -87,20 +103,29 @@ void ig_patch(uint8_t *code, uint64_t target, uint8_t saved[IG_JUMP_LEN])
 
 #include <pthread.h>
 #include <dlfcn.h>
+#include <sys/syscall.h>
+
+#define IG_AT_FDCWD (-100)
 
 typedef void (*ew_process_fn)(void *, void *, void *, void *);
 typedef void (*ew_process5_fn)(void *, void *, void *, void *, void *);
+typedef int  (*ew_get_key_fn)(void *, void *);
+typedef int  (*ew_get_touch_fn)(void *, void *, void *);
 
 static volatile int g_run;
 static pthread_t g_thread;
 static volatile unsigned long g_suppressed;
+static volatile unsigned long g_drained;
 static volatile unsigned long g_forwarded;
 static volatile unsigned long g_key_calls;
 static volatile unsigned long g_touch_calls;
 static volatile int g_key_missing;
 static volatile int g_touch_missing;
-static ew_process_fn g_key_real;
-static ew_process5_fn g_touch_real;
+static volatile long g_suppress_until_ms;
+static ew_process_fn   g_key_real;
+static ew_process5_fn  g_touch_real;
+static ew_get_key_fn   g_get_key;
+static ew_get_touch_fn g_get_touch;
 
 static void ig_log(const char *fmt, ...)
 {
@@ -114,16 +139,40 @@ static void ig_log(const char *fmt, ...)
     fclose(f);
 }
 
-static int ig_flag_on(void)
+static int ig_exists(const char *path)
 {
-    return (access(IG_FLAG, F_OK) == 0 ||
-            access(IG_FLAG_ANLG, F_OK) == 0 ||
-            access(IG_FLAG_POP, F_OK) == 0 ||
-            access(IG_FLAG_VID, F_OK) == 0);
+    return syscall(SYS_faccessat, IG_AT_FDCWD, path, F_OK, 0) == 0;
 }
 
-/* Resolve the next definition (the real libew_gls C function). Lazy because
- * libew_gls may not be mapped yet when this .so is preloaded. */
+static long ig_now_ms(void)
+{
+    struct timespec ts;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L);
+}
+
+static int ig_flag_on(void)
+{
+    return (ig_exists(IG_FLAG)      ||
+            ig_exists(IG_FLAG_ANLG) ||
+            ig_exists(IG_FLAG_POP)  ||
+            ig_exists(IG_FLAG_VID)  ||
+            ig_exists(IG_FLAG_SHM));
+}
+
+static int ig_check_suppress(void)
+{
+    int flag = ig_flag_on();
+    long now = ig_now_ms();
+    long until = __atomic_load_n(&g_suppress_until_ms, __ATOMIC_ACQUIRE);
+    long next = until;
+    int sup = ig_should_suppress_timed(flag, now, &next, IG_COOLDOWN_MS);
+    if (next != until)
+        __atomic_store_n(&g_suppress_until_ms, next, __ATOMIC_RELEASE);
+    return sup;
+}
+
+/* Resolve real libew_gls / libewplatform_unity symbols lazily on first call. */
 static ew_process_fn ig_resolve(ew_process_fn *slot, const char *name,
                                 volatile int *missing)
 {
@@ -143,8 +192,21 @@ __attribute__((visibility("default")))
 void EwBspKeyEventProcess(void *a, void *b, void *c, void *d)
 {
     __atomic_add_fetch(&g_key_calls, 1, __ATOMIC_RELAXED);
-    if (ig_should_suppress(ig_flag_on())) {
+    if (ig_check_suppress()) {
         __atomic_add_fetch(&g_suppressed, 1, __ATOMIC_RELAXED);
+        /* Drain InputAgent's key queue so presses made while AnalG3N menu is
+         * open do NOT replay into stock DJI UI after the menu closes! */
+        ew_get_key_fn gk = g_get_key;
+        if (!gk) {
+            gk = (ew_get_key_fn)dlsym(RTLD_NEXT, "EwBspGetKeyCommand");
+            if (gk) g_get_key = gk;
+        }
+        if (gk && b && c) {
+            int guard = 0;
+            while (guard++ < 64 && gk(b, c) == 0) {
+                __atomic_add_fetch(&g_drained, 1, __ATOMIC_RELAXED);
+            }
+        }
         return;
     }
     ew_process_fn f = ig_resolve(&g_key_real, "EwBspKeyEventProcess",
@@ -158,8 +220,19 @@ __attribute__((visibility("default")))
 void EwBspTouchEventProcess(void *a, void *b, void *c, void *d, void *e)
 {
     __atomic_add_fetch(&g_touch_calls, 1, __ATOMIC_RELAXED);
-    if (ig_should_suppress(ig_flag_on())) {
+    if (ig_check_suppress()) {
         __atomic_add_fetch(&g_suppressed, 1, __ATOMIC_RELAXED);
+        ew_get_touch_fn gt = g_get_touch;
+        if (!gt) {
+            gt = (ew_get_touch_fn)dlsym(RTLD_NEXT, "EwBspGetTouchEvent");
+            if (gt) g_get_touch = gt;
+        }
+        if (gt && b && c && d) {
+            int guard = 0;
+            while (guard++ < 64 && gt(b, c, d) == 0) {
+                __atomic_add_fetch(&g_drained, 1, __ATOMIC_RELAXED);
+            }
+        }
         return;
     }
     ew_process5_fn f = g_touch_real;
@@ -172,7 +245,7 @@ void EwBspTouchEventProcess(void *a, void *b, void *c, void *d, void *e)
     f(a, b, c, d, e);
 }
 
-/* Export the native E420Z-loader name too, for completeness. */
+/* Export the native loader name too, for completeness. */
 __attribute__((visibility("default")))
 void natartos_EwBspKeyEventProcess(void *a, void *b, void *c, void *d)
 {
@@ -183,9 +256,9 @@ static void ig_write_state(void)
 {
     FILE *f = fopen(IG_STATE, "w");
     if (!f) return;
-    fprintf(f, "key_calls=%lu touch_calls=%lu suppressed=%lu forwarded=%lu "
+    fprintf(f, "key_calls=%lu touch_calls=%lu suppressed=%lu drained=%lu forwarded=%lu "
                "key_real=%d touch_real=%d flag=%d\n",
-            g_key_calls, g_touch_calls, g_suppressed, g_forwarded,
+            g_key_calls, g_touch_calls, g_suppressed, g_drained, g_forwarded,
             g_key_missing ? 0 : 1, g_touch_missing ? 0 : 1, ig_flag_on());
     fclose(f);
 }
@@ -205,7 +278,7 @@ static int ig_start(void)
 {
     if (g_run) return 0;
     g_run = 1;
-    ig_log("init: PLT interposition");
+    ig_log("init: PLT interposition + queue drain (cooldown=%ldms)", IG_COOLDOWN_MS);
     if (pthread_create(&g_thread, NULL, ig_worker, NULL) != 0) {
         ig_log("pthread_create failed");
         g_run = 0;
@@ -235,7 +308,7 @@ static int mod_register_menu(const char *label, odji_menu_cb cb, void *ud)
 
 static const odji_mod_t MOD = {
     .name = "input-guard",
-    .version = "0.2.0",
+    .version = "0.3.0",
     .api_version = ODJI_MOD_API_VERSION,
     .init = mod_init,
     .exit = mod_exit,
@@ -245,14 +318,6 @@ static const odji_mod_t MOD = {
 ODJI_MOD_API_EXPORT const odji_mod_t *odji_mod_entry(void)
 {
     return &MOD;
-}
-
-/* LD_PRELOAD constructor: start the state worker even before the loader's
- * odji_mod_entry() is called. The exported entry points above are available
- * to the dynamic linker from the moment this .so is mapped. */
-__attribute__((constructor)) static void ig_ctor(void)
-{
-    ig_start();
 }
 
 ODJI_MOD_API_EXPORT int natartos_mod_init(void *(*loader_dlsym)(void *,

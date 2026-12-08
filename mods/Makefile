@@ -25,13 +25,14 @@ MODS    := $(BUILD)/mod_menu_inject.so \
            $(BUILD)/mod_display_hook.so \
            $(BUILD)/mod_switch_aircraft.so \
            $(BUILD)/mod_sounds.so \
-           $(BUILD)/mod_background.so
+           $(BUILD)/mod_background.so \
+           $(BUILD)/mod_cal_hide.so
 
 BUILD_H := build_host
 
 .PHONY: all loader mods clean docker check-host test-host test-menu test-analog \
 	test-sdr-view test-input test-display-hook test-sounds test-background \
-	test-health
+	test-cal-hide test-health
 
 all: loader mods
 
@@ -47,7 +48,7 @@ $(LOADER): loader/loader.c api.h | $(BUILD)
 $(BUILD)/mod_menu_inject.so: mods/menu-inject/menu_inject.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -DODJI_LOADER -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c api.h | $(BUILD)
+$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c mods/analog-menu/log_cleaner.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c api.h | $(BUILD)
@@ -56,7 +57,7 @@ $(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c api.h | $(BUILD)
 $(BUILD)/mod_input_guard.so: mods/input-guard/input_guard.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_display_hook.so: mods/display-hook/display_hook.c api.h | $(BUILD)
+$(BUILD)/mod_display_hook.so: mods/display-hook/display_hook.c mods/display-hook/mjpeg_enc.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_switch_aircraft.so: mods/switch-aircraft/switch_aircraft.c api.h | $(BUILD)
@@ -66,6 +67,9 @@ $(BUILD)/mod_sounds.so: mods/sounds/sounds.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_background.so: mods/background/background.c api.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+$(BUILD)/mod_cal_hide.so: mods/cal-hide/cal_hide.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # Host syntax check when no cross compiler is available:
@@ -78,11 +82,12 @@ check-host:
 	    mods/display-hook/display_hook.c \
 	    mods/switch-aircraft/switch_aircraft.c \
 	    mods/sounds/sounds.c \
-	    mods/background/background.c
+	    mods/background/background.c \
+	    mods/cal-hide/cal_hide.c
 	@echo "host syntax OK"
 
 test-host: test-health test-menu test-analog test-sdr-view test-input \
-	   test-display-hook test-sounds test-background
+	   test-display-hook test-sounds test-background test-cal-hide
 
 # Standalone host test for the menu-inject mod (fake EW data source).
 test-menu:
@@ -119,6 +124,10 @@ test-sounds:
 test-background:
 	sh mods/background/test_host.sh
 	python3 host/background.py --self-test
+
+# cal-hide: HMS VMT slot scan and surgical O4 camera-calibration capsule filter.
+test-cal-hide:
+	sh mods/cal-hide/test_host.sh
 
 # render health: api.h signal/flag helpers + field_daemon frames parsing.
 test-health:

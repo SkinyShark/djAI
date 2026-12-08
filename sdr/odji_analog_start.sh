@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# odji_analog_start.sh — Standalone Volatile Analog Source Launcher for DJI Goggles 3 & N3
+# odji_analog_start.sh — AnalG3N Standalone Volatile Launcher for DJI Goggles 3 & N3
+# https://codeberg.org/yi5/AnalG3N (Based on OpenDJI — https://github.com/LAP87/OpenDJI, MIT License)
 #
 # Deploys the 100% volatile Analog Source stack to /data/local/tmp/odji/ (ZERO /vendor or
 # /system writes — rebooting the goggles always restores 100% stock DJI O4 firmware):
@@ -91,7 +92,7 @@ for req in "$SCRIPT_DIR/s2_ap_hook_g3.bin" "$SCRIPT_DIR/s2_ap_hook.bin" "$SCRIPT
 done
 
 echo "[2/4] Deploying standalone SDR engine + volatile RF switcher to /data/local/tmp/odji/..."
-adb_sh "mkdir -p /data/local/tmp/odji/mods /data/local/tmp/odji/themes"
+adb_sh "mkdir -p /data/local/tmp/odji/mods /data/local/tmp/odji/themes /data/local/tmp/odji/bg"
 $ADB push "$SCRIPT_DIR/s2_usb3_ctl" /data/local/tmp/s2_usb3_ctl >/dev/null
 $ADB push "$SCRIPT_DIR/s2_sdr_daemon" /data/local/tmp/s2_sdr_daemon >/dev/null
 $ADB push "$SCRIPT_DIR/s2_rf_switch.sh" /data/local/tmp/odji/s2_rf_switch.sh >/dev/null
@@ -103,7 +104,7 @@ echo "[3/4] Deploying ODJI UI mods to /data/local/tmp/odji/ (zero /vendor writes
 if [ -f "$REPO_ROOT/mods/build/libodji_loader.so" ]; then
     $ADB push "$REPO_ROOT/mods/build/libodji_loader.so" /data/local/tmp/odji/libodji_loader.so >/dev/null
 fi
-for mod in mod_display_hook.so mod_input_guard.so mod_switch_aircraft.so mod_analog_menu.so mod_sdr_view.so; do
+for mod in mod_display_hook.so mod_input_guard.so mod_switch_aircraft.so mod_analog_menu.so mod_sdr_view.so mod_sounds.so mod_background.so mod_cal_hide.so; do
     if [ -f "$REPO_ROOT/mods/build/$mod" ]; then
         $ADB push "$REPO_ROOT/mods/build/$mod" "/data/local/tmp/odji/mods/$mod" >/dev/null
     else
@@ -121,6 +122,28 @@ if [ -d "$REPO_ROOT/mods/mods/analog-menu/themes" ]; then
     for t in "$REPO_ROOT/mods/mods/analog-menu/themes/"*; do
         [ -e "$t" ] && $ADB push "$t" "/data/local/tmp/odji/themes/" >/dev/null
     done
+fi
+if [ -d "$REPO_ROOT/mods/mods/analog-menu/wallpapers" ]; then
+    for w in "$REPO_ROOT/mods/mods/analog-menu/wallpapers/"*.jpg; do
+        [ -f "$w" ] && $ADB push "$w" "/data/local/tmp/odji/bg/" >/dev/null
+    done
+    adb_sh '
+        STATE_DIR="/data/local/tmp/odji"
+        if [ -f "$STATE_DIR/bg/analg3n_topo.jpg" ]; then
+            if [ ! -f "$STATE_DIR/bg.conf" ]; then
+                printf "home=%s/bg/analg3n_topo.jpg\nidle=stock\n" "$STATE_DIR" > "$STATE_DIR/bg.conf"
+            else
+                HOME_VAL="$(grep "^home=" "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
+                IDLE_LINE="$(grep "^idle=" "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 || true)"
+                [ -n "$IDLE_LINE" ] || IDLE_LINE="idle=stock"
+                if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
+                    printf "home=%s/bg/analg3n_topo.jpg\n%s\n" "$STATE_DIR" "$IDLE_LINE" > "$STATE_DIR/bg.conf"
+                elif ! grep -q "^bg_rev=1$" "$STATE_DIR/analog.conf" 2>/dev/null && grep -q "^home=stock$" "$STATE_DIR/bg.conf" 2>/dev/null; then
+                    printf "home=%s/bg/analg3n_topo.jpg\n%s\n" "$STATE_DIR" "$IDLE_LINE" > "$STATE_DIR/bg.conf"
+                fi
+            fi
+        fi
+    '
 fi
 
 echo "[4/4] Starting standalone s2_sdr_daemon (and volatile UI overlay if enabled)..."
@@ -140,7 +163,7 @@ if [ "$WITH_UI" -eq 1 ]; then
         sleep 0.6
         pkill -x dji_glasses 2>/dev/null || true
         sleep 0.4
-        LD_PRELOAD=/data/local/tmp/odji/mods/mod_display_hook.so:/data/local/tmp/odji/libodji_loader.so \
+        LD_PRELOAD=/data/local/tmp/odji/mods/mod_display_hook.so:/data/local/tmp/odji/mods/mod_input_guard.so:/data/local/tmp/odji/mods/mod_sounds.so:/data/local/tmp/odji/mods/mod_background.so:/data/local/tmp/odji/libodji_loader.so \
         ODJI_MODS_DIR=/data/local/tmp/odji/mods \
         ODJI_STATE_DIR=/data/local/tmp/odji \
         nohup /system/bin/dji_glasses -g -f >/data/local/tmp/odji/ui.log 2>&1 </dev/null &
@@ -152,19 +175,19 @@ fi
 
 cat <<'EOF'
 
-=== ODJI Standalone Analog Source Ready (100% Volatile RAM-Only) ===
+=== AnalG3N Standalone Session Ready (100% Volatile RAM-Only | Based on OpenDJI) ===
 Controls directly on the goggles (no PC needed):
   - Status -> Switch Aircraft -> "Analog FPV"
       Native DJI Switch Aircraft entry! Loads volatile Analog RX image with
       "SETTING UP ANALOG RF..." popup and opens live full-screen Analog FPV.
       Selecting any DJI aircraft reverts automatically to stock DJI O4!
   - Hold Stick UP (~0.7 s)
-      Opens the Analog Menu directly (matching Stick DOWN = DJI Quick Menu):
-        UP / DOWN        : Move row (natural direction!)
-        LEFT / RIGHT     : Change Band / Channel / Freq / 4:3-16:9 / Antenna directly
-        OK (Press Stick) : Toggle DIGITAL <-> ANALOG / Auto Search / Back to Digital
-        UP past top row  : Switch Tabs / Blades with LEFT / RIGHT
-        BACK             : Close menu (stock DJI UI input is fully muted while open!)
+      Opens the AnalG3N DJI Native Cascade menu (pure 4-button navigation):
+        UP / DOWN        : Move category / row / picker option
+        OK (Press Stick) : Open submenu / flip toggle / open radio picker / apply
+        BACK             : Step back one level (Picker -> Submenu -> Rail -> Close)
+      Includes Analog FPV, Audio & Beeps, Display & UI (Night Green + Wallpapers),
+      Warnings & QoL (O4 Cam Cal hide), and System & Logs (Safe Internal Log Cleaner).
   - Short-press BACK in live Analog view
       Cancels Analog source -> shows "REVERTING TO STOCK DIGITAL RF..." popup,
       hardware-resets Sparrow2 RAM, and restores stock DJI O4 digital RF.

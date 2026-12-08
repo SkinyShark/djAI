@@ -1,56 +1,79 @@
-<!-- namesake-heads-up -->
-> [!NOTE]
-> **Want your goggles' video on a PC / in OBS?** There's a separate, unrelated project with the same name for that: **[LeZed97/OpenG3](https://github.com/LeZed97/OpenG3)** — a DJI Goggles 3 desktop suite for mirroring and live-broadcasting goggle content to a PC and OBS. Different project, same name.
+# AnalG3N
+
+> **Yes, we know what you just read.** Relax — it's **Anal**og + **G3** + **N**3.
+> We strictly keep `nal` lowercase so your eyes lock onto *Analog* (5.8 GHz CVBS FPV) and not an HR complaint. Your goggles are finally getting native analog video — **please don't make it weird.**
+
+> **Primary Repository & Attribution:** **AnalG3N** is developed primarily on **[Codeberg (`codeberg.org/yi5/AnalG3N`)](https://codeberg.org/yi5/AnalG3N)** (with a mirror on [GitHub](https://github.com/0x796935/AnalG3N)). It is an independent open-source derivative project forked from **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (MIT-licensed). All original upstream research, Sparrow2 die bringup, DUML/root tooling, and the `odji-mods` loader architecture belong to **[LAP87 / OpenDJI](https://github.com/LAP87/OpenDJI)**. See [`LICENSE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE) and [`mods/NOTICE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/NOTICE).
+
+**Open-source, ultra-low-latency internal 5.8 GHz Analog FPV receiver, native cascade UI, Live USB Screen Mirror, and Quality-of-Life (QoL) mod suite for personally owned DJI Goggles 3 (`e3t_zv902`, fw `01.00.1600`) and DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) — built on upstream OpenDJI.**
+
+> **Scope & Safety:** Strictly for **personally owned hardware**, **receive-only** RF operation (`TXDFE` register space is hard-blocked in software), and **interoperability/repair**. No DJI firmware binaries, proprietary tools, keys, or flight logs are included in this repository. See [`SECURITY.md`](https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md).
 
 ---
 
-# OpenDJI-Analog
+## What's New in `v9.0` — Complete End-to-End Low-Latency Video Pipeline Rework
 
-> **Fork Notice:** This repository ([`codeberg.org/yi5/OpenDJI-Analog`](https://codeberg.org/yi5/OpenDJI-Analog)) is an open-source fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (MIT-licensed). All original upstream research, Sparrow2 die bringup, DUML/root tooling, and `odji-mods` framework credit belongs to [LAP87](https://github.com/LAP87/OpenDJI). This fork builds on upstream `OpenDJI` with Goggles 3 `v8.0` real-time 37–45 FPS analog FPV, native `Status -> Switch Aircraft -> Analog FPV` integration, the redesigned 2-tab glassmorphic Quick HUD, `/vendor/odji` boot persistence, and a cross-platform one-click installer with 4-tier recovery.
+Earlier builds captured whole fields into a blocking 2-slot FIFO queue, waited for full-field USB transfers, ran single-threaded scalar 4:3 scaling, and polled shared memory at 1 kHz before doing a single-core full-frame OLED copy — stacking ~95–110 ms of glass-to-glass latency.
 
-**Open-source research, ADB root tooling, on-device UI mod framework, and internal Sparrow2 5.8 GHz SDR stack for personally owned DJI Goggles N3 (`ZV300`) and Goggles 3 (`ZV902`).**
+In **`AnalG3N v9.0`**, the entire video pipeline from the **Sparrow2 Cortex-M7** all the way to the **1920×1080 OLED DMA-BUF** has been rebuilt for beam-raced low latency:
 
-> **Scope & Safety:** Strictly for **personally owned hardware**, **receive-only** RF operation (TXDFE register space is hard-blocked in software), and **interoperability/repair**. No DJI firmware binaries, proprietary tools, keys, or flight logs are included in this repository. See [`SECURITY.md`](SECURITY.md).
+1. **Sparrow2 Cortex-M7 Hook (`sdr/s2_ap_hook.c`):**
+   - Upgraded async USB3 TX ring from `8 × 32 KiB` (`2.13 ms`/slot) to **`32 × 8 KiB` (`0.533 ms`/slot)** with contiguous multi-slot coalescing (up to `32 KiB` per DWC3 burst + instant `8 KiB` tail drains).
+   - Continuous `g_warm_mean_abs` tracking eliminates the `2048 B` header probe stall (`0.00 ms` warm-DMA header wait) and streams seamless multi-field epochs with `512`-sample (`33 µs`) DMA polling granularity.
+   - Fits comfortably under the 16 KiB ITCM limit (`s2_ap_hook_g3.bin` `15.2 KiB` for G3, `s2_ap_hook.bin` `13.5 KiB` for N3).
+2. **Zero-Queue USB3 Baseband Ring (`sdr/s2_sdr_daemon.c`):**
+   - Removed the blocking 2-slot field FIFO (`+25–45 ms` stale queue lag) and replaced it with a **1 MiB lock-free circular baseband ring** fed live on every `2048 B` (`133 µs`) async USB3 URB completion, with sample-accurate worker wakeups.
+3. **Rolling Half-Field Beam-Racing TBC + AArch64 NEON (`sdr/fm_cvbs_demod.c`):**
+   - Decodes & presents **half-fields (`~10 ms` PAL / `~8.3 ms` NTSC)** as soon as the middle/bottom of each field hits USB3, with 2-line context overlap for seamless 2D PAL comb & zero midline artifacts — plus instant automatic recovery across Sparrow2 L1C DMA pauses.
+   - Replaced `172,800` scalar integer divisions/frame in the 4:3 scaler with fused AArch64 NEON `vld4q_u32`/`vst3q_u32` band blitting, removed duplicate LM1881 duty scans, cached circular-phase lock parameters (~26× fewer trig evals), parallelized line analysis across 3 cores, and vectorized post-processing in NEON.
+4. **Cross-Process Futex IPC + 3-Core NEON Dirty-Band Presenter (`mods/mods/sdr-view/sdr_view.c`):**
+   - Replaced `usleep(1000)` polling with cross-process Linux `SYS_futex` wakeup (`< 30 µs` handoff).
+   - Persistent 3-thread AArch64 NEON 3× upscaler + write-combining row copy updates **only the dirty half-field band** (`dirty_y0..dirty_y1`) on the 1080p OLED DMA-BUF.
 
 ---
 
-## Headline Breakthroughs
+## Features & Capabilities
 
-| Area | Status | What Is Solved |
+| Area | Status | What Is Included |
 |---|---|---|
-| **Sparrow2 Radio Die Opened (Retail)** | ✅ Live (N3 `0900` & G3 `1400`) | `gpio0` pulse → BootROM `2ca3:0040` → `usbfs`-only `brload` → Little Kernel `18d1:d00d` (`eagle-fpga`), interactive `/dev/ttyS1` console (`20` cmds), and **all 6 die images decrypted to plaintext** on both N3 and G3. |
-| **Internal 5.8 GHz SDR & 2×2 MIMO I/Q** | ✅ Live (N3 `0900` & G3 `1400`) | Volatile Cortex-M7 AP hook (`s2_ap_hook.c` @ `0x00051000`, `s2_ap_hook.bin` / `s2_ap_hook_g3.bin`) opens `usb0bulk10` (`27.37 MB/s` N3 / `27.47 MB/s` G3 USB 3.0), captures live **`15.36 / 30.72 / 61.44 MSPS`** I/Q from `RXDFE2/3`, locks Raceband R1–R8 (`92–163 ms` G3), and expands Band 4 to **`5470.5–5969.5 MHz`**. |
-| **Live Analog FPV (v8.0) & Permanent Source Switch** | ✅ Live (G3 `01.00.1600`) | Real-time full-field TBC + 2D PAL comb + AArch64 NEON demod + static-only zero-ghosting TNR + overlapped USB3/warm-DMA Cortex-M7 Thumb-2 FM loop (`~37 FPS` PAL / `~44 FPS` NTSC in **QUALITY COLOR**; `~43–45 FPS` PAL / `~52–55 FPS` NTSC in **FAST B/W**, `0` overruns). Reboot-persistent **"Analog FPV"** entry inside native `Status -> Switch Aircraft` via `/vendor/odji/` + 18-byte `DT_NEEDED` boot hook (`0` `/system` writes, `0` SELinux AVC denials, self-healing watchdog). |
-| **One-Click Installer & 4-Tier Recovery (`installer/`)** | ✅ Live (macOS / Linux / Windows) | Cross-platform [`installer/`](installer/README.txt) waits for USB-C/OTG or ADB, verifies firmware, enables session ADB root via DUML, backs up stock `/vendor/lib64/gps.default.so`, runs a live `dlopen()` pre-flight check before patching, and includes an interactive `[1] Uninstall` / `[2] Reinstall` / `[3] Emergency Backup Restore` (with bit-exact 18-byte inverse reconstruction) / `[4] Status` menu. |
-| **Live SDR Daemon & UI Bridge** | ✅ Live (N3 & G3) | Static ARM64 `s2_sdr_daemon` (zero libc/libm) integrates `fm_cvbs_demod.c`, runs a 47/67-channel 5.8 GHz scanner, `<100 ms` `DIGITAL ↔ ANALOG` switch (`CMD_RESTORE_DIGITAL`), `25.52 MB/s` `CMD_IQ_STREAM_RAW`, full-field `CMD_IQ_FIELD_FM`, and live over-the-air 5.8 GHz PAL/NTSC analog FPV decoding directly on G3. |
-| **ADB Root on N3 & G3** | ✅ Live | N3 `fw 0900`: `dji_blackbox` `19/31` RCE + `sys_perf` / host auto-root (`u:r:su:s0`). G3 `fw 1400`: `adb_enable.py` (`07/60..65`). |
-| **Safe Partition Backup & Die Rescue** | ⚠️ Selftest Pass | 9-gate `safe_restore.py` (`backup` / `verify` / `restore`) and BootROM → LK `rescue_die.py`. |
-| **On-Device Mod Framework (`mods/`)** | ✅ / ⚠️ Host | MIT `LD_PRELOAD` loader with `flock` crash guard, `analog-menu` v0.3.0, `sdr-view`, `menu-inject`, `display-hook`, `input-guard`. |
+| **Internal 5.8 GHz Analog VRX + DVR** | Live (G3 `01.00.1600`, N3 `01.00.0900` volatile) | Rolling half-field beam-racing TBC + 2D PAL comb + 3-core AArch64 NEON demod/blit + static-only zero-ghosting TNR (`50 FPS` PAL / `60 FPS` NTSC half-field cadence in **QUALITY COLOR** and **FAST B/W**). 11 bands / 88 channels, 5.8 GHz auto-scanner, 4:3 / 16:9 / zoom, 4-chain diversity, and **built-in SD-card MJPEG-AVI Analog DVR** (`/sdcard/DCIM/AnalG3N/`). |
+| **DJI Native Cascade Menu (`mod_analog_menu.so`)** | Live (G3 `01.00.1600`) | Edge-anchored 3-column cascade (`LEFT` or `RIGHT` edge) with pure 4-button navigation (`UP / DOWN / OK / BACK`, plus `LEFT / RIGHT` inline on sliders & 11×8 grid), mixed-case 5×7 OLED font, and full stock-UI input isolation (`mod_input_guard.so` with queue draining). |
+| **Live USB Screen Mirror & Recorder (`tools/g3_mirror.py`)** | Live (G3 `01.00.1600`) | Opt-in 1080p/540p USB/TCP (`AG3N`) MJPEG screen mirror with zero idle overhead, **automatic OLED keep-awake** while mirroring off-head, live GPU `ffplay` window + local Web Dashboard (`http://127.0.0.1:8765`, OBS-ready), debug telemetry HUD, PNG snapshots, and H.264 MP4 recording. |
+| **Audio Policy, Volume & Sound Packs (`mod_sounds.so`)** | Live (G3 `01.00.1600`) | Independent toggles for **DJI Menu Beeps**, **DJI Warning Tones**, and **AnalG3N Menu Beeps** (+ 1-click Silent Flight Preset), **hardware PWM Volume Slider** (`0%–100%` via `LEFT`/`RIGHT`), and **6 selectable sound profiles** (`STOCK DJI`, `CRISP TICK`, `SOFT CHIME`, `RETRO BLIP`, `STEALTH PIP`, `DJI CHIRP`). |
+| **O4 Camera Calibration Auto-Hide (`mod_cal_hide.so`)** | Live (G3 `01.00.1600`) | Defaults to **Auto-Hide (15 s)** after connecting to an O4 air unit (also supports `ALWAYS HIDE` and `SHOW (STOCK)`). Suppresses only the persistent corner flight banner in all languages while preserving the Status page notice and all critical warnings. |
+| **Themes, System-Wide Night Tint & Wallpapers** | Live (G3 `01.00.1600`) | 7 hot-reloadable themes including phosphor **Night Green**, optional **System-Wide Stock DJI Night Tint** (exact-idempotent NEON filter tinting stock DJI menus & flight OSD green without touching live O4 video or red alerts), and **7 bundled 1920×1080 minimalistic OLED wallpapers** (`analg3n_topo.jpg`, `analg3n_obsidian.jpg`, `analg3n_night_grid.jpg`, `analg3n_radar.jpg`, `analg3n_carbon.jpg`, `analg3n_horizon.jpg`, `analg3n_topo_clean.jpg`). |
+| **Safe Internal Diagnostic Log Cleaner** | Live (G3 `01.00.1600`) | 1-click scanner & cleaner for internal `/blackbox/*`, `/data/tombstones`, and `/data/anr` to clear hidden "not enough storage" flash bloat — hard-blocked from ever touching SD-card footage, `/cali`, `/vendor`, `/system`, configs, or symlinks. |
+| **Permanent Boot Integration & 4-Tier Recovery** | Live (macOS / Linux / Windows) | Reboot-persistent `Status -> Switch Aircraft -> Analog FPV` via `/vendor/odji/` + surgical 18-byte `DT_NEEDED` boot hook (`0` `/system` writes, self-healing black-screen watchdog), plus one-click installer & 4-tier emergency stock restore (`installer/`). |
 
 ---
 
-## Architecture (100% Internal Sparrow2 + E3T ↔ ODJI UI)
+## Architecture (Internal Sparrow2 + E3T ↔ AnalG3N UI)
 
 ```text
 Sparrow2 Die (Cortex-M7 AP + L1C + RXDFE2/3)
-  │  Volatile LK bringup (sdr/s2_ap_bringup.py):
+  │  Volatile RAM bringup (zero flash writes to Sparrow2):
   │   - L1C Band 4 expanded 5470.5–5969.5 MHz (NF 0x08ec..0x0adf)
-  │   - s2_ap_hook.bin @ 0x00051000 (MPU R12 SHARERAM RW, TXDFE blocked)
-  │   - usb0bulk10 (2ca3:1020 iface 10, ep 0x0b/0x8b, USB 3.0 5000 Mbps)
+  │   - s2_ap_hook_g3.bin (G3) / s2_ap_hook.bin (N3) @ 0x00051000 (TXDFE hard-blocked, 100% RX-only)
+  │   - 32 x 8 KiB async TX ring + zero-wait warm-DMA header over usb0bulk10 (USB 3.0)
   ▼
-E3T ARM64 Linux: /data/local/tmp/s2_sdr_daemon (-nostdlib)
-  ├── reads  /data/local/tmp/odji/menu.cmd       ("analog" / "close")
-  ├── reads  /data/local/tmp/odji/analog.cmd     (set-mode, search, capture)
-  ├── writes /data/local/tmp/odji/analog.status  (signal_db, temp_c, scan_mask)
-  └── writes /data/local/tmp/odji/sdr-canvas.bin (640x360 ARGB FFT + waterfall)
+E3T ARM64 Linux: /vendor/odji/s2_sdr_daemon (-nostdlib)
+  ├── 1 MiB lock-free USB3 baseband ring (live 133 us URB ingestion, zero field FIFO)
+  ├── Rolling Half-Field Beam-Racing TBC + 3-core AArch64 NEON demod & 4:3/16:9 band blit
+  ├── reads  /data/local/tmp/odji/analog.cmd       (mode, tune, scan, gain, record-toggle)
+  ├── writes /data/local/tmp/odji/analog.status    (signal_db, recording, scan_mask, frames)
+  ├── writes /tmp/odji-sdr-shm.bin + FUTEX_WAKE    (640x360 SHM with dirty_y0..dirty_y1)
+  └── writes /sdcard/DCIM/AnalG3N/AnalG3N_XXXX.avi (real-time Analog MJPEG DVR)
         │
         ▼
-dji_glasses (libodji_loader.so → /data/local/tmp/odji/mods/)
-  ├── mod_display_hook.so   (duss_hal_display_push_frame interposition + repush)
-  ├── mod_menu_inject.so    (injects "ODJI" row into stock sidebar)
-  ├── mod_analog_menu.so    (v0.3.0 settings menu: DIGITAL<->ANALOG, 11x8 grid, themes)
-  ├── mod_sdr_view.so       (blits sdr-canvas.bin 2x @ 1280x720 + BACK long-press)
-  └── mod_input_guard.so    (mutes stock EW input while overlay is active)
+dji_glasses (LD_PRELOAD: display_hook + input_guard + sounds + background + libodji_loader)
+  ├── mod_display_hook.so     (VSync-synced pre-push hook + opt-in AG3N USB Screen Mirror + keep-awake)
+  ├── mod_input_guard.so      (PLT key/touch isolation + queue drain + 250 ms cooldown)
+  ├── mod_sounds.so           (granular mute + hardware PWM volume + 6 sound profiles)
+  ├── mod_background.so       (home wallpaper & screensaver redirect, 7 AnalG3N OLED wallpapers)
+  ├── mod_cal_hide.so         (surgical O4 camera-calibration 15 s auto-hide capsule filter)
+  ├── mod_analog_menu.so      (AnalG3N DJI Native Cascade UI + Night Tint + Log Cleaner)
+  ├── mod_sdr_view.so         (FUTEX_WAIT + 3-core NEON dirty-band OLED blit + setup/revert popup)
+  └── mod_switch_aircraft.so  (native Status -> Switch Aircraft -> "Analog FPV")
 ```
 
 ---
@@ -59,98 +82,57 @@ dji_glasses (libodji_loader.so → /data/local/tmp/odji/mods/)
 
 | Directory | Purpose |
 |---|---|
-| [`installer/`](installer/README.txt) | Cross-platform One-Click Goggles 3 `v8.0` Permanent Analog FPV installer, prebuilt MIT open-source payload, reproducible `build_payload.sh`, and 4-tier recovery/reinstall menu |
-| [`sdr/`](sdr/README.md) | Internal Sparrow2 SDR stack: Cortex-M7 hook, ARM64 `s2_sdr_daemon`, freestanding `fm_cvbs_demod`, `/vendor/odji` boot hook, `usbfs`-only `die_probe`, LK dumper, and launcher |
-| [`mods/`](mods/README.md) | MIT `LD_PRELOAD` mod loader, crash guard, UI/SDR companion mods (`analog-menu`, `sdr-view`, `display-hook`, `menu-inject`, `input-guard`), and host tools |
-| [`tools/`](tools/README.md) | Lean host toolbox for DUML protocol (`tools/duml/`), N3/G3 ADB root & die status (`tools/root/`), and multi-gated partition backup/recovery (`tools/safe-restore/`) |
-| [`findings/`](findings/README.md) | Synthesized, verified technical findings on Sparrow2 SDR, root/SELinux/bootchain, mods/display, DUML/DUSS, and firmware matrices |
+| [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click **AnalG3N v9.0** Permanent Installer for Goggles 3 (`01.00.1600`), prebuilt MIT payload (mods, themes, 7 OLED wallpapers), `build_payload.sh`, and 4-tier recovery menu |
+| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Internal Sparrow2 SDR stack: Cortex-M7 hooks (`s2_ap_hook.c` for G3 & N3), freestanding ARM64 `s2_sdr_daemon` + MJPEG AVI DVR, rolling half-field `fm_cvbs_demod`, `/vendor/odji` boot hook, `die_probe`, and volatile launcher |
+| [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | MIT `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI/QoL mods (`analog-menu`, `sdr-view`, `display-hook`, `input-guard`, `sounds`, `background`, `cal-hide`, `switch-aircraft`) |
+| [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | Host toolbox including `g3_mirror.py` (1080p Live Screen Mirror & MP4 Recorder), DUML (`tools/duml/`), ADB root (`tools/root/`), and multi-gated partition backup/recovery (`tools/safe-restore/`) |
+| [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR, root/SELinux/bootchain, mods/display, and firmware matrices |
 
 ---
 
 ## Quick Start
 
-### Option A — One-Click Permanent Analog FPV on DJI Goggles 3 (v8.0)
-
-Target: **DJI Goggles 3 (`e3t_zv902`), Firmware `01.00.1600` (`10.00.67.17`)** — update via DJI Assistant 2 first if on an older build.
+### Option A — One-Click Permanent Install (DJI Goggles 3, fw `01.00.1600`)
 
 ```sh
 # macOS / Linux (or double-click installer/Install_Analog_FPV.command on macOS / installer/install.bat on Windows)
 ./installer/install.sh
 ```
 
-What happens automatically:
-1. Waits for USB-C / OTG connection (DUML `2ca3:0020` or active ADB) and verifies firmware compatibility.
-2. Enables session ADB root via DUML (`0x1b/07/60..6f`) and backs up stock `/vendor/lib64/gps.default.so` locally (`installer/backups/`) and on-device.
-3. Stages the open-source `v8.0` stack into `/vendor/odji/` (**zero `/system` writes**), verifies every MD5 + SELinux context (`u:object_r:vendor_file:s0`), runs a live `dlopen()` pre-flight test before installing the surgical 18-byte `/vendor/odji/b.so` hook, and launches the UI live.
-
 **In-goggles usage (no PC needed after install):**
-- Power on normally → boots 100% into stock DJI O4 digital mode.
-- Open **Status → Switch Aircraft → `Analog FPV`** to switch seamlessly to internal 5.8 GHz analog FPV.
-- Press the **5D button** in analog video for the live quick drawer (Band/Channel, `QUALITY COLOR` / `FAST B/W` / `RAW CLR`, `4:3` / `16:9`, PAL/NTSC, Antenna, Gain, Auto-Scan).
-- Select any DJI aircraft (or reboot) to return cleanly to 100% stock DJI O4.
+- Power on normally → boots 100% into stock DJI O4 digital mode with all AnalG3N QoL tweaks active.
+- **Hold 5D Stick UP (~0.6 s)** anywhere (or press **5D OK** in live Analog view) → opens the **AnalG3N Cascade Menu**:
+  - `UP / DOWN`: Move category / row / picker option
+  - `OK`: Open submenu / flip toggle / open radio picker / run action
+  - `LEFT / RIGHT`: Adjust inline sliders (`BUZZER VOLUME`) and navigate the 11×8 Channel Grid
+  - `BACK`: Step back one level (`Picker → Submenu → Rail → Close`)
+- Open **Status → Switch Aircraft → `Analog FPV`** to enter live 5.8 GHz analog FPV; select any DJI aircraft (or short-press `BACK` in live Analog view) to return cleanly to stock DJI O4.
+
+**Live Screen Mirror & Recording over USB-C:**
+```sh
+python3 tools/g3_mirror.py          # Native 1080p window + Web UI (http://127.0.0.1:8765) + OLED keep-awake
+python3 tools/g3_mirror.py --debug  # Show live FPS / Push Hz / Encode ms / Bitrate HUD
+```
 
 **Uninstall / Reinstall / Emergency Recovery:**
 ```sh
-# Opens interactive menu: [1] Uninstall, [2] Reinstall/Repair, [3] 4-Tier Backup Restore, [4] Status
-./installer/uninstall.sh
-
-# Or rebuild every open-source binary in installer/payload/ directly from source:
-./installer/build_payload.sh
+./installer/uninstall.sh          # Interactive menu: Uninstall / Reinstall / 4-Tier Restore / Status
+./installer/build_payload.sh      # Reproducibly rebuild all open-source binaries from source
 ```
 
-### Option B — Manual Build & Volatile Session Bringup (N3 & G3)
-
-### 1. ADB Root
-
-- **Goggles N3 (`fw 01.00.0900`):**
-  ```sh
-  # Probe the blackbox RCE handler (dry-run first, then --send --yes)
-  python3 tools/duml/exp_blackbox_rce.py --probe --send --yes
-
-  # Enable ADB root session (or run tools/root/n3_auto_root.sh on Linux host)
-  python3 tools/duml/exp_blackbox_rce.py --cmd "foo;sh /data/dji/boot-adb.sh" --send --yes
-  ```
-- **Goggles 3 (`fw 01.00.1400`):**
-  ```sh
-  python3 tools/root/adb_enable.py --send --yes
-  ```
-
-### 2. Back Up Your Partitions First (Read-Only)
-
-Before modifying anything, take a double-verified SHA-256 backup of all partitions (see [`tools/safe-restore/README.md`](tools/safe-restore/README.md)):
+### Option B — Temporary RAM-Only Session (Zero `/vendor` Writes, Goggles 3 & N3)
 
 ```sh
-python3 tools/safe-restore/safe_restore.py backup --out ~/goggles-backup
-```
-
-### 3. Build & Launch the Internal Sparrow2 SDR Stack
-
-`sdr/s2_ap_bringup.py` and `sdr/sparrow2_lk_dump.py` auto-detect both **Goggles N3 (`e3t_zv300`)** and **Goggles 3 (`e3t_zv902`)**, and run on both Linux and Windows (`libusb-win32` + WSL2 toolchain).
-
-```sh
-# 1. Cross-compile Sparrow2 Cortex-M7 hooks (N3 + G3) + ARM64 daemon + usbfs die_probe
-./sdr/build.sh
-
-# 2. Cross-compile UI/SDR mods via Android NDK r27c Docker image
-make -C mods docker
-
-# 3. Volatile bringup + deploy to /data/local/tmp/odji/ + 47-ch scan
-./sdr/odji_analog_start.sh
-
-# 4. Restore 100% stock Sparrow2 anytime (zero persistent flash writes)
-./sdr/odji_analog_start.sh --stop
+./sdr/odji_analog_start.sh        # Deploy to /data/local/tmp/odji/ + launch modded UI live
+./sdr/odji_analog_start.sh --stop # Revert RF & restore stock UI (or simply reboot goggles)
 ```
 
 ---
 
-## License & Legal Notice
+## License & Attribution
 
-Code and documentation are licensed under the **MIT License** — see [`LICENSE`](LICENSE) (and [`mods/NOTICE`](mods/NOTICE) for pattern attributions).
+Code and documentation are licensed under the **MIT License** — see [`LICENSE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE) and [`mods/NOTICE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/NOTICE).
 
-"DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. This project is independent research conducted strictly on personally owned hardware for interoperability and repair, and is not affiliated with or endorsed by DJI.
+**AnalG3N** ([`https://codeberg.org/yi5/AnalG3N`](https://codeberg.org/yi5/AnalG3N)) is derived from **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (`Copyright (c) 2026 LAP87`, MIT).
 
----
-
-## Contributing
-
-Pull requests need to be original work (or derived from public documentation), rebased on `main`, with the required `test` check green. What is accepted and what is not is spelled out in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+"DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. AnalG3N is an independent open-source project for personally owned hardware and is not affiliated with or endorsed by DJI.

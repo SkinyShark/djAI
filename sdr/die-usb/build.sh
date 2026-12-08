@@ -5,7 +5,8 @@
 set -e
 cd "$(dirname "$0")"
 
-clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O2 -Wall \
+AARCH64_CC="${AARCH64_CC:-clang --target=aarch64-linux-gnu}"
+$AARCH64_CC -mcpu=cortex-a53 -O2 -Wall \
     -fno-stack-protector -nostdlib -nostdinc -fno-builtin \
     -static -Wl,--build-id=none \
     -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 \

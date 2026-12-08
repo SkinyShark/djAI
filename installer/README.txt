@@ -1,5 +1,7 @@
 ========================================================================
-  OpenDJI — DJI Goggles 3 Permanent Analog FPV Installer (v8.0)
+  AnalG3N — DJI Goggles 3 Analog FPV & QoL Suite Installer (v9.0)
+  Primary Repo : https://codeberg.org/yi5/AnalG3N
+  Based on OpenDJI (https://github.com/LAP87/OpenDJI, MIT License)
 ========================================================================
 
 BEFORE YOU START (Firmware Requirement):
@@ -59,24 +61,40 @@ WHAT HAPPENS AUTOMATICALLY:
   4. Runs a /vendor write pre-flight check (never leaves /vendor mounted rw).
   5. Creates a verified backup of /vendor/lib64/gps.default.so (locally in
      backups/ and on-device).
-  6. Installs the v8.0 stack into /vendor/odji/ (0 /system writes), runs a
+  6. Installs the v9.0 stack into /vendor/odji/ (0 /system writes), runs a
      live dlopen() + HMI pre-flight check BEFORE patching gps.default.so,
      verifies all MD5s + SELinux labels, and launches the UI live.
 
 IN-GOGGLES USAGE (no PC required):
-  - On power-on, the goggles always boot 100% into stock DJI O4 digital mode.
+  - On power-on, the goggles always boot 100% into stock DJI O4 digital mode
+    with AnalG3N QoL mods active (15 s O4 camera-cal auto-hide, audio policy,
+    custom wallpapers, optional Night Green tint).
+  - Open AnalG3N Menu: Hold 5D Stick UP (~0.6 s) anywhere, or press 5D OK in
+                       live Analog view. Pure 4-button DJI Native Cascade:
+                       UP/DOWN move, OK toggle/open, BACK step back, LEFT/RIGHT
+                       adjust inline sliders (Buzzer Volume) & 11x8 Channel Grid.
+    * ANALOG FPV     : Start/Exit Analog, Band, Channel, QUALITY/FAST B/W/RAW,
+                       4:3/16:9/ZOOM, Antenna, Gain, Auto Search, Analog DVR
+    * AUDIO & BEEPS  : DJI Menu Beeps, DJI Warnings, AnalG3N Beeps, Hardware PWM
+                       Volume Slider (0-100%), 6 Sound Packs, Silent Preset
+    * DISPLAY & UI   : 7 Themes (incl. Night Green), System-Wide Stock UI Night
+                       Tint, Menu Side (Left/Right), 7 Built-In OLED Wallpapers
+    * WARNINGS & QOL : O4 Cam Cal Banner (Auto 15s / Always Hide / Stock),
+                       Startup Mode
+    * SYSTEM & LOGS  : Safe Internal Diagnostic Log Cleaner (SD never touched),
+                       Live Telemetry Stats, Diagnostic Capture
   - Switch to Analog : Status -> Switch Aircraft -> "Analog FPV"
-  - Open Quick HUD   : Press 5D Center (OK) in live Analog view
-                       Tab 1 (TUNE & VIDEO): Band, Channel, QUALITY / FAST B/W /
-                       RAW, 4:3 / 16:9 / ZOOM, Antenna, RX Gain, Auto Search
-                       Tab 2 (DISPLAY & MORE): Live Theme switcher (6 themes),
-                       PAL/NTSC, Fine Tune, 11x8 Channel Grid, Live Stats
-  - Return to DJI O4 : Select any DJI aircraft or reboot the goggles.
+  - Return to DJI O4 : Select any DJI aircraft, short-press BACK in live Analog
+                       view, or reboot the goggles.
 
-PERFORMANCE (v8.0, measured live on DJI Goggles 3):
-  - QUALITY COLOR : ~37 FPS PAL / ~44 FPS NTSC (2D comb, NEON demod, static TNR)
-  - FAST B/W      : ~43-45 FPS PAL / ~52-55 FPS NTSC (4-tap anti-alias)
-  - RAW CLR       : ~37 FPS PAL / ~44 FPS NTSC (unfiltered color)
+PERFORMANCE (v9.0 Reworked Low-Latency Pipeline on DJI Goggles 3):
+  - Rolling Half-Field Beam-Racing TBC (zero-queue 1 MiB USB3 ring, 32x8 KiB
+    Sparrow2 M7 TX ring, zero-wait warm DMA header, cross-process futex wakeup,
+    3-core AArch64 NEON dirty-band OLED blit — no stale field FIFO queuing!).
+  - QUALITY COLOR : 50 FPS PAL / 60 FPS NTSC half-field beam-raced (~25-35 ms
+                    target glass-to-glass, 2D PAL comb, NEON 4:3/16:9 band blit)
+  - FAST B/W      : 50 FPS PAL / 60 FPS NTSC (4-tap anti-alias, ultra-low load)
+  - RAW CLR       : Unfiltered color debug mode
   - 100% RX-only (TXDFE registers hard-blocked in the M7 hook).
 
 MAINTENANCE, REINSTALL & EMERGENCY RECOVERY:
@@ -88,7 +106,7 @@ MAINTENANCE, REINSTALL & EMERGENCY RECOVERY:
         Automatically falls back to option [3] if uninstall.sh is missing/fails.
 
     [2] Reinstall / Repair (./install.sh --reinstall)
-        Rewrites all v8.0 files, permissions, SELinux labels, and boot hook,
+        Rewrites all v9.0 files, permissions, SELinux labels, and boot hook,
         clears stale crash-guard/DISABLED files, and can repair a damaged
         gps.default.so from stock backup.
 

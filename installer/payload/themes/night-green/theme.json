@@ -1,0 +1,13 @@
+{
+  "name": "Night Green",
+  "text": "#D8FFE0",
+  "data": "#6CFF8A",
+  "accent": "#2EE658",
+  "ground": "#061108",
+  "quiet": "#68A874",
+  "border": "#28B84A",
+  "line": "#14331B",
+  "bg_alpha": 236,
+  "panel": { "x": 28, "y": 32, "w": 1220, "h": 840 },
+  "font_scale": 2
+}

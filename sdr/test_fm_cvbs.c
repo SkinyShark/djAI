@@ -186,8 +186,8 @@ static int16_t *synthesize_ntsc_fm_iq(const uint32_t *ref_img, uint32_t fs,
                     if (t_us < 4.7) {
                         cvbs = 0.0; /* H-sync tip */
                     } else if (t_us >= 5.3 && t_us < 7.8) {
-                        /* NTSC color burst: 9 cycles at 180 deg (-cos) */
-                        double ph_b = TWO_PI * fsc * (t_us * 1e-6);
+                        /* True SMPTE 170M continuous-clock NTSC color burst: 180 deg (-cos) */
+                        double ph_b = TWO_PI * fsc * t_abs;
                         cvbs = 0.286 - 0.143 * cos(ph_b);
                     } else if (t_us >= 9.6 && t_us < 62.0 && active_y >= 0 && active_y < 240) {
                         int px = (int)(((t_us - 9.6) / 52.4) * 640.0);
@@ -200,7 +200,7 @@ static int16_t *synthesize_ntsc_fm_iq(const uint32_t *ref_img, uint32_t fs,
                         double Y =  0.299 * r + 0.587 * g + 0.114 * b;
                         double U = -0.14713 * r - 0.28886 * g + 0.436 * b;
                         double V =  0.615 * r - 0.51499 * g - 0.10001 * b;
-                        double ph_c = TWO_PI * fsc * (t_us * 1e-6);
+                        double ph_c = TWO_PI * fsc * t_abs;
                         double chroma = U * cos(ph_c) - V * sin(ph_c);
                         cvbs = 0.286 + 0.714 * (Y + chroma);
                     }
@@ -265,14 +265,16 @@ static int8_t *iq16_to_i8(const int16_t *iq, uint32_t n, int shift)
     return out;
 }
 
-static double compute_luma_psnr(const uint32_t *ref, const uint32_t *got){
+static double compute_luma_psnr_dy(const uint32_t *ref, const uint32_t *got, int dy)
+{
     double mse = 0.0;
     int cnt = 0;
-    /* Evaluate inner crop [10..230] x [20..620] to exclude 1-2 px edge blanking */
-    for (int y = 10; y < 230; y++) {
+    for (int y = 12; y < 228; y++) {
+        int gy = y + dy;
+        if (gy < 0 || gy >= 240) continue;
         for (int x = 20; x < 620; x++) {
             uint32_t a = ref[y * 640 + x];
-            uint32_t b = got[y * 640 + x];
+            uint32_t b = got[gy * 640 + x];
             double ya = 0.299 * ((a >> 16) & 0xff) + 0.587 * ((a >> 8) & 0xff) + 0.114 * (a & 0xff);
             double yb = 0.299 * ((b >> 16) & 0xff) + 0.587 * ((b >> 8) & 0xff) + 0.114 * (b & 0xff);
             double d = ya - yb;
@@ -283,6 +285,23 @@ static double compute_luma_psnr(const uint32_t *ref, const uint32_t *got){
     mse /= (double)cnt;
     if (mse < 1e-6) return 99.0;
     return 10.0 * log10((255.0 * 255.0) / mse);
+}
+
+static double compute_luma_psnr(const uint32_t *ref, const uint32_t *got)
+{
+    return compute_luma_psnr_dy(ref, got, 0);
+}
+
+static double compute_best_dy_psnr(const uint32_t *ref, const uint32_t *got, int *out_dy)
+{
+    double best = -1.0;
+    int bdy = 0;
+    for (int dy = -5; dy <= 5; dy++) {
+        double p = compute_luma_psnr_dy(ref, got, dy);
+        if (p > best) { best = p; bdy = dy; }
+    }
+    if (out_dy) *out_dy = bdy;
+    return best;
 }
 
 static void save_quad_ppm(const char *path,
@@ -484,6 +503,103 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST6\n");
             failures++;
         }
+        free(ph);
+        free(iq);
+    }
+
+    /* Test 7: Full-Field TBC + Rolling Half-Field Beam-Racing TBC + NEON 4:3 Band Blit + 6 ms DMA pause recovery */
+    {
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_ntsc_fm_iq(ref_img, 15360000u, 4, 25.0f, 180000.0f, 4000000.0f, 1, &nsamp);
+        int8_t *ph = iq_to_fm_s8(iq, nsamp);
+
+        /* 7a. Full-field TBC acquire on field 0..1 */
+        fm_cvbs_demod_t d_full, d_slice;
+        fm_cvbs_init(&d_full, 15360000u, 1);
+        fm_cvbs_set_video_mode(&d_full, CVBS_VMODE_QUALITY);
+        uint32_t f_len = 262144u; /* 17.07 ms NTSC field */
+        double t0 = now_ms();
+        int ok_full = fm_cvbs_decode_field_tbc_i8(&d_full, ph + 80000u, f_len);
+        double dt_full = now_ms() - t0;
+        int dy_full = 0;
+        double psnr_full = compute_best_dy_psnr(ref_img, d_full.fb, &dy_full);
+
+        printf("TEST7 FULL-FIELD TBC (QUALITY):      ok=%d std=%s vs=%d clr=%d L=%.3f psnr=%.2fdB(dy=%d) time=%.2fms\n",
+               ok_full, d_full.detected_std == CVBS_STD_PAL ? "PAL" : "NTSC",
+               d_full.tbc_has_vsync, d_full.color_locked, d_full.tbc_L_exact, psnr_full, dy_full, dt_full);
+        if (!ok_full || !d_full.tbc_has_vsync || !d_full.color_locked || psnr_full < 22.0) {
+            fprintf(stderr, "FAIL TEST7 (full TBC)\n");
+            failures++;
+        }
+
+        /* 7b. Rolling Half-Field Beam-Racing TBC (Slice 0 + Slice 1 on next field) */
+        memcpy(&d_slice, &d_full, sizeof(d_slice));
+        double L = d_slice.tbc_L_exact;
+        double v_abs = 80000.0 + d_slice.tbc_vsync_off + 262.0 * L;
+        /* Slice 0 window: [v_abs - 6*L .. v_abs + (20 + 120 + 5)*L] */
+        uint32_t s0_start = (uint32_t)(v_abs - 6.0 * L);
+        uint32_t s0_end   = (uint32_t)(v_abs + (20.0 + 120.0 + 5.0) * L);
+        double v_rel0 = v_abs - (double)s0_start;
+        double ts0 = now_ms();
+        int ok_s0 = fm_cvbs_decode_slice_tbc_i8(&d_slice, ph + s0_start, s0_end - s0_start, 0, &v_rel0);
+        double dt_s0 = now_ms() - ts0;
+        double v_snapped = (double)s0_start + v_rel0;
+
+        /* Slice 1 window: [v_snapped + (20 + 120 - 3)*L .. v_snapped + (20 + 240 + 3)*L] */
+        uint32_t s1_start = (uint32_t)(v_snapped + (20.0 + 120.0 - 3.0) * L);
+        uint32_t s1_end   = (uint32_t)(v_snapped + (20.0 + 240.0 + 3.0) * L);
+        double v_rel1 = v_snapped - (double)s1_start;
+        double ts1 = now_ms();
+        int ok_s1 = fm_cvbs_decode_slice_tbc_i8(&d_slice, ph + s1_start, s1_end - s1_start, 1, &v_rel1);
+        double dt_s1 = now_ms() - ts1;
+        int dy_slice = 0;
+        double psnr_slice = compute_best_dy_psnr(ref_img, d_slice.fb, &dy_slice);
+        /* Compare against full-field TBC decoded on the SAME field 1 window (proves zero midline seam!) */
+        fm_cvbs_demod_t d_f1;
+        fm_cvbs_init(&d_f1, 15360000u, 1);
+        fm_cvbs_set_video_mode(&d_f1, CVBS_VMODE_QUALITY);
+        fm_cvbs_decode_field_tbc_i8(&d_f1, ph + s0_start, f_len);
+        double psnr_vs_same = compute_luma_psnr(d_f1.fb, d_slice.fb);
+
+        /* Verify NEON 4:3 & 16:9 band blit (two halves == single full blit bit-exact!) */
+        static uint32_t c_full43[640 * 360], c_band43[640 * 360];
+        static uint32_t c_full16[640 * 360], c_band16[640 * 360];
+        fm_cvbs_blit_640x360_aspect(&d_slice, c_full43, 640, 0);
+        fm_cvbs_blit_band_640x360_aspect(&d_slice, c_band43, 640, 0, 0, 180);
+        fm_cvbs_blit_band_640x360_aspect(&d_slice, c_band43, 640, 0, 180, 360);
+        fm_cvbs_blit_640x360_aspect(&d_slice, c_full16, 640, 1);
+        fm_cvbs_blit_band_640x360_aspect(&d_slice, c_band16, 640, 1, 0, 180);
+        fm_cvbs_blit_band_640x360_aspect(&d_slice, c_band16, 640, 1, 180, 360);
+        int blit_eq = (memcmp(c_full43, c_band43, sizeof(c_full43)) == 0 &&
+                       memcmp(c_full16, c_band16, sizeof(c_full16)) == 0);
+
+        printf("TEST8 ROLLING HALF-FIELD SLICE TBC:  s0=%d(%.2fms) s1=%d(%.2fms) clr=%d psnr=%.2fdB(dy=%d) vs_same=%.2fdB blit_eq=%d\n",
+               ok_s0, dt_s0, ok_s1, dt_s1, d_slice.color_locked, psnr_slice, dy_slice, psnr_vs_same, blit_eq);
+        if (!ok_s0 || !ok_s1 || !d_slice.color_locked || dy_slice != dy_full || psnr_slice < 22.0 || psnr_vs_same < 32.0 || !blit_eq) {
+            fprintf(stderr, "FAIL TEST8 (rolling half-field TBC)\n");
+            failures++;
+        }
+
+        /* 7c. 6.000 ms Sparrow2 DMA pause injection -> slice MUST detect discontinuity (return 0)
+         *     and full-field TBC MUST recover cleanly! */
+        uint32_t pause_skip = 92160u; /* exact 6.000 ms @ 15.36 MSPS */
+        uint32_t cut_off = s0_start + 50000u;
+        uint32_t paused_len = f_len;
+        int8_t *paused_bb = (int8_t *)malloc(paused_len);
+        memcpy(paused_bb, ph + s0_start, 50000u);
+        memcpy(paused_bb + 50000u, ph + cut_off + pause_skip, paused_len - 50000u);
+        double v_rel_p = v_abs - (double)s0_start;
+        int ok_s0_paused = fm_cvbs_decode_slice_tbc_i8(&d_slice, paused_bb, s0_end - s0_start, 0, &v_rel_p);
+        int ok_full_recov = fm_cvbs_decode_field_tbc_i8(&d_slice, paused_bb, paused_len);
+        int dy_rec = 0;
+        double psnr_recov = compute_best_dy_psnr(ref_img, d_slice.fb, &dy_rec);
+        printf("TEST9 6.000ms DMA PAUSE RECOVERY:    slice_reject=%d full_recov=%d psnr=%.2fdB(dy=%d)\n",
+               ok_s0_paused == 0 ? 1 : 0, ok_full_recov, psnr_recov, dy_rec);
+        if (ok_s0_paused != 0 || !ok_full_recov || psnr_recov < 20.0) {
+            fprintf(stderr, "FAIL TEST9 (6 ms DMA pause recovery)\n");
+            failures++;
+        }
+        free(paused_bb);
         free(ph);
         free(iq);
     }

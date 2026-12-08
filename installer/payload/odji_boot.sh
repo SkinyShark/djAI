@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# /vendor/odji/odji_boot.sh — Permanent Analog Source boot launcher for DJI Goggles 3
+# /vendor/odji/odji_boot.sh — AnalG3N Boot Launcher for DJI Goggles 3 (based on OpenDJI)
 #
 # Runs once per normal boot inside u:r:dji_services:s0 (triggered by /vendor/lib64/libodji_boot.so).
 # Keeps Sparrow2 100% STOCK DJI O4 DIGITAL until the user chooses:
@@ -33,9 +33,40 @@ if [ -f "$STATE_DIR/DISABLED" ]; then
     exit 0
 fi
 
-# 3. Ensure writable themes directory exists (survives /data wipes)
-if [ ! -d "$STATE_DIR/themes" ] && [ -d "$VENDOR_DIR/themes" ]; then
-    cp -r "$VENDOR_DIR/themes" "$STATE_DIR/themes" 2>/dev/null || true
+# 3. Ensure writable themes & custom bg directories exist and pick up new bundled themes/wallpapers
+mkdir -p "$STATE_DIR/themes" "$STATE_DIR/bg" 2>/dev/null || true
+if [ -d "$VENDOR_DIR/themes" ]; then
+    for td in "$VENDOR_DIR/themes"/*; do
+        [ -d "$td" ] || continue
+        tname="$(basename "$td")"
+        if [ ! -d "$STATE_DIR/themes/$tname" ]; then
+            cp -r "$td" "$STATE_DIR/themes/$tname" 2>/dev/null || true
+        fi
+    done
+fi
+if [ -d "$VENDOR_DIR/bg" ]; then
+    for bf in "$VENDOR_DIR/bg"/*.jpg; do
+        [ -f "$bf" ] || continue
+        bname="$(basename "$bf")"
+        cp "$bf" "$STATE_DIR/bg/$bname" 2>/dev/null || true
+    done
+fi
+# Default Home Wallpaper on AnalG3N launch: branded AnalG3N Topo
+# Seed on first launch, migrate legacy pre-wallpaper config, or heal a missing wallpaper path.
+# Explicit user selection of STOCK DJI (persisted with bg_rev=1) is always preserved.
+if [ -f "$STATE_DIR/bg/analg3n_topo.jpg" ]; then
+    if [ ! -f "$STATE_DIR/bg.conf" ]; then
+        printf 'home=%s/bg/analg3n_topo.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+    else
+        HOME_VAL="$(grep '^home=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
+        IDLE_LINE="$(grep '^idle=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 || true)"
+        [ -n "$IDLE_LINE" ] || IDLE_LINE="idle=stock"
+        if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
+            printf 'home=%s/bg/analg3n_topo.jpg\n%s\n' "$STATE_DIR" "$IDLE_LINE" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+        elif ! grep -q '^bg_rev=1$' "$STATE_DIR/analog.conf" 2>/dev/null && grep -q '^home=stock$' "$STATE_DIR/bg.conf" 2>/dev/null; then
+            printf 'home=%s/bg/analg3n_topo.jpg\n%s\n' "$STATE_DIR" "$IDLE_LINE" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+        fi
+    fi
 fi
 
 # Clean any stale runtime lock/canvas/popup files from a previous session
@@ -98,13 +129,11 @@ export EXTERNAL_STORAGE=/sdcard
 export ASEC_MOUNTPOINT=/mnt/asec
 export DOWNLOAD_CACHE=/data/cache
 
-# NOTE: mod_display_hook.so is intentionally NOT preloaded. It triggers a
-# SIGSEGV in the stock McTutorial first-run state machine (runStateMachine,
-# fault addr 0x7c) when the modded UI launches at boot, crash-looping back to
-# the stock UI via the watchdog. Dropping it from LD_PRELOAD lets the modded UI
-# boot cleanly (analog RF + menu verified on G3). Re-add once display_hook.c's
-# null-surface bug during first-run is fixed.
-LD_PRELOAD="$VENDOR_DIR/libodji_loader.so" \
+# Preload interposing mods (exact same /vendor/odji/mods path as ODJI_MODS_DIR
+# so Bionic deduplicates dlopen). mod_display_hook.so v0.2.0 lazy-resolves
+# duss_hal_display_push_frame and guards NULL surfaces, fixing the prior
+# McTutorial first-run crash while giving VSync-synced menu & Night Tint pushes.
+LD_PRELOAD="$VENDOR_DIR/mods/mod_display_hook.so:$VENDOR_DIR/mods/mod_input_guard.so:$VENDOR_DIR/mods/mod_sounds.so:$VENDOR_DIR/mods/mod_background.so:$VENDOR_DIR/libodji_loader.so" \
 ODJI_MODS_DIR="$VENDOR_DIR/mods" \
 ODJI_STATE_DIR="$STATE_DIR" \
 /system/bin/dji_glasses -g -f >"$STATE_DIR/ui.log" 2>&1 </dev/null &

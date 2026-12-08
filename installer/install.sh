@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# OpenDJI — One-Click Permanent Analog FPV Installer (macOS / Linux)
+# AnalG3N — One-Click Permanent Analog FPV & QoL Installer (macOS / Linux)
+# https://codeberg.org/yi5/AnalG3N (based on OpenDJI)
 set -euo pipefail
 cd "$(dirname "$0")"
 

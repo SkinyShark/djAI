@@ -201,14 +201,21 @@ static void bg_load_conf(char *buf, size_t n)
         if (got < 0) got = 0;
         buf[got] = 0;
     }
-    if (!bg_has_key(buf, "home") && access(BG_DIR "/home.jpg", R_OK) == 0)
-        bg_append(buf, n, "home=" BG_DIR "/home.jpg\n");
+    if (!bg_has_key(buf, "home")) {
+        if (access(BG_DIR "/home.jpg", R_OK) == 0)
+            bg_append(buf, n, "home=" BG_DIR "/home.jpg\n");
+        else if (access(BG_DIR "/analg3n_topo.jpg", R_OK) == 0)
+            bg_append(buf, n, "home=" BG_DIR "/analg3n_topo.jpg\n");
+    }
     if (!bg_has_key(buf, "idle") && access(BG_DIR "/idle.jpg", R_OK) == 0)
         bg_append(buf, n, "idle=" BG_DIR "/idle.jpg\n");
 }
 
 static int bg_should_serve(const char *path, char *out, size_t n)
 {
+    if (!path || path[0] != '/') return 0;
+    const char *key = NULL, *fallback = NULL;
+    if (!bg_key_for(bg_basename(path), &key, &fallback)) return 0;
     char conf[BG_MAX];
     bg_load_conf(conf, sizeof conf);
     if (!bg_redirect(path, conf, out, n)) return 0;

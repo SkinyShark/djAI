@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-OpenDJI — One-Click Permanent Analog FPV Installer (v8.0)
+AnalG3N — One-Click Permanent Analog FPV & QoL Installer (v9.0)
+https://codeberg.org/yi5/AnalG3N (based on OpenDJI, MIT License)
 for DJI Goggles 3 (e3t_zv902, Firmware 01.00.1600 / 10.00.67.17).
 
 Features:
@@ -14,8 +15,8 @@ Features:
      so writes are routed through the dji_services domain (blackbox RCE, the same
      two-domain path as tools/root/vendor_push.py) with no manual steps. Remounts
      /vendor back to ro and aborts only if neither domain can write.
-  5. Upgrades or freshly installs the complete permanent /vendor/odji v8.0
-     Analog FPV stack (zero /system writes, zero proprietary DJI blobs shipped):
+  5. Upgrades or freshly installs the complete permanent /vendor/odji v9.0
+     AnalG3N Analog FPV & QoL stack (zero /system writes, zero proprietary DJI blobs shipped):
        - Full local + on-device backup of stock /vendor/lib64/gps.default.so
        - Surgical 18-byte DT_NEEDED patch (libandroid_net.so -> /vendor/odji/b.so)
        - Live dlopen() + HMI pre-flight verification BEFORE touching gps.default.so
@@ -118,8 +119,8 @@ def fail(msg: str) -> None:
 
 def banner() -> None:
     print(c("36;1", "=" * 68))
-    print(c("36;1", "   OpenDJI — DJI Goggles 3 Permanent Analog FPV Installer (v8.0)"))
-    print(c("36;1", "   Sparrow2 Internal 5.8 GHz SDR | 37-45 FPS | 100% RX-Only"))
+    print(c("36;1", "   AnalG3N — DJI Goggles 3 Analog FPV & QoL Installer (v9.0)"))
+    print(c("36;1", "   https://codeberg.org/yi5/AnalG3N | Based on OpenDJI | RX-Only"))
     print(c("36;1", "=" * 68))
     print()
 
@@ -555,11 +556,14 @@ REQUIRED_PAYLOAD = [
     "mods/mod_analog_menu.so",
     "mods/mod_sdr_view.so",
     "mods/mod_switch_aircraft.so",
+    "mods/mod_sounds.so",
+    "mods/mod_background.so",
+    "mods/mod_cal_hide.so",
 ]
 
 
 def verify_local_payload() -> dict[str, str]:
-    info("Verifying local v8.0 installer payload...")
+    info("Verifying local v9.0 AnalG3N installer payload...")
     hashes: dict[str, str] = {}
     for rel in REQUIRED_PAYLOAD:
         p = PAYLOAD_DIR / rel
@@ -933,8 +937,8 @@ def run_install(
     # dji_services domain can read it (it cannot read /data/local/tmp shell_data_file),
     # so the same staging dir works whichever domain performs the /vendor write.
     stage = "/data/dji/odji_install_stage"
-    info("Pushing v8.0 files to temporary staging folder on the goggles...")
-    adb.shell(f"mkdir -p /data/dji; rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes /data/local/tmp/odji_backup")
+    info("Pushing AnalG3N v9.0 files to temporary staging folder on the goggles...")
+    adb.shell(f"mkdir -p /data/dji; rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes {stage}/bg /data/local/tmp/odji_backup")
 
     for rel in REQUIRED_PAYLOAD:
         adb.push(PAYLOAD_DIR / rel, f"{stage}/{rel}")
@@ -942,6 +946,11 @@ def run_install(
     if themes_src.is_dir():
         for entry in sorted(themes_src.iterdir()):
             adb.push(entry, f"{stage}/themes/{entry.name}")
+    bg_src = PAYLOAD_DIR / "bg"
+    if bg_src.is_dir():
+        for entry in sorted(bg_src.iterdir()):
+            if entry.is_file():
+                adb.push(entry, f"{stage}/bg/{entry.name}")
 
     adb.push(stock_gps, f"{stage}/gps.default.so.stock")
     adb.push(stock_gps, "/data/local/tmp/odji_backup/gps.default.so.stock")
@@ -949,12 +958,12 @@ def run_install(
     ok("All files staged on the goggles.")
 
     # Phase 1: Install /vendor/odji/* (WITHOUT touching /vendor/lib64/gps.default.so yet!)
-    info("Installing /vendor/odji/ (v8.0 stack + UI mods + boot launcher)...")
+    info("Installing /vendor/odji/ (AnalG3N v9.0 low-latency stack + QoL mods + wallpapers + boot hook)...")
     # One command per line (no `\` continuations): vendor_write joins these with
     # ` && ` when the dji_services RCE performs the write. chcon is `|| true`
     # because files created by dji_services already inherit the vendor_file label.
     install_odji_cmd = f"""rm -rf /vendor/odji
-mkdir -p /vendor/odji/mods /vendor/odji/themes
+mkdir -p /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg
 cp {stage}/s2_ap_hook_g3.bin /vendor/odji/
 cp {stage}/s2_ap_hook.bin /vendor/odji/
 cp {stage}/s2_sdr_daemon /vendor/odji/
@@ -968,8 +977,10 @@ cp {stage}/uninstall.sh /vendor/odji/
 cp {stage}/gps.default.so.stock /vendor/odji/
 cp {stage}/mods/*.so /vendor/odji/mods/
 sh -c "cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true"
-chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
+sh -c "cp {stage}/bg/*.jpg /vendor/odji/bg/ 2>/dev/null || true"
+chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
 chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so
+sh -c "chmod 644 /vendor/odji/bg/*.jpg 2>/dev/null || true"
 sh -c "chcon -R u:object_r:vendor_file:s0 /vendor/odji || true\""""
     vendor_write(adb, install_odji_cmd, keep_ro=True)
 
@@ -1047,8 +1058,10 @@ mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so""", keep_ro=
     frames = adb.shell("cat /data/local/tmp/odji/frames 2>/dev/null || true", check=False).stdout.strip()
 
     print()
-    if "mods loaded: 5" in loader_log and "Analog FPV' hook ACTIVE" in sa_log and "s2_sdr_daemon" in procs:
-        ok("Live verification PASSED! All 5 UI mods + s2_sdr_daemon are active.")
+    m_loaded = re.search(r"mods loaded:\s*(\d+)", loader_log)
+    n_loaded = int(m_loaded.group(1)) if m_loaded else 0
+    if n_loaded >= 8 and "Analog FPV' hook ACTIVE" in sa_log and "s2_sdr_daemon" in procs:
+        ok(f"Live verification PASSED! All {n_loaded} UI/QoL mods + s2_sdr_daemon are active.")
         if frames:
             ok(f"Display render health: {frames}")
     else:
@@ -1057,13 +1070,14 @@ mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so""", keep_ro=
 
     print()
     print(c("32;1", "=" * 68))
-    print(c("32;1", "  DONE! Permanent Analog FPV (v8.0) is installed!"))
+    print(c("32;1", "  DONE! AnalG3N (v9.0, based on OpenDJI) is installed!"))
     print(c("32;1", "=" * 68))
     print("  In-goggles usage (no PC required):")
-    print("    1. Power on normally (boots 100% into stock DJI O4 mode)")
-    print("    2. Open menu -> Status -> Switch Aircraft -> 'Analog FPV'")
-    print("    3. In live Analog view: press 5D Center (OK) for the 2-tab Quick HUD")
-    print("       (Band, Channel, QUALITY/FAST B/W/RAW, 4:3/16:9, Antenna, Gain, Theme)")
+    print("    1. Power on normally (boots 100% into stock DJI O4 with QoL active)")
+    print("    2. Hold 5D Stick UP (~0.6 s) to open the AnalG3N Cascade Menu")
+    print("       (Analog FPV + DVR, Audio Volume & Sound Packs, Night Tint,")
+    print("        OLED Wallpapers, 15 s O4 Cam Cal Auto-Hide, Safe Log Cleaner)")
+    print("    3. Or open Status -> Switch Aircraft -> 'Analog FPV'")
     print("    4. Return to DJI O4: select any DJI aircraft or reboot the goggles")
     print()
     print(f"  Stock backup saved to : {backup_dir}")
@@ -1299,7 +1313,7 @@ def run_recover(adb: Adb) -> None:
 def run_recovery_menu(adb: Adb, hashes: dict[str, str], dry_run: bool, skip_fw_check: bool, assume_yes: bool) -> None:
     print(c("36;1", "  Maintenance & Recovery Menu:"))
     print("    [1] Uninstall        — Remove completely & restore 100% stock /vendor")
-    print("    [2] Reinstall/Repair — Cleanly reinstall v8.0 (repairs files, SELinux, crash guard)")
+    print("    [2] Reinstall/Repair — Cleanly reinstall v9.0 (repairs files, SELinux, crash guard)")
     print("    [3] Backup Restore   — Emergency stock restore from backup (or 18-byte inverse)")
     print("    [4] Show Status      — Read-only device, firmware & RF status check")
     print("    [5] Recover          — Unstick USB/OTG mode & restore stock (power-cycle guide)")
@@ -1336,10 +1350,10 @@ def run_status(adb: Adb) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="OpenDJI Goggles 3 Permanent Analog FPV Installer (v8.0)")
+    ap = argparse.ArgumentParser(description="AnalG3N Permanent Analog FPV & QoL Installer (v9.0)")
     ap.add_argument("--dry-run", action="store_true", help="Verify device & create backup only, write nothing to /vendor")
     ap.add_argument("--uninstall", action="store_true", help="Remove /vendor/odji and restore stock /vendor")
-    ap.add_argument("--reinstall", action="store_true", help="Cleanly reinstall / repair v8.0 (files, SELinux, crash guard)")
+    ap.add_argument("--reinstall", action="store_true", help="Cleanly reinstall / repair v9.0 (files, SELinux, crash guard)")
     ap.add_argument("--restore-backup", nargs="?", const="", default=None, metavar="PATH",
                     help="Emergency restore of stock gps.default.so from backup (or 18-byte inverse)")
     ap.add_argument("--menu", action="store_true", help="Interactive menu (Uninstall / Reinstall / Backup Restore / Status / Recover)")
