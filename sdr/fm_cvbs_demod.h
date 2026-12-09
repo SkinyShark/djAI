@@ -131,6 +131,7 @@ typedef struct {
 
     /* Streaming rolling-TBC lock state (exported by full-field & slice TBC) */
     double   tbc_L_exact;
+    int      hole_s, hole_e;      /* strip decode: sample range without RF data (hole_e <= hole_s: none) */
     double   tbc_vsync_off;
     float    tbc_sync_thr;
     float    tbc_span;

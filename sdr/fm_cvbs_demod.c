@@ -1628,13 +1628,13 @@ static float    s_lo_sin[CVBS_OUT_W] __attribute__((aligned(16)));
 #if CVBS_HAS_NEON
 static inline float32x4_t neon_box7_f32(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t v_inv7)
 {
-    float32x4_t s = vaddq_f32(a, b);
-    s = vaddq_f32(s, vextq_f32(a, b, 1));
-    s = vaddq_f32(s, vextq_f32(a, b, 2));
-    s = vaddq_f32(s, vextq_f32(a, b, 3));
-    s = vaddq_f32(s, vextq_f32(b, c, 1));
-    s = vaddq_f32(s, vextq_f32(b, c, 2));
-    return vmulq_f32(s, v_inv7);
+    /* Balanced tree: the in-order A55 pays 4 cycles of latency per add of a serial chain */
+    float32x4_t s0 = vaddq_f32(a, b);
+    float32x4_t s1 = vaddq_f32(vextq_f32(a, b, 1), vextq_f32(a, b, 2));
+    float32x4_t s2 = vaddq_f32(vextq_f32(a, b, 3), vextq_f32(b, c, 1));
+    s0 = vaddq_f32(s0, vextq_f32(b, c, 2));
+    s1 = vaddq_f32(s1, s2);
+    return vmulq_f32(vaddq_f32(s0, s1), v_inv7);
 }
 
 static inline uint8x8_t neon_f32x8_to_u8(float32x4_t lo, float32x4_t hi)
@@ -1711,6 +1711,46 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
         float *__restrict__ const lb = ws->lb;
         if (is_quality) {
             /* Explicit 8-wide NEON FM click despike + 4-wide NEON 9-tap zero-phase 5.5 MHz Hamming-sinc FIR */
+#if CVBS_HAS_NEON && defined(__aarch64__)
+            /* Fixed-point path: despike and FIR run 8 samples wide in int16 (Q6 samples, Q15 taps) and
+             * only the result is converted to float; about a third fewer instructions than the float
+             * path on the in-order A55. Rounding error <= 0.05 input codes. */
+            {
+                int16_t r16[CVBS_LINE_BUF_N + 32];
+                const int8_t *__restrict__ const bbs = bb + w_start - 4;
+                const int n_raw = w_len + 8;
+                const int16x8_t v_104 = vdupq_n_s16(104);
+                int k = 0;
+                for (; k + 8 <= n_raw; k += 8) {
+                    int8x8_t v_l = vld1_s8(bbs + k - 1);
+                    int8x8_t v_c = vld1_s8(bbs + k);
+                    int8x8_t v_r = vld1_s8(bbs + k + 1);
+                    int16x8_t vc2  = vshlq_n_s16(vmovl_s8(v_c), 1);
+                    int16x8_t vsum = vaddl_s8(v_l, v_r);
+                    uint16x8_t sp  = vcgtq_s16(vabdq_s16(vc2, vsum), v_104);
+                    vst1q_s16(r16 + k, vshlq_n_s16(vbslq_s16(sp, vsum, vc2), 6));
+                }
+                for (; k < n_raw; k++) {
+                    int c2 = 2 * (int)bbs[k], sm = (int)bbs[k - 1] + (int)bbs[k + 1];
+                    int df = c2 - sm; if (df < 0) df = -df;
+                    r16[k] = (int16_t)(((df > 104) ? sm : c2) * 64);
+                }
+                for (k = n_raw; k < n_raw + 8; k++) r16[k] = r16[n_raw - 1];
+                const float scale = 0.5f * (float)sign / 64.0f;
+                const float32x4_t v_scale = vdupq_n_f32(scale);
+                for (k = 0; k < w_len; k += 8) {     /* may run up to 7 samples past w_len: lb has room */
+                    const int16_t *p = r16 + k + 4;
+                    int16x8_t acc = vqrdmulhq_n_s16(vld1q_s16(p), 23407);
+                    int16x8_t t1  = vqrdmulhq_n_s16(vaddq_s16(vld1q_s16(p - 1), vld1q_s16(p + 1)),  7005);
+                    int16x8_t t2  = vqrdmulhq_n_s16(vaddq_s16(vld1q_s16(p - 2), vld1q_s16(p + 2)), -2746);
+                    int16x8_t t3  = vqrdmulhq_n_s16(vaddq_s16(vld1q_s16(p - 3), vld1q_s16(p + 3)),   335);
+                    int16x8_t t4  = vqrdmulhq_n_s16(vaddq_s16(vld1q_s16(p - 4), vld1q_s16(p + 4)),    86);
+                    acc = vaddq_s16(vaddq_s16(acc, t1), vaddq_s16(vaddq_s16(t2, t3), t4));
+                    vst1q_f32(lb + k,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(acc))),  v_scale));
+                    vst1q_f32(lb + k + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(acc))), v_scale));
+                }
+            }
+#else
             float *__restrict__ const raw_tmp = ws->raw_tmp;
             const int8_t *__restrict__ const bbs = bb + w_start - 4;
             const float fsign = (float)sign;
@@ -1745,14 +1785,23 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
             const float32x4_t vc2f = vdupq_n_f32(-0.08379f);
             const float32x4_t vc3 = vdupq_n_f32( 0.01022f);
             const float32x4_t vc4 = vdupq_n_f32( 0.00262f);
-            for (; k + 4 <= w_len; k += 4) {
+            /* Two partial sums per vector and two vectors per pass: four FMA chains run side by side
+             * instead of one 5-deep chain (in-order A55: 4 cycles of latency per FMA) */
+            for (; k + 8 <= w_len; k += 8) {
                 const float *p = raw_tmp + k + 4;
-                float32x4_t acc = vmulq_f32(vc0, vld1q_f32(p));
-                acc = vfmaq_f32(acc, vc1,  vaddq_f32(vld1q_f32(p - 1), vld1q_f32(p + 1)));
-                acc = vfmaq_f32(acc, vc2f, vaddq_f32(vld1q_f32(p - 2), vld1q_f32(p + 2)));
-                acc = vfmaq_f32(acc, vc3,  vaddq_f32(vld1q_f32(p - 3), vld1q_f32(p + 3)));
-                acc = vfmaq_f32(acc, vc4,  vaddq_f32(vld1q_f32(p - 4), vld1q_f32(p + 4)));
-                vst1q_f32(lb + k, acc);
+                const float *q = p + 4;
+                float32x4_t a0 = vmulq_f32(vc0, vld1q_f32(p));
+                float32x4_t b0 = vmulq_f32(vc0, vld1q_f32(q));
+                float32x4_t a1 = vmulq_f32(vc1, vaddq_f32(vld1q_f32(p - 1), vld1q_f32(p + 1)));
+                float32x4_t b1 = vmulq_f32(vc1, vaddq_f32(vld1q_f32(q - 1), vld1q_f32(q + 1)));
+                a0 = vfmaq_f32(a0, vc2f, vaddq_f32(vld1q_f32(p - 2), vld1q_f32(p + 2)));
+                b0 = vfmaq_f32(b0, vc2f, vaddq_f32(vld1q_f32(q - 2), vld1q_f32(q + 2)));
+                a1 = vfmaq_f32(a1, vc3,  vaddq_f32(vld1q_f32(p - 3), vld1q_f32(p + 3)));
+                b1 = vfmaq_f32(b1, vc3,  vaddq_f32(vld1q_f32(q - 3), vld1q_f32(q + 3)));
+                a0 = vfmaq_f32(a0, vc4,  vaddq_f32(vld1q_f32(p - 4), vld1q_f32(p + 4)));
+                b0 = vfmaq_f32(b0, vc4,  vaddq_f32(vld1q_f32(q - 4), vld1q_f32(q + 4)));
+                vst1q_f32(lb + k,     vaddq_f32(a0, a1));
+                vst1q_f32(lb + k + 4, vaddq_f32(b0, b1));
             }
 #endif
             for (; k < w_len; k++) {
@@ -1763,6 +1812,7 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
                       +  0.01022f * (raw_tmp[j - 3] + raw_tmp[j + 3])
                       +  0.00262f * (raw_tmp[j - 4] + raw_tmp[j + 4]);
             }
+#endif
         } else if (is_fast_bw) {
             /* Sparrow2 M7 already applies 4-tap [1,1,1,1]/4 anti-aliasing notch before 2:1 decimation;
              * apply crisp NEON 3-tap [0.125, 0.750, 0.125] polish so OSD text stays razor-sharp! */
@@ -1890,7 +1940,30 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
                 uint32_t pos_q16 = (uint32_t)(fpos0 * 65536.0f);
                 const uint32_t step_q16 = (uint32_t)(c->px_step * 65536.0f + 0.5f);
                 const float inv_65536 = 1.0f / 65536.0f;
-                for (int x = -2; x < CVBS_OUT_W + 2; x++, pos_q16 += step_q16) {
+                int x = -2;
+#if CVBS_HAS_NEON && defined(__aarch64__)
+                {
+                    /* 4 px per pass: scalar index math, 2-float loads, vector lerp */
+                    const uint32_t st4 = step_q16 * 4u;
+                    uint32_t pv4[4] = { pos_q16, pos_q16 + step_q16, pos_q16 + 2u * step_q16, pos_q16 + 3u * step_q16 };
+                    uint32x4_t vpos = vld1q_u32(pv4);
+                    const uint32x4_t vst = vdupq_n_u32(st4);
+                    const uint32x4_t vmk = vdupq_n_u32(0xffffu);
+                    uint32_t p0 = pos_q16, p1 = pos_q16 + step_q16, p2 = p1 + step_q16, p3 = p2 + step_q16;
+                    for (; x + 4 <= CVBS_OUT_W + 2; x += 4) {
+                        float32x4_t l01 = vcombine_f32(vld1_f32(lb + (p0 >> 16)), vld1_f32(lb + (p1 >> 16)));
+                        float32x4_t l23 = vcombine_f32(vld1_f32(lb + (p2 >> 16)), vld1_f32(lb + (p3 >> 16)));
+                        float32x4_t va = vuzp1q_f32(l01, l23);
+                        float32x4_t vb = vuzp2q_f32(l01, l23);
+                        float32x4_t fr = vcvtq_n_f32_u32(vandq_u32(vpos, vmk), 16);
+                        vst1q_f32(raw_px + x, vfmaq_f32(va, fr, vsubq_f32(vb, va)));
+                        vpos = vaddq_u32(vpos, vst);
+                        p0 += st4; p1 += st4; p2 += st4; p3 += st4;
+                    }
+                    pos_q16 = p0;
+                }
+#endif
+                for (; x < CVBS_OUT_W + 2; x++, pos_q16 += step_q16) {
                     uint32_t i0 = pos_q16 >> 16;
                     float fr = (float)(pos_q16 & 0xffffu) * inv_65536;
                     raw_px[x] = lb[i0] + fr * (lb[i0 + 1u] - lb[i0]);
@@ -2363,6 +2436,10 @@ typedef struct {
     uint8_t      *b_has;
 } tbc_analyze_ctx_t;
 
+/* 0: analyse a strip's lines on the calling thread. The work is ~0.15 ms; spread over the parfor
+ * helpers it measured 0.07 ms on an idle CPU but 0.5-0.6 ms live (helper wake-up under load). */
+int fmcvbs_par_analyze = 1;
+
 static void tbc_analyze_slice(int m0, int m1, int slice_id, void *vctx)
 {
     (void)slice_id;
@@ -2533,7 +2610,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     actx.b_has       = b_ok;
 
     PROF_T(pb0);
-    if (d->parfor && n_lines >= 36) {
+    if (d->parfor && n_lines >= 36 && fmcvbs_par_analyze) {
         d->parfor(n_lines, tbc_analyze_slice, &actx);
     } else {
         tbc_analyze_slice(0, n_lines, 0, &actx);
@@ -2697,6 +2774,12 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
         /* Reject unlocked or wildly DC-glitched lines (e.g. SPI edge / pause boundary) so we
          * NEVER overwrite crisp live video with a black horizontal bar! */
         if (!line_locked[m]) continue;
+        if (d->hole_e > d->hole_s) {
+            /* no RF data here: keep the previous field's row (also the line after the hole, whose
+             * comb partner is missing) */
+            const double ls = t0 + (double)m * L_exact;
+            if (ls + 1.05 * L_exact > (double)d->hole_s && ls - 1.10 * L_exact < (double)d->hole_e) continue;
+        }
         float b_err = blank_avg[m] - frame_blank;
         if (b_err < 0.0f) b_err = -b_err;
         if (b_err > 0.75f * frame_sync_h) continue;
@@ -2966,6 +3049,13 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
         const int16x8_t  v_128s    = vdupq_n_s16(128);
 
         for (int x = 0; x < CVBS_OUT_W; x += 16) {
+            /* 13 streams defeat the A55's hardware prefetcher: fetch the ones that are new per row */
+            if ((x & 63) == 0) {
+                __builtin_prefetch(yd0 + x + 192); __builtin_prefetch(ud0 + x + 192); __builtin_prefetch(vd0 + x + 192);
+                __builtin_prefetch(py_prev + x + 192, 1); __builtin_prefetch(pu_prev + x + 192, 1);
+                __builtin_prefetch(pv_prev + x + 192, 1);
+            }
+            __builtin_prefetch(dst + x + 64, 1);
             /* 1. Luma Y: selective 2D impulse median [yu, yl, yd, yul] + edge-gated 5-tap denoise + edge unsharp */
             uint8x16_t yc  = vld1q_u8(yc0 + x);
             uint8x16_t yl  = vld1q_u8(yc0 + x - 1);
@@ -3899,7 +3989,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                                 int strip_idx, int num_strips, double *io_vsync_rel)
 {
     if (!d || !bb || !io_vsync_rel || count < 12288u) return 0;
-    if ((num_strips != 2 && num_strips != 4) || strip_idx < 0 || strip_idx >= num_strips) return 0;
+    if ((num_strips != 2 && num_strips != 4 && num_strips != 6 && num_strips != 8) || strip_idx < 0 || strip_idx >= num_strips) return 0;
     if (d->tbc_L_exact < 200.0 || d->tbc_span < 18.0f) { d->strip_fail = 1; return 0; }
     PROF_T(ps0);
 
@@ -4124,6 +4214,16 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                             &sl_sh, &sl_blank, &ols_t0, &ols_L);
 
     /* Require >= 65% clean H-sync lock across the strip (any 6 ms DMA pause drops below this -> full TBC!) */
+    if (d->hole_e > d->hole_s) {
+        /* lines inside a hole cannot lock: judge the strip on the lines that had RF data */
+        int hl = 0;
+        for (int m = 0; m < seg.n_lines; m++) {
+            const double ls = seg.t0 + (double)m * L_exact;
+            if (ls + L_exact > (double)d->hole_s && ls < (double)d->hole_e) hl++;
+        }
+        need_active -= hl;
+        if (need_active < 6) { d->strip_fail = 8; d->strip_fail_arg = (int)total_locked; return 0; }
+    }
     if ((int)total_locked < (need_active * 65) / 100) { d->strip_fail = 8; d->strip_fail_arg = (int)total_locked; return 0; }
     PROF_T(ps3);
 
@@ -4197,7 +4297,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     PROF_ADD(6, ps0, ps4);
     PROF_ADD(7, ps3, ps4);
     /* Refine sub-sample phase & crystal L_exact gently from OLS fit */
-    double l_alpha = (num_strips == 4) ? 0.12 : 0.20;
+    double l_alpha = (num_strips >= 8) ? 0.06 : (num_strips == 6) ? 0.08 : (num_strips == 4) ? 0.12 : 0.20; /* same time constant per field */
     double new_L = (1.0 - l_alpha) * L_exact + l_alpha * ols_L;
     d->tbc_L_exact        = new_L;
     d->nom_line_samples   = (float)new_L;

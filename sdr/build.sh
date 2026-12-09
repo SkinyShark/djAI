@@ -42,7 +42,7 @@ if [ -n "$AARCH64_CC" ]; then
         echo "Built s2_usb3_ctl ($(fsize s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
+        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -DFMCVBS_PROF -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
         echo "Built s2_sdr_daemon ($(fsize s2_sdr_daemon) bytes)"
     fi
     if [ -f fm_cvbs_demod.c ]; then

@@ -69,10 +69,12 @@ static void parfor3(int total, fm_cvbs_slice_fn fn, void *ctx)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) { fprintf(stderr, "usage: %s <fmdump.s8> [rounds] [threads] [std]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: %s <fmdump.s8> [rounds] [threads] [std] [strips]\n", argv[0]); return 2; }
     int rounds  = argc > 2 ? atoi(argv[2]) : 50;
     int threads = argc > 3 ? atoi(argv[3]) : 3;
     int std     = argc > 4 ? atoi(argv[4]) : 1;
+    int ns      = argc > 5 ? atoi(argv[5]) : 4;   /* strips per field: 2, 4, 6 or 8 */
+    if (ns < 2 || ns > 8) ns = 4;
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror("open"); return 1; }
     static int8_t cap[4 << 20];
@@ -94,7 +96,7 @@ int main(int argc, char **argv)
     for (int tries = 0; tries < 4 && !ok; tries++) ok = fm_cvbs_decode_field_tbc_i8(&g_d, cap, field_b);
     if (!ok) { fprintf(stderr, "full-field TBC found no lock\n"); return 1; }
     const int    is_pal   = (g_d.detected_std == CVBS_STD_PAL);
-    const int    first    = is_pal ? 23 : 20, active_h = is_pal ? 288 : 240, strip_h = active_h / 4;
+    const int    first    = is_pal ? 23 : 20, active_h = is_pal ? 288 : 240, strip_h = active_h / ns;
     const double vs0      = g_d.tbc_vsync_off;
     const double frame_l  = is_pal ? 625.0 : 525.0;
     const double nl0      = (g_d.tbc_field_lines > 250.0) ? g_d.tbc_field_lines : frame_l * 0.5;
@@ -104,23 +106,23 @@ int main(int argc, char **argv)
     memset(fmcvbs_prof_acc, 0, sizeof(fmcvbs_prof_acc));
     memset(g_slice_ns, 0, sizeof(g_slice_ns));
     static int8_t win[512 << 10];
-    uint64_t t_strip[4] = {0}, t_max[4] = {0};
-    int n_ok[4] = {0}, n_try[4] = {0};
+    uint64_t t_strip[8] = {0}, t_max[8] = {0};
+    int n_ok[8] = {0}, n_try[8] = {0};
     for (int r = 0; r < rounds; r++) {
         double vabs = vs0, next_l = nl0;
         for (;;) {
             const double L = g_d.tbc_L_exact;
             int done = 0;
-            for (int k = 0; k < 4; k++) {
-                const int y0 = k * strip_h, y1 = (k == 3) ? active_h : (k + 1) * strip_h;
+            for (int k = 0; k < ns; k++) {
+                const int y0 = k * strip_h, y1 = (k == ns - 1) ? active_h : (k + 1) * strip_h;
                 double ws = (k == 0) ? vabs - 6.0 * L : vabs + (double)(first + y0 - 3) * L;
-                double we = (k == 3) ? vabs + (double)(first + active_h + 3) * L : vabs + (double)(first + y1 + 5) * L;
+                double we = (k == ns - 1) ? vabs + (double)(first + active_h + 3) * L : vabs + (double)(first + y1 + 5) * L;
                 if (ws < 0.0 || we > (double)n) { done = 1; break; }
                 uint32_t w0 = (uint32_t)ws, wl = (uint32_t)((uint64_t)we - w0);
                 memcpy(win, cap + w0, wl);
                 double vrel = vabs - (double)w0;
                 uint64_t t0 = fmcvbs_prof_now_ns();
-                int sok = fm_cvbs_decode_strip_tbc_i8(&g_d, win, wl, k, 4, &vrel);
+                int sok = fm_cvbs_decode_strip_tbc_i8(&g_d, win, wl, k, ns, &vrel);
                 uint64_t dt = fmcvbs_prof_now_ns() - t0;
                 n_try[k]++;
                 if (r == 0) printf("  field@%9.0f strip %d: %s", vabs, k, sok ? "ok\n" : "FAIL");
@@ -138,8 +140,9 @@ int main(int argc, char **argv)
             next_l = frame_l - next_l;
         }
     }
-    int tot_ok = n_ok[0] + n_ok[1] + n_ok[2] + n_ok[3];
-    for (int k = 0; k < 4; k++)
+    int tot_ok = 0;
+    for (int k = 0; k < ns; k++) tot_ok += n_ok[k];
+    for (int k = 0; k < ns; k++)
         printf("strip %d: ok %d/%d  avg %.0f us  max %.0f us\n", k, n_ok[k], n_try[k],
                n_ok[k] ? t_strip[k] / 1e3 / n_ok[k] : 0.0, t_max[k] / 1e3);
     static const char *names[8] = { "hist+thr", "vscan(s0)", "analyze(par)", "burst+map",
