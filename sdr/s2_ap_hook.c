@@ -98,9 +98,11 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,4=15.36M,5=30.72M), a3=tap */
 #define CMD_RESTORE_DIGITAL  14u
-#define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes(<=327680), a1=ant(0/1), a2=bw(0/4/5), a3=wait_win(0/1) */
+#define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes(<=327680), a1=ant(0/1), a2=bw(0/4/5) | 0x80000000|(gain_idx<<16), a3=flags */
 #define CMD_SET_RX_GAIN      16u  /* a0=idx(0..11, 10=stock, 0xff=restore) or 0x80000000|(r21<<8)|r25, a1=rfic_mask(0=both) */
 #define CMD_MEMBENCH         17u  /* a0=addr, a1=bytes, a2=mode(0=LDM8,1=2xLDM4,2=LDR stride16) -> {cycles, ms, sum, mode} */
+#define CMD_STREAM_STATS     18u  /* -> 16 words: loop_cyc, pack_cyc, tx_cyc, tx_calls, produced, spin, txfull(+bigreq), overruns,
+                                     *    warm_cont, warm_snap, snap_by_lag, snap_by_time, last_snap_lag, last_snap_us, last_snap_ms, cont_max_lag */
 
 #ifdef TARGET_G3_1400
 #define G3_SCAN_SLOT0_A      0x71286ab0u  /* bw0 << 16 | nf0 (stock 0x00040a00) */
@@ -168,6 +170,77 @@ static volatile uint32_t g_tx_rd = 0u;
 static volatile int      g_tx_err = 0;
 static volatile void    *g_tx_dev = NULL;
 static volatile uint32_t g_last_stream_overruns = 0u;
+/* DWT cycle statistics of the last FM stream (diagnostics, CMD_STREAM_STATS) */
+#define DWT_CYCCNT_REG (*(volatile uint32_t *)0xE0001004u)
+static volatile uint32_t g_st_tx_cyc = 0u;
+static volatile uint32_t g_st_tx_calls = 0u;
+/* TX batching (flags bits 8..11 = min ready 8 KiB slots per DWC3 call; 0 = send at once).
+ * All zero-initialised: this image has no .data (initialised statics would land in read-only ITCM). */
+static volatile uint32_t g_tx_min_batch;  /* 0/1 = send as soon as one slot is ready */
+static volatile uint32_t g_tx_max_batch;  /* 0 = 4 slots (32 KiB) */
+static volatile int      g_tx_hold;       /* 1 while the producer runs (batching active) */
+
+#ifdef TARGET_G3_1400
+/* usb0bulk10 TX request pool upgrade (G3 AP, live-verified layout):
+ * The stock bulk write op (ops->write @0xae00) memcpys into pooled 2 KiB requests and queues each
+ * one separately. That per-request path (refcount, pool semaphore, heap wrapper, DWC3 TRB, IRQ,
+ * completion) costs ~40k M7 cycles per 2 KiB = ~20 cycles/byte and caps USB at ~27 MB/s.
+ * Re-pointing the pooled requests to 24 KiB buffers cuts the request count 12x.
+ *   pool  = *(dev + 0x98) + 4;  pool_get(pool, tmo_ms) @0x21bd8 -> req (NULL if empty)
+ *   req[0] = buf, req[2] = capacity (stock 0x800), req[3] = len;  pool_put(req) @0x21ca8 */
+typedef void *(*usb_pool_get_fn)(void *pool, uint32_t tmo_ms);
+typedef void  (*usb_pool_put_fn)(void *req);
+#define USB_POOL_GET     ((usb_pool_get_fn)0x00021bd9u)
+#define USB_POOL_PUT     ((usb_pool_put_fn)0x00021ca9u)
+#define USB_REQ_STOCK_SZ 0x800u
+#define USB_REQ_BIG_N    5u
+#define USB_REQ_BIG_SZ   24576u        /* 3 x 8 KiB TX slots, multiple of the 1024 B SS packet */
+static uint8_t  g_usb_req_big[USB_REQ_BIG_N][USB_REQ_BIG_SZ] __attribute__((aligned(32)));
+static uint32_t g_usb_req_big_used;    /* big buffers handed out (0..USB_REQ_BIG_N) */
+static uint32_t g_usb_req_seen;        /* last pool scan: (items << 8) | upgraded_now */
+
+static void usb_tx_pool_upgrade(void *dev)
+{
+    if (dev == NULL || g_usb_req_big_used >= USB_REQ_BIG_N) return;
+    uint32_t pbase = REG32((uintptr_t)dev + 0x98u);
+    if (pbase < 0x20000000u || pbase >= 0x62000000u || (pbase & 3u) != 0u) return;
+    void *pool = (void *)(uintptr_t)(pbase + 4u);
+    uint32_t *got[8];
+    uint32_t n = 0u, up = 0u;
+    while (n < 8u) {
+        uint32_t *r = (uint32_t *)USB_POOL_GET(pool, 0u);
+        if (r == NULL) break;
+        got[n++] = r;
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t *r = got[i];
+        if (g_usb_req_big_used < USB_REQ_BIG_N && r[2] == USB_REQ_STOCK_SZ) {
+            r[0] = (uint32_t)(uintptr_t)g_usb_req_big[g_usb_req_big_used++];
+            r[2] = USB_REQ_BIG_SZ;
+            up++;
+        }
+        USB_POOL_PUT(r);
+    }
+    g_usb_req_seen = (n << 8) | up;
+}
+#endif
+static uint32_t g_stream_stats[24];
+static uint32_t g_warm_cont;   /* streams that continued sample-exact from the previous one */
+static uint32_t g_warm_snap;   /* streams that had to snap to the live DMA edge (samples lost) */
+static uint32_t g_warm_cyc;    /* DWT CYCCNT when the previous warm stream ended */
+static uint32_t g_warm_tick;   /* XTASK tick (ms) when the previous warm stream ended */
+static uint32_t g_snap_by_lag;   /* DIAG: snaps because the ring backlog was too large */
+static uint32_t g_snap_by_time;  /* DIAG: snaps because the elapsed-time bound tripped */
+static uint32_t g_snap_last_lag; /* DIAG: ring backlog (bytes) at the last snap */
+static uint32_t g_snap_last_us;  /* DIAG: DWT-elapsed us at the last snap */
+static uint32_t g_snap_last_ms;  /* DIAG: tick-elapsed ms at the last snap */
+static uint32_t g_cont_max_lag;  /* DIAG: largest backlog (bytes) that still continued seamlessly */
+static uint32_t g_t_drained;     /* DIAG: DWT when the previous stream's TX ring was drained */
+static uint32_t g_t_cmd_rx;      /* DIAG: DWT when the last USB command arrived */
+static uint32_t g_gap_last[2];   /* DIAG: last boundary gap split (us): [0] end->drained, [1] drained->next cmd */
+static uint32_t g_gap_max[2];    /* DIAG: max of the above since the last CMD_STREAM_STATS */
+static uint32_t g_gain_idx_applied; /* RFIC gain idx + 1 last applied (0 = unknown / custom) */
+static uint32_t g_gain_set_us;      /* DIAG: duration of the last in-stream gain change (us) */
 static uint32_t g_warm_ctl;
 static uint32_t g_warm_rd_off;
 static uint32_t g_warm_prev_s;
@@ -198,7 +271,7 @@ static void odji_usb_tx_task(void *arg)
     for (;;) {
         uint32_t rd = g_tx_rd;
         uint32_t wr = g_tx_wr;
-        if (rd == wr) {
+        if (rd == wr || ((wr - rd) < g_tx_min_batch && g_tx_hold)) {
             VTASK_DELAY(1);
             continue;
         }
@@ -213,16 +286,23 @@ static void odji_usb_tx_task(void *arg)
             uint32_t avail = wr - rd;
             uint32_t max_b = TX_RING_SLOTS - slot;
             if (avail < max_b) max_b = avail;
-            if (max_b > 4u) max_b = 4u;
+            uint32_t cap = g_tx_max_batch ? g_tx_max_batch : 4u;
+#ifdef TARGET_G3_1400
+            if (g_usb_req_big_used != 0u && cap > 3u) cap = 3u; /* one 24 KiB request per DEV_WRITE */
+#endif
+            if (max_b > cap) max_b = cap;
             while (batch_slots < max_b && g_tx_len[slot + batch_slots] == TX_SLOT_BYTES) {
                 len += TX_SLOT_BYTES;
                 batch_slots++;
             }
         }
         if (dev && len > 0u && !g_tx_err) {
+            uint32_t c0 = DWT_CYCCNT_REG;
             if (usb_send_all(dev, g_fm_field + (slot * TX_SLOT_BYTES), len) < 0) {
                 g_tx_err = 1;
             }
+            g_st_tx_cyc += DWT_CYCCNT_REG - c0;
+            g_st_tx_calls++;
         }
         __asm__ volatile("dmb sy\n\t" ::: "memory");
         g_tx_rd = rd + batch_slots;
@@ -1365,21 +1445,43 @@ stop:
  *   bit 3 (8): keep_dma_warm  - keep RXDFE DMA continuously running across fields (0 ms re-arm gap!)
  *   bit 4 (16): wide_lag2     - 20 MHz mode: ring runs at 30.72 MSPS (bw=5), lag-2 FM discriminator
  *                               emits 15.36 MSPS FM-S8 with full-width chroma (same output scale as bw=4)
- *   bit 5 (32): ring_lk       - EXPERIMENTAL: place the RXDFE DMA ring in free AP LK-SRAM (0x61100000, 512 KiB)
- *                               instead of SHARERAM, to test whether the M7 reads it with less AXI latency
+ *   bit 5 (32): ring_lk       - G3: place the RXDFE DMA ring in free AP LK-SRAM (0x61100000, 512 KiB) instead of
+ *                               SHARERAM (~38 vs ~70 M7 cycles per 32 B burst). Ignored on N3.
+ *   bits 8..11: tx_batch      - min ready 8 KiB TX slots per DEV_WRITE (0 = send at once; diagnostics)
+ *   bit 12 (4096): usb_bigreq - G3: re-point the usb0bulk10 TX request pool to 5 x 24 KiB buffers (once),
+ *                               cutting the stock per-2-KiB-request USB cost (~20 -> ~3 M7 cycles/byte)
  * hdr.status packs (mean_abs << 16) | (max_avail_4k << 6) | (overruns & 0x3f).
  */
 static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
     uint32_t base = get_live_dump_base();
+#ifdef TARGET_G3_1400
+    /* In-stream AGC: a2 bit 31 carries the wanted RFIC gain idx (bits 16..23). Applying it here instead
+     * of a separate CMD_SET_RX_GAIN keeps the stream request pipelined (no extra USB round trip at an
+     * epoch boundary). The DMA ring keeps running meanwhile; only a real change touches the RFIC. */
+    if (bw_code & 0x80000000u) {
+        uint32_t gi = (bw_code >> 16) & 0xffu;
+        if (gi <= 13u && g_gain_idx_applied != gi + 1u) {
+            uint32_t c0 = DWT_CYCCNT_REG;
+            (void)g3_set_rx_gain(gi, 0u, NULL);
+            g_gain_idx_applied = gi + 1u;
+            g_gain_set_us = (DWT_CYCCNT_REG - c0) / 576u;
+        }
+    }
+#endif
+    bw_code &= 0xffu;
     const int wait_win      = (flags & 1u) ? 1 : 0;
     const int wide_lag2     = (flags & 16u) ? 1 : 0;
     /* wide_lag2 consumes 2 ring samples per output byte, exactly like the 2:1 decimator */
     const int decim2_bw     = ((flags & 2u) || wide_lag2) ? 1 : 0;
     const int use_async_tx  = ((flags & 4u) && g_tx_task_handle != NULL) ? 1 : 0;
     const int keep_dma_warm = (flags & 8u) ? 1 : 0;
+#ifdef TARGET_G3_1400
     const int ring_lk       = (flags & 32u) ? 1 : 0;
+#else
+    const int ring_lk       = 0; /* LK-SRAM ring layout only verified on the G3 AP */
+#endif
     if (total_out_bytes == 0u) {
         total_out_bytes = decim2_bw ? (FM_FIELD_MAX_BYTES >> 1) : FM_FIELD_MAX_BYTES;
     } else if (!use_async_tx && total_out_bytes > FM_FIELD_MAX_BYTES) {
@@ -1430,7 +1532,24 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             uint32_t lag = (wr_off >= g_warm_rd_off) ? (wr_off - g_warm_rd_off)
                                                      : (ring_len - g_warm_rd_off + wr_off);
             prev_wr = wr_off;
-            if (lag <= (ring_len >> 1)) {
+            /* Seamless as long as the backlog stays clear of the overrun guard (ring - 64 KiB): the
+             * M7 now runs faster than real time and works it off. ring/2 was too tight for the 512 KiB
+             * LK ring (1.07 ms at 20 MHz) and dropped samples at every stream boundary. */
+            /* The modulo lag aliases once the host pause exceeds one full ring lap (2.1 ms for the LK ring
+             * at 20 MHz), so also bound it by the elapsed time (DWT cycles, ~576 MHz -> conservative). */
+            uint32_t el_us = (DWT_CYCCNT_REG - g_warm_cyc) / 576u;
+            {
+                uint32_t g0 = (g_t_drained - g_warm_cyc) / 576u;
+                uint32_t g1 = (g_t_cmd_rx - g_t_drained) / 576u;
+                g_gap_last[0] = g0; g_gap_last[1] = g1;
+                if (g0 > g_gap_max[0]) g_gap_max[0] = g0;
+                if (g1 > g_gap_max[1]) g_gap_max[1] = g1;
+            }
+            uint32_t est   = el_us * (wide_lag2 ? 246u : 123u); /* DMA ring bytes per us */
+            if (el_us > 100000u) est = 0xffffffffu;
+            if (lag <= ring_len - 0x20000u && est <= ring_len - 0x10000u) {
+                g_warm_cont++;
+                if (lag > g_cont_max_lag) g_cont_max_lag = lag;
                 /* Seamless sample-exact continuation from previous field (0 dropped samples, 0 ms gap!) */
                 rd_off      = g_warm_rd_off;
                 dma_total   = lag;
@@ -1440,7 +1559,13 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                 fm_dc_q_q10 = g_warm_dc_q;
                 dc_seeded   = 1;
             } else {
-                /* Host paused > 5 ms: snap cleanly to live DMA edge without re-arm delay */
+                /* Host paused too long: snap cleanly to live DMA edge without re-arm delay */
+                g_warm_snap++;
+                if (lag > ring_len - 0x20000u) g_snap_by_lag++;
+                if (est > ring_len - 0x10000u) g_snap_by_time++;
+                g_snap_last_lag = lag;
+                g_snap_last_us  = el_us;
+                g_snap_last_ms  = XTASK_GET_TICK() - g_warm_tick;
                 rd_off    = wr_off;
                 dma_total = 0u;
             }
@@ -1517,6 +1642,9 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     uint32_t live_mean_abs = (warm_ok && dc_seeded) ? g_warm_mean_abs : 0u;
 
     if (use_async_tx) {
+#ifdef TARGET_G3_1400
+        if (flags & 4096u) usb_tx_pool_upgrade(dev);
+#endif
         uint32_t init_mean_abs = live_mean_abs;
         if (!warm_ok || !dc_seeded || init_mean_abs == 0u) {
             /* Cold start: wait briefly until >= 256 IQ samples (2048 B) are in SHARERAM for AGC & DC seed */
@@ -1571,11 +1699,22 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         while (g_tx_rd != g_tx_wr) VTASK_DELAY(1);
         tx_slot_seq = g_tx_wr;
         g_tx_err = 0;
+        {
+            uint32_t mb = (flags >> 8) & 0xfu;
+            g_tx_min_batch = mb ? mb : 1u;
+            g_tx_max_batch = (mb > 4u) ? 8u : 4u;
+        }
+        g_tx_hold = 1;
         g_tx_dev = dev;
         __asm__ volatile("dmb sy\n\t" ::: "memory");
     }
 
     uint32_t t_field0 = XTASK_GET_TICK();
+    REG32(0xE000EDFCu) |= (1u << 24); /* DEMCR.TRCENA */
+    REG32(0xE0001000u) |= 1u;         /* DWT_CTRL.CYCCNTENA */
+    const uint32_t st_cyc0 = DWT_CYCCNT_REG;
+    const uint32_t st_tx0 = g_st_tx_cyc, st_txn0 = g_st_tx_calls;
+    uint32_t st_pack = 0u, st_spin = 0u, st_txfull = 0u;
     while (produced < total_out_bytes) {
         if (!dma_frozen) {
             if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != expected_ctl)
@@ -1611,6 +1750,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         if (dma_frozen) {
             if (avail_samps < (decim2_bw ? 8u : 4u)) break;
         } else if (avail_samps < 512u && avail_samps < rem_samps) {
+            st_spin++;
             if (++stalls > 100000u) break;
             continue;
         }
@@ -1664,6 +1804,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                 uint32_t tw = 0u;
                 while ((g_tx_wr - g_tx_rd) >= TX_RING_SLOTS) {
                     if (g_tx_err || ++tw > 1500u) break;
+                    st_txfull++;
                     VTASK_DELAY(1);
                 }
                 if (g_tx_err || tw > 1500u) break;
@@ -1675,6 +1816,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         }
 
         uint32_t n_out;
+        const uint32_t st_p0 = DWT_CYCCNT_REG;
         if (wide_lag2) {
             n_out = take >> 1;
             burst_pack_fm_i8_lag2(chunk_src, out_ptr32, take >> 3,
@@ -1691,6 +1833,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                                 &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10,
                                 use_async_tx ? &live_mean_abs : NULL);
         }
+        st_pack += DWT_CYCCNT_REG - st_p0;
         rd_off += take << 3;
         if (rd_off >= ring_len) rd_off -= ring_len;
         produced += n_out;
@@ -1711,6 +1854,32 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     }
 
     g_last_stream_overruns = overruns;
+    g_stream_stats[0] = DWT_CYCCNT_REG - st_cyc0;
+    g_stream_stats[1] = st_pack;
+    g_stream_stats[2] = g_st_tx_cyc - st_tx0;
+    g_stream_stats[3] = g_st_tx_calls - st_txn0;
+    g_stream_stats[4] = produced;
+    g_stream_stats[5] = st_spin;
+#ifdef TARGET_G3_1400
+    g_stream_stats[6] = (st_txfull & 0xffffu) | ((g_usb_req_seen & 0xffu) << 16) | (g_usb_req_big_used << 24);
+#else
+    g_stream_stats[6] = st_txfull;
+#endif
+    g_stream_stats[7] = overruns;
+    g_stream_stats[8] = g_warm_cont;
+    g_stream_stats[9] = g_warm_snap;
+    g_stream_stats[10] = g_snap_by_lag;
+    g_stream_stats[11] = g_snap_by_time;
+    g_stream_stats[12] = g_snap_last_lag;
+    g_stream_stats[13] = g_snap_last_us;
+    g_stream_stats[14] = g_snap_last_ms;
+    g_stream_stats[15] = g_cont_max_lag;
+    g_stream_stats[16] = g_gap_last[0];
+    g_stream_stats[17] = g_gap_last[1];
+    g_stream_stats[18] = g_gap_max[0];
+    g_stream_stats[19] = g_gap_max[1];
+    g_stream_stats[20] = g_gain_set_us;
+    g_tx_hold = 0;
 
     if (use_async_tx) {
         /* Guarantee exact hdr.len bytes on USB even on unexpected early break */
@@ -1744,6 +1913,8 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         if (keep_dma_warm && !g_tx_err && !dma_frozen && produced == total_out_bytes) {
             g_warm_ctl      = expected_ctl;
             g_warm_ring_base = ring_base;
+            g_warm_cyc      = DWT_CYCCNT_REG;
+            g_warm_tick     = XTASK_GET_TICK();
             g_warm_rd_off   = rd_off;
             g_warm_prev_s   = fm_prev_s;
             g_warm_prev_sum = fm_prev_sum;
@@ -1757,6 +1928,8 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
             g_warm_ctl = 0u;
         }
+        /* Drain before returning: the stock usb0bulk10 driver must not see DEV_READ while the TX task is
+         * inside DEV_WRITE (tried: concurrent read/write resets the AP within one stream). */
         uint32_t t_drain0 = XTASK_GET_TICK();
         uint32_t loop_ms = t_drain0 - t_field0;
         uint32_t dw = 0u;
@@ -1769,6 +1942,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             }
         }
         uint32_t drain_ms = XTASK_GET_TICK() - t_drain0;
+        g_t_drained = DWT_CYCCNT_REG;
         g_last_stream_overruns = ((loop_ms & 0xffu) << 24) | ((drain_ms & 0xffu) << 16) |
                                  (((max_avail >> 12) & 0x3ffu) << 6) | (overruns & 0x3fu);
         g_tx_dev = NULL;
@@ -1786,7 +1960,10 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     uint32_t status = ((fm_mean_abs & 0xffffu) << 16) | (max_avail_4k << 6) | (overruns & 0x3fu);
     struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_FIELD_FM, status, produced };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) >= 0 && produced > 0u) {
+        uint32_t sc0 = DWT_CYCCNT_REG;
         (void)usb_send_all(dev, g_fm_field, produced);
+        g_stream_stats[2] = DWT_CYCCNT_REG - sc0; /* sync send: pure DEV_WRITE cost for the field */
+        g_stream_stats[3] = 1u;
     }
 }
 
@@ -2228,6 +2405,7 @@ static void odji_sdr_task(void *arg)
 
     for (;;) {
         int n = DEV_READ(opened, 0, g_rx_buf, sizeof(g_rx_buf));
+        g_t_cmd_rx = DWT_CYCCNT_REG;
         if (n < 0) {
             VTASK_DELAY(20);
             continue;
@@ -2444,6 +2622,11 @@ static void odji_sdr_task(void *arg)
             run_iq_field_fm(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
+        case CMD_STREAM_STATS: {
+            send_rsp(opened, CMD_STREAM_STATS, 0u, g_stream_stats, sizeof(g_stream_stats));
+            g_gap_max[0] = 0u; g_gap_max[1] = 0u;
+            break;
+        }
         case CMD_MEMBENCH: {
             uint32_t addr = req->a0 & ~31u;
             uint32_t len  = req->a1 & ~31u;
@@ -2467,6 +2650,7 @@ static void odji_sdr_task(void *arg)
             uint32_t res[4];
             res[0] = 0u; res[1] = 0u; res[2] = 0u; res[3] = 0u;
             uint32_t st = g3_set_rx_gain(req->a0, req->a1, res);
+            g_gain_idx_applied = (req->a0 <= 13u && req->a1 == 0u) ? req->a0 + 1u : 0u;
             send_rsp(opened, CMD_SET_RX_GAIN, st, res, sizeof(res));
 #else
             uint32_t res[4];
