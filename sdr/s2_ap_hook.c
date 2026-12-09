@@ -224,7 +224,7 @@ static void usb_tx_pool_upgrade(void *dev)
     g_usb_req_seen = (n << 8) | up;
 }
 #endif
-static uint32_t g_stream_stats[24];
+static uint32_t g_stream_stats[32];
 static uint32_t g_warm_cont;   /* streams that continued sample-exact from the previous one */
 static uint32_t g_warm_snap;   /* streams that had to snap to the live DMA edge (samples lost) */
 static uint32_t g_warm_cyc;    /* DWT CYCCNT when the previous warm stream ended */
@@ -235,6 +235,18 @@ static uint32_t g_snap_last_lag; /* DIAG: ring backlog (bytes) at the last snap 
 static uint32_t g_snap_last_us;  /* DIAG: DWT-elapsed us at the last snap */
 static uint32_t g_snap_last_ms;  /* DIAG: tick-elapsed ms at the last snap */
 static uint32_t g_cont_max_lag;  /* DIAG: largest backlog (bytes) that still continued seamlessly */
+/* DIAG (cumulative): inside a stream, the FM loop did not poll the DMA pointer for > 3 ms (loop stall),
+ * the DMA pointer stood still for > 3 ms while being polled (DMA pause), or a poll gap exceeded one ring
+ * lap, which hides the overrun from the modulo arithmetic (silent sample loss). */
+static uint32_t g_n_loopstall;
+static uint32_t g_n_dmastill;
+static uint32_t g_n_lap;
+static uint32_t g_n_ctlfix;     /* DIAG (cumulative): DUMP_CTL found changed by someone else inside a stream */
+static uint32_t g_ctl_seen;     /* DIAG: last foreign DUMP_CTL value */
+/* Gap filler: measured ring bytes per 2^20 DWT cycles (EMA over streams, 0 = not yet measured) */
+static uint32_t g_rate_q20;
+static uint32_t g_n_fill;       /* DIAG (cumulative): gaps filled */
+static uint32_t g_fill_last;    /* DIAG: output bytes of the last fill */
 static uint32_t g_t_drained;     /* DIAG: DWT when the previous stream's TX ring was drained */
 static uint32_t g_t_cmd_rx;      /* DIAG: DWT when the last USB command arrived */
 static uint32_t g_gap_last[2];   /* DIAG: last boundary gap split (us): [0] end->drained, [1] drained->next cmd */
@@ -1450,8 +1462,13 @@ stop:
  *   bits 8..11: tx_batch      - min ready 8 KiB TX slots per DEV_WRITE (0 = send at once; diagnostics)
  *   bit 12 (4096): usb_bigreq - G3: re-point the usb0bulk10 TX request pool to 5 x 24 KiB buffers (once),
  *                               cutting the stock per-2-KiB-request USB cost (~20 -> ~3 M7 cycles/byte)
+ *   bit 13 (8192): gap_fill  - when the RXDFE DMA stands still (6.0 ms, only seen with a signal on air), emit
+ *                               FILL_WORD marker bytes for the samples that never arrived, so the stream
+ *                               keeps its sample timeline (the daemon flywheels across instead of losing
+ *                               sync).
  * hdr.status packs (mean_abs << 16) | (max_avail_4k << 6) | (overruns & 0x3f).
  */
+#define FILL_WORD 0x807f807fu
 static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
@@ -1470,6 +1487,9 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         }
     }
 #endif
+    /* gap-fill marker: +127 / -128 alternating. The daemon finds the run, replaces it by the blank level
+     * and tells the decoder which lines to keep from the previous field. */
+    const uint32_t fill_word = FILL_WORD;
     bw_code &= 0xffu;
     const int wait_win      = (flags & 1u) ? 1 : 0;
     const int wide_lag2     = (flags & 16u) ? 1 : 0;
@@ -1715,10 +1735,33 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     const uint32_t st_cyc0 = DWT_CYCCNT_REG;
     const uint32_t st_tx0 = g_st_tx_cyc, st_txn0 = g_st_tx_calls;
     uint32_t st_pack = 0u, st_spin = 0u, st_txfull = 0u;
+    uint32_t st_poll_c = st_cyc0, st_still_c = 0u, st_maxgap_c = 0u, st_maxstill_c = 0u;
+    const uint32_t diag_3ms_c = 3000u * 576u;
+    const uint32_t lap_c = ((ring_len - 65536u) / (wide_lag2 ? 246u : 123u)) * 576u;
+    /* Gap filler state. off_q = dma_total - rate * (now - st_cyc0), in bytes, kept as signed 64-bit;
+     * env = highest off_q since the last gap (the DMA pointer can only lag, never lead). */
+    const int gap_fill = ((flags & 8192u) && keep_dma_warm) ? 1 : 0;
+    const uint32_t rate_nom_q20 = wide_lag2 ? 412977u : 206488u;  /* 245.76 / 122.88 MB/s, DWT 624 MHz (measured) */
+    const uint32_t rate_q20 = g_rate_q20 ? g_rate_q20 : rate_nom_q20;
+    const uint32_t gap_min_c = 1000u * 624u;                       /* advance-to-advance > 1 ms = gap */
+    uint32_t fill_pending = 0u;                                    /* output bytes still to emit */
+    uint32_t fill_at_total = 0u;                                   /* dma_total value where the gap starts */
+    uint32_t last_adv_c = st_cyc0;
+    uint32_t flow_bytes = 0u, flow_cyc = 0u;
+    int32_t off_env = 0;
+    int off_env_ok = 0;
+    uint32_t st_fill_max = 0u, st_gap_per_min = 0xffffffffu, st_gap_per_max = 0u, st_gap_t0 = 0u;
+    uint32_t st_miss_min = 0xffffffffu;
     while (produced < total_out_bytes) {
         if (!dma_frozen) {
-            if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != expected_ctl)
-                REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
+            {
+                const uint32_t cv = REG32(L1C_RXDFE_DUMP_CTL + 0x00u);
+                if (cv != expected_ctl) {
+                    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
+                    g_n_ctlfix++;
+                    g_ctl_seen = cv;
+                }
+            }
             uint32_t wr = REG32(base + 0x5cu);
             if (wr >= ring_base && wr < ring_base + ring_len) {
                 uint32_t wr_off = (wr - ring_base) & ~31u;
@@ -1726,6 +1769,60 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                                                      : (ring_len - prev_wr + wr_off);
                 prev_wr = wr_off;
                 dma_total += delta;
+                if (delta != 0u) {   /* gap detection + flow-rate measurement */
+                    const uint32_t now_c = DWT_CYCCNT_REG;
+                    const uint32_t adv_c = now_c - last_adv_c;
+                    const int32_t off = (int32_t)(dma_total
+                                      - (uint32_t)(((uint64_t)(now_c - st_cyc0) * rate_q20) >> 20));
+                    if (adv_c > gap_min_c) {
+                        if (st_gap_t0) {
+                            const uint32_t per = last_adv_c - st_gap_t0;
+                            if (per < st_gap_per_min) st_gap_per_min = per;
+                            if (per > st_gap_per_max) st_gap_per_max = per;
+                        }
+                        st_gap_t0 = last_adv_c;
+                        if (off_env_ok && off_env > off) {
+                            uint32_t miss_in = (uint32_t)(off_env - off);       /* ring bytes never written */
+                            uint32_t miss_out = decim2_bw ? (miss_in >> 4) : (miss_in >> 3);
+                            if (miss_out < st_miss_min) st_miss_min = miss_out;
+                            {   /* The pause is a fixed 6.000 ms of the sample clock (measured: 92096..92140
+                                 * output bytes at 15.36 MSPS, limited by the pointer poll): snap to it, the
+                                 * decoder needs the line grid to continue within a few samples. */
+                                const uint32_t nom = (decim2_bw && !wide_lag2) ? 46080u : 92160u;
+                                if (!(flags & 16384u) && miss_out > nom - 3000u && miss_out < nom + 3000u) miss_out = nom;
+                            }
+                            if (gap_fill && miss_out >= 256u && miss_out < (total_out_bytes >> 1)) {
+                                if (!fill_pending) fill_at_total = dma_total - delta;
+                                fill_pending += miss_out;
+                                g_n_fill++;
+                                g_fill_last = miss_out;
+                                if (miss_out > st_fill_max) st_fill_max = miss_out;
+                            }
+                        }
+                        off_env = off;
+                        off_env_ok = 1;
+                    } else {
+                        flow_bytes += delta;
+                        flow_cyc += adv_c;
+                        if (!off_env_ok || off > off_env) { off_env = off; off_env_ok = 1; }
+                    }
+                    last_adv_c = now_c;
+                }
+                {   /* DIAG: loop stall vs DMA pause */
+                    const uint32_t now_c = DWT_CYCCNT_REG;
+                    const uint32_t dt_c = now_c - st_poll_c;
+                    st_poll_c = now_c;
+                    if (dt_c > st_maxgap_c) st_maxgap_c = dt_c;
+                    if (dt_c > diag_3ms_c) g_n_loopstall++;
+                    if (dt_c > lap_c) g_n_lap++;
+                    if (delta == 0u) {
+                        st_still_c += dt_c;
+                    } else {
+                        if (st_still_c > st_maxstill_c) st_maxstill_c = st_still_c;
+                        if (st_still_c > diag_3ms_c) g_n_dmastill++;
+                        st_still_c = 0u;
+                    }
+                }
                 if (!keep_dma_warm && dma_total >= need_dma_bytes) {
                     /* Exact field captured in one-shot mode — freeze DMA so remaining tail is static! */
                     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
@@ -1745,17 +1842,36 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             rd_off &= ~31u;
             avail = ring_len / 4u;
         }
+        /* Gap filler: read the ring up to the gap start, then emit the missing samples as FILL_BYTE. */
+        uint32_t fill_n = 0u;
+        int capped = 0;
+        if (fill_pending) {
+            const uint32_t until = fill_at_total - (dma_total - avail);   /* ring bytes left before the gap */
+            if ((int32_t)until < (decim2_bw ? 64 : 32)) {
+                fill_n = fill_pending;
+                if (fill_n > total_out_bytes - produced) fill_n = total_out_bytes - produced;
+                if (fill_n > 4096u) fill_n = 4096u;
+                if (use_async_tx && fill_n > tx_target - tx_fill) fill_n = tx_target - tx_fill;
+                fill_n &= ~3u;
+                if (fill_n == 0u) { fill_pending = 0u; continue; }
+            } else if (until < avail) {
+                avail = until;
+                capped = 1;
+            }
+        }
+        uint32_t take = 0u;
+        if (!fill_n) {
         uint32_t rem_samps = decim2_bw ? ((total_out_bytes - produced) << 1) : (total_out_bytes - produced);
         uint32_t avail_samps = avail >> 3;
         if (dma_frozen) {
             if (avail_samps < (decim2_bw ? 8u : 4u)) break;
-        } else if (avail_samps < 512u && avail_samps < rem_samps) {
+        } else if (!capped && avail_samps < 512u && avail_samps < rem_samps) {
             st_spin++;
             if (++stalls > 100000u) break;
             continue;
         }
         stalls = 0u;
-        uint32_t take = avail_samps;
+        take = avail_samps;
         if (take > rem_samps) take = rem_samps;
         if (take > 4096u) take = 4096u;
         if (use_async_tx) {
@@ -1767,9 +1883,12 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         if (take > contig_samps) take = contig_samps;
         take &= decim2_bw ? ~7u : ~3u;
         if (take == 0u) { rd_off = 0u; continue; }
+        }
 
         const uint32_t *chunk_src = (const uint32_t *)(uintptr_t)(ring_base + rd_off);
-        if (!dc_seeded && take >= 256u) {
+        if (fill_n) {
+            /* no ring read this pass */
+        } else if (!dc_seeded && take >= 256u) {
             int32_t si = 0, sq = 0;
             for (uint32_t k = 0u; k < 256u; k++) {
                 uint32_t w = chunk_src[k << 1];
@@ -1817,7 +1936,11 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
 
         uint32_t n_out;
         const uint32_t st_p0 = DWT_CYCCNT_REG;
-        if (wide_lag2) {
+        if (fill_n) {
+            for (uint32_t k = 0u; k < (fill_n >> 2); k++) out_ptr32[k] = fill_word;
+            n_out = fill_n;
+            fill_pending -= fill_n;
+        } else if (wide_lag2) {
             n_out = take >> 1;
             burst_pack_fm_i8_lag2(chunk_src, out_ptr32, take >> 3,
                                   &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10,
@@ -1879,6 +2002,29 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     g_stream_stats[18] = g_gap_max[0];
     g_stream_stats[19] = g_gap_max[1];
     g_stream_stats[20] = g_gain_set_us;
+    if (st_still_c > st_maxstill_c) st_maxstill_c = st_still_c;
+    g_stream_stats[21] = st_maxgap_c;
+    g_stream_stats[22] = st_maxstill_c;
+    g_stream_stats[23] = (g_n_loopstall & 0x3ffu) | ((g_n_dmastill & 0x3ffu) << 10) | ((g_n_lap & 0xfffu) << 20);
+    {   /* measured ring rate (bytes per 2^20 DWT cycles), 32-bit only: q1 = B / (C>>8), then the fraction */
+        uint32_t meas = 0u;
+        const uint32_t c8 = flow_cyc >> 8;
+        if (keep_dma_warm && c8 > 20000u) {   /* > ~9 ms of steady flow */
+            const uint32_t q1 = flow_bytes / c8, r1 = flow_bytes % c8;
+            meas = (q1 << 12) + ((r1 << 12) / c8);
+            if (meas > (rate_nom_q20 >> 1) && meas < (rate_nom_q20 << 1))
+                g_rate_q20 = g_rate_q20 ? (g_rate_q20 - (g_rate_q20 >> 3) + (meas >> 3)) : meas;
+        }
+        g_stream_stats[24] = g_n_ctlfix;
+        g_stream_stats[25] = g_ctl_seen;
+        g_stream_stats[26] = g_n_fill;
+        g_stream_stats[27] = st_fill_max;
+        g_stream_stats[28] = (st_miss_min == 0xffffffffu) ? 0u : st_miss_min;   /* raw (unsnapped) estimate */
+        (void)st_gap_per_min;
+        g_stream_stats[29] = st_gap_per_max;
+        g_stream_stats[30] = g_rate_q20;
+        g_stream_stats[31] = meas;
+    }
     g_tx_hold = 0;
 
     if (use_async_tx) {
