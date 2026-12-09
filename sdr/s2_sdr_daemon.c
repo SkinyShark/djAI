@@ -36,6 +36,7 @@ typedef unsigned long      size_t;
 
 /* ---- Linux aarch64 syscall numbers ---- */
 #define SYS_mkdirat       34
+#define SYS_statfs        43
 #define SYS_unlinkat      35
 #define SYS_renameat      38
 #define SYS_ftruncate     46
@@ -3048,28 +3049,49 @@ static void dvr_write_all(int fd, const void *buf, size_t len)
     }
 }
 
+/* Free bytes on the filesystem holding path, 0 if there is none (asm-generic struct statfs: 64-bit words,
+ * f_bsize at [1], f_bavail at [4]). */
+static u64 fs_free_bytes(const char *path)
+{
+    u64 st[16];
+    if (sc6(SYS_statfs, (u64)path, (u64)st, 0, 0, 0, 0) != 0) return 0ULL;
+    return st[1] * st[4];
+}
+
+/* Clip roots in order of preference. /sdcard on the goggles is a dangling link (/storage/self/primary does
+ * not exist), the card is mounted at /mnt/media_rw/sdcard0. Internal /data (~490 MB, shared with DJI's own
+ * logs) is a last resort with a large reserve, so a recording can never fill it. */
+#define DVR_MB(x) ((u64)(x) * 1048576ULL)
+static const struct { const char *base, *dcim, *dir; u64 reserve; } DVR_ROOTS[3] = {
+    { "/mnt/media_rw/sdcard0", "/mnt/media_rw/sdcard0/DCIM", "/mnt/media_rw/sdcard0/DCIM/AnalG3N", DVR_MB(256) },
+    { "/sdcard",               "/sdcard/DCIM",               "/sdcard/DCIM/AnalG3N",               DVR_MB(256) },
+    { ODJI_DIR,                (const char *)0,               ODJI_DIR "/dvr",                       DVR_MB(200) },
+};
+static int g_dvr_root = -1;   /* DVR thread only: root of the open clip */
+
 static int dvr_open_clip(char path_out[128])
 {
-    static const char *const ROOTS[2] = { "/sdcard/DCIM/AnalG3N", ODJI_DIR "/dvr" };
-    sys_mkdir("/sdcard/DCIM", 0775);
-    sys_mkdir("/sdcard/DCIM/AnalG3N", 0775);
-    sys_mkdir(ODJI_DIR "/dvr", 0775);
-
-    for (int ri = 0; ri < 2; ri++) {
+    for (int ri = 0; ri < 3; ri++) {
+        u64 fr = fs_free_bytes(DVR_ROOTS[ri].base);
+        if (fr < DVR_ROOTS[ri].reserve + DVR_MB(32)) continue; /* no card, or nearly full */
+        if (DVR_ROOTS[ri].dcim) sys_mkdir(DVR_ROOTS[ri].dcim, 0775);
+        sys_mkdir(DVR_ROOTS[ri].dir, 0775);
         for (u32 num = 1u; num <= 9999u; num++) {
             char *p = path_out;
-            p = buf_str(p, ROOTS[ri]);
+            p = buf_str(p, DVR_ROOTS[ri].dir);
             p = buf_str(p, "/AnalG3N_");
             *p++ = (char)('0' + ((num / 1000u) % 10u));
             *p++ = (char)('0' + ((num / 100u)  % 10u));
             *p++ = (char)('0' + ((num / 10u)   % 10u));
             *p++ = (char)('0' + (num % 10u));
             p = buf_str(p, ".avi");
+            *p = 0;
             s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
             if (fd >= 0) {
                 dvr_u8 hdr[DVR_AVI_HDR_SIZE];
                 dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 38u, 0u, 0u, 0u);
                 dvr_write_all((int)fd, hdr, sizeof(hdr));
+                g_dvr_root = ri;
                 return (int)fd;
             }
             /* If root itself is missing/unwritable (ENOENT=-2, EROFS=-30, EACCES=-13), try fallback */
@@ -3192,8 +3214,24 @@ static void dvr_worker_main(void)
 
             if ((nframes % 60u) == 0u) {
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 0);
+                if (g_dvr_root >= 0 &&
+                    fs_free_bytes(DVR_ROOTS[g_dvr_root].base) < DVR_ROOTS[g_dvr_root].reserve) {
+                    /* Storage reserve reached: close the clip cleanly and stop recording */
+                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+                    dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
+                    sys_close(dfd);
+                    dfd = -1;
+                    char m[180], *mp = m;
+                    mp = buf_str(mp, "[dvr] recording stopped, storage reserve reached: ");
+                    mp = buf_str(mp, clip_path);
+                    mp = buf_str(mp, " frames="); mp = buf_u64(mp, nframes); *mp++ = '\n';
+                    sys_write(1, m, (size_t)(mp - m));
+                    continue;
+                }
             }
-            if (nframes >= DVR_MAX_FRAMES) {
+            /* RIFF sizes are 32-bit: rotate well before 4 GiB as well */
+            if (nframes >= DVR_MAX_FRAMES || movi_bytes > 0x78000000u) {
                 /* Auto-rotate cleanly to next clip at ~15 min */
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
                 sys_close(dfd);
