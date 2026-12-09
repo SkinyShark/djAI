@@ -138,6 +138,9 @@ typedef struct {
     float    tbc_frame_blank;
     float    tbc_best_R;
     int      tbc_has_vsync;
+    double   tbc_field_lines; /* lines from this field's origin to the next: NTSC 263 (field A) / 262 (B), PAL 312.5 */
+    int      strip_fail;      /* why the last strip decode returned 0 (1..9, see fm_cvbs_decode_strip_tbc_i8) */
+    int      strip_fail_arg;  /* detail: V-sync jump in lines (5) / locked lines (8) */
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
@@ -165,6 +168,12 @@ int  fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t 
  * Returns 1 on clean lock, 0 if a 6.000 ms DMA pause or sync dropout occurred (caller runs 1 full TBC re-lock). */
 int  fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  int strip_idx, int num_strips, double *io_vsync_rel);
+/* Fast vertical relock (NTSC, after a strip failed): find the first complete field origin in bb[0..count)
+ * using the current lock's line length and sync threshold. Returns 1 with *out_v (origin, full-TBC
+ * convention) and *out_next_lines (263 / 262 to the next field), 0 if none yet (*out_resume = where the next
+ * search should start, relative to bb), -1 if unsupported (no lock, PAL). */
+int  fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
+                                  double *out_v, double *out_next_lines, uint32_t *out_resume);
 /* Backward-compatible 2-strip (half-field) wrapper calling fm_cvbs_decode_strip_tbc_i8(..., 2, ...). */
 int  fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  int slice_idx, double *io_vsync_rel);

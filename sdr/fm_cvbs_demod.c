@@ -19,6 +19,17 @@
 #define CVBS_HAS_NEON 0
 #endif
 
+/* Optional phase timers for the offline benchmark (sdr/tools/bench_strip.c); compiled out otherwise. */
+#ifdef FMCVBS_PROF
+extern uint64_t fmcvbs_prof_now_ns(void);
+uint64_t fmcvbs_prof_acc[8];
+#define PROF_T(v)         uint64_t v = fmcvbs_prof_now_ns()
+#define PROF_ADD(i, a, b) (fmcvbs_prof_acc[i] += (b) - (a))
+#else
+#define PROF_T(v)         do { } while (0)
+#define PROF_ADD(i, a, b) do { } while (0)
+#endif
+
 
 #define PI_F          3.14159265358979323846f
 #define TWO_PI_F      6.28318530717958647692f
@@ -2521,11 +2532,14 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     actx.b_im_raw    = b_im;
     actx.b_has       = b_ok;
 
+    PROF_T(pb0);
     if (d->parfor && n_lines >= 36) {
         d->parfor(n_lines, tbc_analyze_slice, &actx);
     } else {
         tbc_analyze_slice(0, n_lines, 0, &actx);
     }
+    PROF_T(pb1);
+    PROF_ADD(2, pb0, pb1);
 
     float frame_blank = 0.0f;
     double s_1 = 0.0, s_m = 0.0, s_mm = 0.0, s_e = 0.0, s_me = 0.0;
@@ -2749,6 +2763,8 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     rctx.slice_clr[0] = rctx.slice_clr[1] = rctx.slice_clr[2] = rctx.slice_clr[3] = 0u;
 
     int span_y = y_hi - y_lo;
+    PROF_T(pb2);
+    PROF_ADD(3, pb1, pb2);
     if (span_y > 0) {
         if (d->parfor && span_y >= 24) {
             d->parfor(span_y, tbc_render_slice, &rctx);
@@ -2756,6 +2772,8 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             tbc_render_slice(0, span_y, 0, &rctx);
         }
     }
+    PROF_T(pb3);
+    PROF_ADD(4, pb2, pb3);
     *io_color_lines += rctx.slice_clr[0] + rctx.slice_clr[1] + rctx.slice_clr[2] + rctx.slice_clr[3];
 }
 
@@ -3196,6 +3214,144 @@ static void tbc_quality_postprocess_band(fm_cvbs_demod_t *d, int active_h,
 static void tbc_quality_postprocess(fm_cvbs_demod_t *d, int active_h)
 {
     tbc_quality_postprocess_band(d, active_h, 0, active_h, 0, active_h);
+}
+
+/* NTSC field parity. The broad V-sync pulses start on a line edge in one field (A) and mid-line in
+ * the other (B). With the origin convention of the full-field TBC (grid-aligned; first broad pulse at
+ * +4.0 lines in field A, +3.5 lines in field B, measured on live captures) consecutive field origins are
+ * 263 lines apart from A to B and 262 from B to A, never 262.5: a 262.5 step puts every other field's
+ * predicted H-sync grid half a line off. */
+static float tbc_halfline_low(const int8_t *bb, uint32_t count, int sign, int32_t thr4,
+                              double t0, double hL, int dstep)
+{
+    const int p0 = (int)(t0 + 0.5), n = (int)hL;
+    int low = 0, tot = 0;
+    if (p0 < 0) return -1.0f;
+    for (int k = 0; k + 4 < n; k += dstep) {
+        const int p = p0 + k;
+        if (p + 4 > (int)count) break;
+        int32_t v4 = ((int)bb[p] + (int)bb[p + 1] + (int)bb[p + 2] + (int)bb[p + 3]) * sign;
+        if (v4 < thr4) low++;
+        tot++;
+    }
+    return tot ? ((float)low / (float)tot) : -1.0f;
+}
+
+/* Lines from the NTSC field origin v to the next field's origin: 263 after A, 262 after B, 262.5 if unclear. */
+static double tbc_ntsc_next_lines(const int8_t *bb, uint32_t count, int sign, float sync_thr,
+                                  double v, double L, int dstep)
+{
+    const int32_t thr4 = (int32_t)(sync_thr * 4.0f);
+    const float b35 = tbc_halfline_low(bb, count, sign, thr4, v + 3.5 * L, 0.5 * L, dstep);
+    const float b65 = tbc_halfline_low(bb, count, sign, thr4, v + 6.5 * L, 0.5 * L, dstep);
+    if (b35 > 0.5f && b65 >= 0.0f && b65 < 0.35f) return 262.0;
+    if (b65 > 0.5f && b35 >= 0.0f && b35 < 0.35f) return 263.0;
+    return 262.5;
+}
+
+/* H-sync phase in the blanking lines after an NTSC broad-pulse start s_vs: 0 = field A (H-syncs on
+ * s_vs + k*L), 1 = field B (on s_vs + k*L + L/2), -1 = unclear or out of data (*out_diff = hits A - B). */
+static int tbc_ntsc_field_b(const int8_t *bb, uint32_t count, int sign, float sync_thr, float fs,
+                            double s_vs, double L, int *out_diff)
+{
+    const double hL = 0.5 * L;
+    const int hp0 = (int)(0.9f * fs * 1e-6f), hp1 = (int)(3.8f * fs * 1e-6f);
+    int hit_a = 0, hit_b = 0, n_p = 0;
+    for (int k = 7; k <= 14; k++) {
+        const int pa = (int)(s_vs + (double)k * L + 0.5);
+        const int pb = (int)(s_vs + (double)k * L + hL + 0.5);
+        if (pa < 0 || pb + hp1 + 4 >= (int)count) break;
+        for (int jj = hp0; jj < hp1; jj += 2) {
+            if ((float)((int)bb[pa + jj] * sign) < sync_thr) hit_a++;
+            if ((float)((int)bb[pb + jj] * sign) < sync_thr) hit_b++;
+            n_p++;
+        }
+    }
+    if (out_diff) *out_diff = hit_a - hit_b;
+    if (n_p > 0 && hit_a > 2 * hit_b && 3 * hit_a > n_p) return 0;
+    if (n_p > 0 && hit_b > 2 * hit_a && 3 * hit_b > n_p) return 1;
+    return -1;
+}
+
+/* Sample-exact start of the first broad V-sync pulse near a coarse estimate s_c (+-1 half line): the first
+ * low run of >= 0.45 half lines (equalizing pulses are ~0.07 half lines). Returns -1 if none. */
+static double tbc_refine_broad_start(const int8_t *bb, uint32_t count, int sign, int32_t thr4, double s_c, double hL)
+{
+    int p0 = (int)(s_c - hL), p1 = (int)(s_c + hL);
+    if (p0 < 0) p0 = 0;
+    const int need = (int)(0.45 * hL);
+    int run = 0, gap = 0, run_start = -1;
+    for (int p = p0; p < p1 + need && p + 4 < (int)count; p++) {
+        int32_t v4 = ((int)bb[p] + (int)bb[p + 1] + (int)bb[p + 2] + (int)bb[p + 3]) * sign;
+        if (v4 < thr4) {
+            if (run == 0) run_start = p;
+            run++;
+            gap = 0;
+            if (run >= need) return (double)run_start + 1.5; /* 4-sample sum crosses ~1.5 samples early */
+        } else if (run > 0 && ++gap <= 3) {
+            run++;                                            /* tolerate a short noise spike */
+        } else {
+            run = 0;
+            gap = 0;
+        }
+        if (run == 0 && p > p1) break;
+    }
+    return -1.0;
+}
+
+/* Length in half-line bins of a broad-pulse run starting at h (a single dip bin inside is tolerated). */
+static int tbc_broad_run_len(const float *hduty, int n_hb, int h, float *out_sum)
+{
+    float hsum = 0.0f;
+    int len_h = 0, j = h;
+    while (j < n_hb) {
+        if (hduty[j] > 0.5f) { hsum += hduty[j]; len_h++; j++; }
+        else if (j + 1 < n_hb && hduty[j + 1] > 0.5f && len_h < 5) { len_h++; j++; }
+        else break;
+    }
+    if (out_sum) *out_sum = hsum;
+    return len_h;
+}
+
+int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
+                                 double *out_v, double *out_next_lines, uint32_t *out_resume)
+{
+    if (out_resume) *out_resume = 0u;
+    if (!d || !bb || !out_v || !out_next_lines || !out_resume) return -1;
+    if (d->tbc_L_exact < 200.0 || d->detected_std == CVBS_STD_PAL) return -1;
+    const double L     = d->tbc_L_exact, hL = 0.5 * L;
+    const float  fs    = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
+    const int    sign  = d->invert_fm ? -1 : 1;
+    const int    dstep = (fs < 10000000.0f) ? 8 : 16;
+    const int32_t thr4 = (int32_t)(d->tbc_sync_thr * 4.0f);
+    float hduty[1024];
+    int n_hb = (int)((double)count / hL) - 1;
+    if (n_hb > 1024) n_hb = 1024;
+    if (n_hb < 16) return 0;
+    for (int h = 0; h < n_hb; h++) hduty[h] = tbc_halfline_low(bb, count, sign, thr4, (double)h * hL, hL, dstep);
+    for (int h = 2; h < n_hb; h++) {
+        /* A run at the window start may be cut: needs a quiet bin among the two before it (the one right
+         * before is often partly covered by the first broad pulse) */
+        if (hduty[h] <= 0.5f) continue;
+        const float q = (hduty[h - 1] < hduty[h - 2]) ? hduty[h - 1] : hduty[h - 2];
+        if (q < 0.0f || q >= 0.35f) continue;
+        int len_h = tbc_broad_run_len(hduty, n_hb, h, (float *)0);
+        if (h + len_h >= n_hb) break;             /* run reaches the window end: wait for more data */
+        if (len_h < 4 || len_h > 9) { h += len_h; continue; }
+        const double s_vs = tbc_refine_broad_start(bb, count, sign, thr4, (double)h * hL, hL);
+        if (s_vs < 0.0) { h += len_h; continue; }
+        if (s_vs + 16.0 * L >= (double)count) {   /* H-phase lines not here yet */
+            *out_resume = (s_vs > 2.0 * L) ? (uint32_t)(s_vs - 2.0 * L) : 0u;
+            return 0;
+        }
+        int fb = tbc_ntsc_field_b(bb, count, sign, d->tbc_sync_thr, fs, s_vs, L, (int *)0);
+        if (fb < 0) { h += len_h; continue; }
+        *out_v          = s_vs - (fb ? 3.5 : 4.0) * L;
+        *out_next_lines = fb ? 262.0 : 263.0;
+        return 1;
+    }
+    *out_resume = (count > (uint32_t)(8.0 * L)) ? (uint32_t)((double)count - 8.0 * L) : 0u;
+    return 0;
 }
 
 int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
@@ -3727,6 +3883,10 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     d->tbc_frame_blank    = prim_blank;
     d->tbc_best_R         = best_R;
     d->tbc_has_vsync      = (vs_found && n_vsegs == 1 && best_R >= 0.65f) ? 1 : 0;
+    d->tbc_field_lines    = (d->detected_std == CVBS_STD_PAL)
+                                ? 312.5
+                                : tbc_ntsc_next_lines(bb, count, sign, sync_thr, d->tbc_vsync_off, d->tbc_L_exact,
+                                                      (fs < 10000000.0f) ? 8 : 16);
     return 1;
 }
 
@@ -3740,7 +3900,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 {
     if (!d || !bb || !io_vsync_rel || count < 12288u) return 0;
     if ((num_strips != 2 && num_strips != 4) || strip_idx < 0 || strip_idx >= num_strips) return 0;
-    if (d->tbc_L_exact < 200.0 || d->tbc_span < 18.0f) return 0;
+    if (d->tbc_L_exact < 200.0 || d->tbc_span < 18.0f) { d->strip_fail = 1; return 0; }
+    PROF_T(ps0);
 
     const float  fs           = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
     const int    sign         = d->invert_fm ? -1 : 1;
@@ -3787,7 +3948,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (!got98 && acc >= t98) { p98 = (float)(b - 128); got98 = 1; break; }
     }
     float sl_span = p98 - p2;
-    if (sl_span < 10.0f) return 0; /* Dead/flatline RF */
+    if (sl_span < 10.0f) { d->strip_fail = 2; return 0; } /* Dead/flatline RF */
 
     float est_span_sh = d->tbc_frame_sync_h * 3.5f;
     if (est_span_sh < 18.0f) est_span_sh = d->tbc_span;
@@ -3812,63 +3973,102 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     int need_active;
     const float *use_duty = (const float *)0;
 
+    PROF_T(ps1);
+    PROF_ADD(0, ps0, ps1);
     if (strip_idx == 0) {
         /* Top Strip: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
         int pre_l = 5;
         double scan_t0 = v_rel - (double)pre_l * L_exact;
         while (scan_t0 < 24.0) { scan_t0 += L_exact; pre_l--; }
         int n_vscan = 18;
-        if (scan_t0 + (double)n_vscan * L_exact > (double)count - 24.0) return 0;
+        if (scan_t0 + (double)n_vscan * L_exact > (double)count - 24.0) { d->strip_fail = 3; return 0; }
 
         const int32_t thr4 = (int32_t)(sync_thr * 4.0f);
         const int dstep = (fs < 10000000.0f) ? 8 : 16;
-        float vduty[24];
-        for (int m = 0; m < n_vscan; m++) {
-            int p0 = (int)(scan_t0 + (double)m * L_exact + 0.5);
-            int low_cnt = 0, tot_cnt = 0;
-            for (int k = 0; k + 4 < iL && p0 + k + 4 < (int)count; k += dstep) {
-                int p = p0 + k;
-                int32_t v4 = ((int)bb[p] + (int)bb[p + 1] + (int)bb[p + 2] + (int)bb[p + 3]) * sign;
-                if (v4 < thr4) low_cnt++;
-                tot_cnt++;
+        if (!is_pal) {
+            /* NTSC: find the first broad V-sync pulse on a half-line grid (a prediction that is half a line
+             * off still lands on half-line boundaries), then tell field A from B by the H-sync phase in the
+             * blanking lines after it. See tbc_ntsc_next_lines. */
+            const double hL = 0.5 * L_exact;
+            const int n_hb = 2 * n_vscan;
+            float hduty[48];
+            for (int h = 0; h < n_hb; h++)
+                hduty[h] = tbc_halfline_low(bb, count, sign, thr4, scan_t0 + (double)h * hL, hL, dstep);
+            int best_h0 = -1;
+            float best_hsum = 0.0f;
+            for (int h = 0; h < n_hb; h++) {
+                if (hduty[h] <= 0.5f) continue;
+                float hsum;
+                int len_h = tbc_broad_run_len(hduty, n_hb, h, &hsum);
+                if (len_h >= 4 && len_h <= 9 && hsum > best_hsum) { best_hsum = hsum; best_h0 = h; }
+                h += len_h;
             }
-            vduty[m] = (tot_cnt > 0) ? ((float)low_cnt / (float)tot_cnt) : 0.0f;
-        }
-        float best_vsum = 0.0f, best_vcent = 0.0f;
-        int best_vlen = 0;
-        for (int m = 0; m < n_vscan; m++) {
-            if (vduty[m] > 0.30f) {
-                float vsum = 0.0f, wsum = 0.0f;
-                int len_v = 0, j = m;
-                while (j < n_vscan) {
-                    if (vduty[j] > 0.30f) { vsum += vduty[j]; wsum += (float)j * vduty[j]; len_v++; j++; }
-                    else if (j + 1 < n_vscan && vduty[j + 1] > 0.30f && len_v < 6) { len_v++; j++; }
-                    else break;
-                }
-                if (len_v <= 10 && vsum > best_vsum) {
-                    best_vsum  = vsum;
-                    best_vcent = wsum / (vsum + 1e-6f);
-                    best_vlen  = len_v;
-                }
-                m = j;
+            if (best_h0 < 0) { d->strip_fail = 4; d->strip_fail_arg = 0; return 0; }
+            double s_vs = tbc_refine_broad_start(bb, count, sign, thr4, scan_t0 + (double)best_h0 * hL, hL);
+            if (s_vs < 0.0) s_vs = scan_t0 + (double)best_h0 * hL;
+            int hdiff = 0;
+            const int field_b = tbc_ntsc_field_b(bb, count, sign, sync_thr, fs, s_vs, L_exact, &hdiff);
+            if (field_b < 0) { d->strip_fail = 9; d->strip_fail_arg = hdiff; return 0; }
+            const double v_new = s_vs - (field_b ? 3.5 : 4.0) * L_exact;
+            const double jump  = (v_new - v_rel) / L_exact;
+            /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
+            if (jump < -4.6 || jump > 4.6) {
+                d->strip_fail = 5;
+                d->strip_fail_arg = (int)(jump * 2.0);
+                return 0;
             }
+            v_rel = v_new;
+            d->tbc_field_lines = field_b ? 262.0 : 263.0;
+        } else {
+            float vduty[24];
+            for (int m = 0; m < n_vscan; m++) {
+                int p0 = (int)(scan_t0 + (double)m * L_exact + 0.5);
+                int low_cnt = 0, tot_cnt = 0;
+                for (int k = 0; k + 4 < iL && p0 + k + 4 < (int)count; k += dstep) {
+                    int p = p0 + k;
+                    int32_t v4 = ((int)bb[p] + (int)bb[p + 1] + (int)bb[p + 2] + (int)bb[p + 3]) * sign;
+                    if (v4 < thr4) low_cnt++;
+                    tot_cnt++;
+                }
+                vduty[m] = (tot_cnt > 0) ? ((float)low_cnt / (float)tot_cnt) : 0.0f;
+            }
+            float best_vsum = 0.0f, best_vcent = 0.0f;
+            int best_vlen = 0;
+            for (int m = 0; m < n_vscan; m++) {
+                if (vduty[m] > 0.30f) {
+                    float vsum = 0.0f, wsum = 0.0f;
+                    int len_v = 0, j = m;
+                    while (j < n_vscan) {
+                        if (vduty[j] > 0.30f) { vsum += vduty[j]; wsum += (float)j * vduty[j]; len_v++; j++; }
+                        else if (j + 1 < n_vscan && vduty[j + 1] > 0.30f && len_v < 6) { len_v++; j++; }
+                        else break;
+                    }
+                    if (len_v <= 10 && vsum > best_vsum) {
+                        best_vsum  = vsum;
+                        best_vcent = wsum / (vsum + 1e-6f);
+                        best_vlen  = len_v;
+                    }
+                    m = j;
+                }
+            }
+            if (best_vsum < 0.45f || best_vlen < 1) { d->strip_fail = 4; return 0; } /* V-sync missing or DMA paused -> full TBC! */
+
+            float vs_nom_cent = is_pal ? 3.50f : 4.50f;
+            float orig_f = best_vcent - vs_nom_cent;
+            int vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
+            /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
+            int d_orig = vs_m - pre_l;
+            if (d_orig < -4 || d_orig > 4) { d->strip_fail = 5; d->strip_fail_arg = d_orig; return 0; }
+
+            v_rel = scan_t0 + (double)vs_m * L_exact;
+            d->tbc_field_lines = 312.5;
         }
-        if (best_vsum < 0.45f || best_vlen < 1) return 0; /* V-sync missing or DMA paused -> full TBC! */
-
-        float vs_nom_cent = is_pal ? 3.50f : 4.50f;
-        float orig_f = best_vcent - vs_nom_cent;
-        int vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
-        /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
-        int d_orig = vs_m - pre_l;
-        if (d_orig < -4 || d_orig > 4) return 0;
-
-        v_rel = scan_t0 + (double)vs_m * L_exact;
         /* Render active lines [0 .. strip_y1 + 2] (extra 2 bottom rows for zero-seam post-proc/bilinear) */
         int last_y = is_quality ? (strip_y1 + 2) : strip_y1;
         if (last_y >= active_h) last_y = active_h - 1;
         double seg_t0 = v_rel + (double)first_active * L_exact;
         int n_l = last_y + 1;
-        if (seg_t0 < 24.0 || seg_t0 + (double)n_l * L_exact > (double)count - 24.0) return 0;
+        if (seg_t0 < 24.0 || seg_t0 + (double)n_l * L_exact > (double)count - 24.0) { d->strip_fail = 6; return 0; }
 
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
@@ -3891,7 +4091,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (last_y >= active_h) last_y = active_h - 1;
         double seg_t0 = v_rel + (double)(first_active + start_y) * L_exact;
         int n_l = last_y - start_y + 1;
-        if (seg_t0 < 24.0 || seg_t0 + (double)n_l * L_exact > (double)count - 24.0) return 0;
+        if (seg_t0 < 24.0 || seg_t0 + (double)n_l * L_exact > (double)count - 24.0) { d->strip_fail = 7; return 0; }
 
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
@@ -3907,6 +4107,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         need_active = strip_y1 - strip_y0;
     }
 
+    PROF_T(ps2);
+    PROF_ADD(1, ps1, ps2);
     uint8_t row_written[CVBS_OUT_H_MAX];
     for (int y = 0; y < active_h; y++) row_written[y] = 0u;
     uint32_t total_locked = 0u, total_color_lines = 0u;
@@ -3922,7 +4124,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                             &sl_sh, &sl_blank, &ols_t0, &ols_L);
 
     /* Require >= 65% clean H-sync lock across the strip (any 6 ms DMA pause drops below this -> full TBC!) */
-    if ((int)total_locked < (need_active * 65) / 100) return 0;
+    if ((int)total_locked < (need_active * 65) / 100) { d->strip_fail = 8; d->strip_fail_arg = (int)total_locked; return 0; }
+    PROF_T(ps3);
 
     /* Fill any 1..3-row isolated dropout gaps within the strip */
     if (is_quality) {
@@ -3960,7 +4163,10 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                 for (int gy = gap_s; gy < y; gy++) tbc_unpack_row_argb_to_yuv(&d->fb[gy * CVBS_OUT_W], gy);
             }
         }
+        PROF_T(pq0);
         tbc_quality_postprocess_band(d, active_h, pp_y0, pp_y1, pp_lo, pp_hi);
+        PROF_T(pq1);
+        PROF_ADD(5, pq0, pq1);
     } else {
         int y = pp_y0;
         while (y < pp_y1) {
@@ -3987,6 +4193,9 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         }
     }
 
+    PROF_T(ps4);
+    PROF_ADD(6, ps0, ps4);
+    PROF_ADD(7, ps3, ps4);
     /* Refine sub-sample phase & crystal L_exact gently from OLS fit */
     double l_alpha = (num_strips == 4) ? 0.12 : 0.20;
     double new_L = (1.0 - l_alpha) * L_exact + l_alpha * ols_L;
