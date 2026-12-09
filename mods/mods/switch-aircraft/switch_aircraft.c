@@ -33,6 +33,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "../../api.h"
 
@@ -40,6 +41,7 @@
 #define SA_CMD_FILE     SA_DIR "/analog.cmd"
 #define SA_LOG_FILE     SA_DIR "/switch-aircraft.log"
 #define SA_CANVAS_FILE  "/tmp/odji-sdr-canvas.bin"
+#define SA_POPUP_FILE   "/tmp/odji-rf-popup.txt"
 
 /* Verified Goggles 3 (e3t_zv902, fw 01.00.1400) libew_gls.so offsets
  * Relative to exported __vmt_DuStatusMenuUavSwitchItemMenuDataSource (0x6c94ec0)
@@ -59,8 +61,6 @@ typedef void *(*sa_at_fn)(void *ds, int idx);
 typedef int   (*sa_get_uav_fn)(void *self);
 typedef void  (*sa_set_uav_fn)(void *self, int idx);
 typedef void  (*sa_dismiss_fn)(void *self);
-typedef void *(*sa_new_str_fn)(const char *s);
-typedef void *(*sa_share_str_fn)(void *s);
 
 static volatile int g_run = 0;
 static pthread_t g_thread;
@@ -70,14 +70,23 @@ static sa_at_fn        g_orig_at;
 static sa_get_uav_fn   g_orig_get_uav;
 static sa_set_uav_fn   g_orig_set_uav;
 static sa_dismiss_fn   g_dismiss;
-static sa_new_str_fn   g_new_str;
-static sa_share_str_fn g_share_str;
 
 /* Cloned MxBindableMenuItemData for the "Analog FPV" row */
 static uint8_t g_analog_item[256] __attribute__((aligned(8)));
-static void   *g_last_ds = NULL;
-static void   *g_cached_title = NULL;
-static void   *g_cached_tag = NULL;
+
+/* Static immutable Embedded Wizard 11.00 XString literals (0x4557 header + UTF-16LE + NUL).
+ * Unlike EwNewStringAnsi() (which allocates on EW's GC heap list and gets freed by
+ * EwDisposeStrings() even after EwShareString(), crashing VerifyString()->EwPanic() on
+ * subsequent Switch Aircraft popup opens!), static literals live outside EW's heap lists
+ * (EwCanMarkString()==0), always pass VerifyString() ([-1] == 0x4557), and are 100%
+ * immune to EW garbage collection and rapid menu clicking forever! */
+static uint16_t g_ew_title_buf[] __attribute__((aligned(4))) = {
+    0x4557u, 'A','n','a','l','o','g',' ','F','P','V', 0u
+};
+static uint16_t g_ew_tag_buf[] __attribute__((aligned(4))) = {
+    0x4557u, 'a','n','a','l','o','g','_','f','p','v', 0u
+};
+static uint64_t g_last_switch_ms = 0u;
 
 static void sa_log(const char *fmt, ...)
 {
@@ -96,6 +105,19 @@ static int sa_is_analog_active(void)
 {
     struct stat st;
     return stat(SA_CANVAS_FILE, &st) == 0;
+}
+
+static int sa_is_rf_switching(void)
+{
+    struct stat st;
+    return stat(SA_POPUP_FILE, &st) == 0;
+}
+
+static uint64_t sa_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
 static void sa_send_cmd(const char *cmd)
@@ -165,17 +187,11 @@ static void *hook_uav_at(void *ds, int idx)
         memcpy(g_analog_item, tmpl, SA_ITEM_SIZE);
         uint64_t *fields = (uint64_t *)g_analog_item;
 
-        if (ds != g_last_ds || !g_cached_title) {
-            void *t = g_new_str ? g_new_str("Analog FPV") : NULL;
-            void *tag = g_new_str ? g_new_str("analog_fpv") : NULL;
-            if (t && g_share_str) t = g_share_str(t);
-            if (tag && g_share_str) tag = g_share_str(tag);
-            if (t) g_cached_title = t;
-            if (tag) g_cached_tag = tag;
-            g_last_ds = ds;
-        }
-        if (g_cached_title) fields[16] = (uint64_t)(uintptr_t)g_cached_title; /* +0x80 Title */
-        if (g_cached_tag)   fields[17] = (uint64_t)(uintptr_t)g_cached_tag;   /* +0x88 Tag   */
+        /* Re-assert 0x4557 shared/const header defensively and point to static UTF-16LE chars */
+        g_ew_title_buf[0] = 0x4557u;
+        g_ew_tag_buf[0]   = 0x4557u;
+        fields[16] = (uint64_t)(uintptr_t)&g_ew_title_buf[1]; /* +0x80 Title */
+        fields[17] = (uint64_t)(uintptr_t)&g_ew_tag_buf[1];   /* +0x88 Tag   */
         return g_analog_item;
     }
     return g_orig_at(ds, 0);
@@ -207,9 +223,12 @@ static void hook_set_uav(void *self, int idx)
 
     /* User selected our injected "Analog FPV" row in Switch Aircraft */
     if (lut_count > 0 && idx == lut_count) {
+        uint64_t now = sa_now_ms();
         sa_log("user selected Analog FPV in Switch Aircraft (idx=%d)", idx);
         if (g_dismiss) g_dismiss(self);
-        if (!sa_is_analog_active()) {
+        if (!sa_is_analog_active() && !sa_is_rf_switching() &&
+            (now == 0u || now - g_last_switch_ms >= 600u)) {
+            g_last_switch_ms = now;
             sa_send_cmd("set-mode analog");
         }
         return;
@@ -217,8 +236,12 @@ static void hook_set_uav(void *self, int idx)
 
     /* User selected a stock DJI aircraft while Analog mode is currently active */
     if (idx >= 0 && idx < lut_count && sa_is_analog_active()) {
+        uint64_t now = sa_now_ms();
         sa_log("user selected stock aircraft idx=%d while in Analog -> reverting RF", idx);
-        sa_send_cmd("set-mode digital");
+        if (!sa_is_rf_switching() && (now == 0u || now - g_last_switch_ms >= 600u)) {
+            g_last_switch_ms = now;
+            sa_send_cmd("set-mode digital");
+        }
         if (idx == cur_digital_idx) {
             if (g_dismiss) g_dismiss(self);
             return;
@@ -250,13 +273,11 @@ static void *sa_worker(void *arg)
         g_orig_get_uav = (sa_get_uav_fn)dlsym(ew, "DuStatusMenuUavSwitchDataSource_OnGetToSetUavType");
         g_orig_set_uav = (sa_set_uav_fn)dlsym(ew, "DuStatusMenuUavSwitchDataSource_OnSetToSetUavType");
         g_dismiss      = (sa_dismiss_fn)dlsym(ew, "DuStatusMenuUavSwitchDataSource_DismissCurrentMenu");
-        g_new_str      = (sa_new_str_fn)dlsym(ew, "EwNewStringAnsi");
-        g_share_str    = (sa_share_str_fn)dlsym(ew, "EwShareString");
 
-        if (!vmt || !g_orig_size || !g_orig_at || !g_orig_get_uav || !g_orig_set_uav || !g_new_str) {
-            sa_log("missing symbols in libew_gls.so (vmt=%p size=%p at=%p get=%p set=%p str=%p)",
+        if (!vmt || !g_orig_size || !g_orig_at || !g_orig_get_uav || !g_orig_set_uav) {
+            sa_log("missing symbols in libew_gls.so (vmt=%p size=%p at=%p get=%p set=%p)",
                    (void *)vmt, (void *)g_orig_size, (void *)g_orig_at,
-                   (void *)g_orig_get_uav, (void *)g_orig_set_uav, (void *)g_new_str);
+                   (void *)g_orig_get_uav, (void *)g_orig_set_uav);
             return NULL;
         }
 
@@ -312,7 +333,7 @@ static void sa_exit(void)
 
 static const odji_mod_t MOD = {
     .name          = "switch-aircraft",
-    .version       = "0.1.0",
+    .version       = "0.2.0",
     .api_version   = ODJI_MOD_API_VERSION,
     .init          = sa_init,
     .exit          = sa_exit,

@@ -281,6 +281,7 @@ int main(int argc, char **argv)
     s.fine_tune = -2;
     s.standard = 2;
     s.video_mode = 1;
+    s.deinterlace = 3; /* ADAPTIVE */
     s.menu_side = 1;
     s.startup = 1;
     s.theme_idx = 5;
@@ -304,7 +305,7 @@ int main(int argc, char **argv)
     am_settings_parse(conf, &s2);
     CHECK(s2.mode == 1 && s2.band == 4 && s2.channel == 2 &&
           s2.freq_mhz == 5806 && s2.fine_tune == -2, "settings numeric");
-    CHECK(s2.standard == 2 && s2.video_mode == 1 &&
+    CHECK(s2.standard == 2 && s2.video_mode == 1 && s2.deinterlace == 3 &&
           s2.menu_side == 1 && s2.startup == 1, "settings enums");
     CHECK(!strcmp(s2.theme, "night-green") && s2.theme_idx == 5, "theme persist");
     CHECK(s2.brightness == -20 && s2.aspect == 2 && s2.oled_hz_mode == 0 &&
@@ -316,6 +317,14 @@ int main(int argc, char **argv)
           !strcmp(s2.idle_bg, "analg3n_radar.jpg"), "bg filenames persist");
     am_settings_parse("dvr_quality=5\n", &s2);
     CHECK(s2.dvr_quality == 6, "dvr quality snaps to 4/6/8");
+    am_settings_parse("deinterlace=ela\n", &s2);
+    CHECK(s2.deinterlace == 1, "deinterlace string parse ela");
+    am_settings_parse("deinterlace=weave\n", &s2);
+    CHECK(s2.deinterlace == 2, "deinterlace string parse weave");
+    am_settings_parse("deinterlace=adaptive\n", &s2);
+    CHECK(s2.deinterlace == 3, "deinterlace string parse adaptive");
+    am_settings_parse("deinterlace=99\n", &s2);
+    CHECK(s2.deinterlace == 3, "deinterlace clamps to 0..3");
 
     /* ---- status + scan mask ---- */
     am_status_t st;
@@ -533,14 +542,62 @@ int main(int argc, char **argv)
         int has_row_n3 = 0;
         for (int i = 0; i < cnt_n3; i++)
             if (rows_n3[i] == R_OLED_HZ) has_row_n3 = 1;
-        CHECK(has_row_n3 == 0 && cnt_n3 == 12, "N3 hides OLED REFRESH row");
+        CHECK(has_row_n3 == 0 && cnt_n3 == 15, "N3 hides OLED REFRESH row");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
-        int oled_pos = -1;
-        for (int i = 0; i < cnt_g3; i++)
+        int oled_pos = -1, deint_pos = -1, bar_pos = -1, hud_pos = -1;
+        for (int i = 0; i < cnt_g3; i++) {
             if (rows_g3[i] == R_OLED_HZ) oled_pos = i;
-        CHECK(oled_pos == 6 && cnt_g3 == 13, "G3 exposes OLED REFRESH row at index 6");
+            if (rows_g3[i] == R_DEINTERLACE) deint_pos = i;
+            if (rows_g3[i] == R_TOP_BAR) bar_pos = i;
+            if (rows_g3[i] == R_ANT_HUD) hud_pos = i;
+        }
+        CHECK(deint_pos == 5, "DEINTERLACE row exposed at index 5");
+        CHECK(oled_pos == 7 && cnt_g3 == 16, "G3 exposes OLED REFRESH row at index 7");
+        CHECK(bar_pos == 9 && hud_pos == 10, "TOP INFO BAR and 4:3 ANTENNA HUD exposed after ANTENNA");
+
+        /* Test TOP INFO BAR toggle and 4:3 ANTENNA HUD picker + conf persistence */
+        am_settings_defaults(&s);
+        CHECK(s.banner == 1 && s.ant_hud == 1, "TOP INFO BAR defaults ON and 4:3 ANTENNA HUD defaults LEFT");
+        init_ui(&ui);
+        ui.cat = AM_CAT_ANALOG;
+        ui.depth = AM_DEPTH_SUB;
+        ui.sub_row[AM_CAT_ANALOG] = bar_pos;
+        rc = am_input(&ui, &s, &st, 28, 1510, g_theme_count);
+        CHECK(rc == AM_RES_APPLY && s.banner == 0 && ui.backend_dirty == 1 &&
+              strstr(ui.toast, "HIDDEN") != NULL, "TOP INFO BAR toggles OFF");
+        ui.sub_row[AM_CAT_ANALOG] = hud_pos;
+        CHECK(am_input(&ui, &s, &st, 28, 1515, g_theme_count) == AM_RES_NONE &&
+              ui.depth == AM_DEPTH_PICK && ui.pick_idx == 1, "OK opens 4:3 ANTENNA HUD picker at LEFT");
+        am_input(&ui, &s, &st, 103, 1515, g_theme_count); /* RIGHT (2) */
+        rc = am_input(&ui, &s, &st, 28, 1515, g_theme_count);
+        CHECK(rc == AM_RES_APPLY && s.ant_hud == 2 && ui.backend_dirty == 1 &&
+              strstr(ui.toast, "RIGHT") != NULL, "4:3 ANTENNA HUD commits RIGHT");
+        {
+            char hbuf[2048];
+            am_settings_t sp;
+            am_settings_format(hbuf, sizeof hbuf, &s);
+            am_settings_parse(hbuf, &sp);
+            CHECK(sp.banner == 0 && sp.ant_hud == 2, "banner and ant_hud persist via analog.conf");
+        }
+
+        /* Test DEINTERLACE 4-mode picker (BOB -> ELA -> WEAVE -> ADAPTIVE) */
+        am_settings_defaults(&s);
+        CHECK(s.deinterlace == 0, "DEINTERLACE defaults to BOB (0)");
+        init_ui(&ui);
+        ui.cat = AM_CAT_ANALOG;
+        ui.depth = AM_DEPTH_SUB;
+        ui.sub_row[AM_CAT_ANALOG] = deint_pos;
+        CHECK(am_input(&ui, &s, &st, 28, 1520, g_theme_count) == AM_RES_NONE &&
+              ui.depth == AM_DEPTH_PICK && ui.pick_idx == 0, "OK opens DEINTERLACE picker");
+        am_input(&ui, &s, &st, 103, 1520, g_theme_count); /* ELA */
+        am_input(&ui, &s, &st, 103, 1520, g_theme_count); /* WEAVE */
+        am_input(&ui, &s, &st, 103, 1520, g_theme_count); /* ADAPTIVE */
+        CHECK(ui.pick_idx == 3, "DEINTERLACE picker reaches ADAPTIVE");
+        rc = am_input(&ui, &s, &st, 28, 1520, g_theme_count);
+        CHECK(rc == AM_RES_APPLY && s.deinterlace == 3 && ui.backend_dirty == 1 &&
+              strstr(ui.toast, "ADAPTIVE") != NULL, "DEINTERLACE commits ADAPTIVE");
 
         am_settings_defaults(&s);
         CHECK(s.oled_hz_mode == 2, "G3 OLED refresh defaults to 100HZ GENLOCK (2)");
@@ -706,6 +763,35 @@ int main(int argc, char **argv)
               img.px && img.px[0] == 0xFF010203u, "ppm load");
         am_image_free(&img);
         remove(ppm);
+    }
+
+    /* ---- Dual-Antenna MRC settings round-trip & G3 vs N3 hardware gating ---- */
+    {
+        am_settings_t sa, sb;
+        am_settings_defaults(&sa);
+        sa.antenna = 5; /* DUAL MRC (ANT2+ANT3, 0x0c) */
+        char cbuf[2048];
+        am_settings_format(cbuf, sizeof cbuf, &sa);
+        am_settings_parse(cbuf, &sb);
+        CHECK(sb.antenna == 5, "DUAL MRC 2+3 antenna persists");
+        /* Legacy dual antenna=6/7/8 safely migrates to 5 (clean 0x0c ANT2+ANT3) */
+        am_settings_parse("antenna=7\n", &sb);
+        CHECK(sb.antenna == 5, "legacy dual antenna=7 migrates cleanly to 5");
+
+        /* N3 mode (g_has_oled_100hz == 0): 4 antenna options (AUTO 2CH, DUAL MRC 2+3, ANT2, ANT3) */
+        g_has_oled_100hz = 0;
+        CHECK(am_pick_count(R_ANTENNA, 1) == 4, "N3 antenna picker has 4 options");
+        CHECK(am_ant_pick_val(1) == 5, "N3 picker idx 1 is DUAL MRC 2+3");
+        CHECK(am_ant_val_to_pick(5) == 1 && am_ant_val_to_pick(6) == 1 && am_ant_val_to_pick(7) == 1,
+              "N3 maps all dual modes cleanly to DUAL MRC 2+3");
+
+        /* G3 mode (g_has_oled_100hz == 1): 6 options (AUTO 4CH, DUAL MRC 2+3, ANT2, ANT3, RX0, RX1) */
+        g_has_oled_100hz = 1;
+        CHECK(am_pick_count(R_ANTENNA, 1) == 6, "G3 antenna picker has 6 options");
+        CHECK(am_ant_pick_val(0) == 0 && am_ant_pick_val(1) == 5 &&
+              am_ant_pick_val(4) == 3 && am_ant_pick_val(5) == 4,
+              "G3 picker exposes AUTO 4CH, DUAL MRC 2+3, ANT2, ANT3, RX0, RX1");
+        g_has_oled_100hz = 0;
     }
 
     if (fails) {

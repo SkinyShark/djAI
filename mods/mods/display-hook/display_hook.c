@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
@@ -93,8 +94,8 @@ static volatile int g_have_args;
 
 /* ---- Pure helpers (host-tested) ---------------------------------------- */
 
-/* Parse /proc/self/maps for exact 1920x1080 ARGB8888 /dmabuf: surfaces. */
-static int dh_maps_find(const char *maps, uintptr_t *out, int cap)
+/* Parse /proc/self/maps for exact 1920x1080 ARGB8888 /dmabuf: surfaces (and optional inodes). */
+static int dh_maps_find_ex(const char *maps, uintptr_t *out, unsigned long *out_inos, int cap)
 {
     if (!maps || !out || cap <= 0) return 0;
     int n = 0;
@@ -102,21 +103,31 @@ static int dh_maps_find(const char *maps, uintptr_t *out, int cap)
     while (*p && n < cap) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        unsigned long s = 0, e = 0;
+        unsigned long s = 0, e = 0, ino = 0;
         char perm[8] = {0};
-        if (sscanf(p, "%lx-%lx %7s", &s, &e, perm) == 3 &&
+        int nf = sscanf(p, "%lx-%lx %7s %*x %*x:%*x %lu", &s, &e, perm, &ino);
+        if (nf >= 3 &&
             (size_t)(e - s) == DH_FRAME_BYTES &&
             perm[0] == 'r' && perm[1] == 'w' &&
             memmem(p, len, "/dmabuf:", 8) != NULL) {
             int dup = 0;
             for (int i = 0; i < n; i++)
                 if (out[i] == (uintptr_t)s) { dup = 1; break; }
-            if (!dup) out[n++] = (uintptr_t)s;
+            if (!dup) {
+                out[n] = (uintptr_t)s;
+                if (out_inos) out_inos[n] = (nf >= 4) ? ino : 0UL;
+                n++;
+            }
         }
         if (!nl) break;
         p = nl + 1;
     }
     return n;
+}
+
+static __attribute__((unused)) int dh_maps_find(const char *maps, uintptr_t *out, int cap)
+{
+    return dh_maps_find_ex(maps, out, NULL, cap);
 }
 
 /* Fast 64-sample FNV-1a hash across a 1920x1080 surface (~1 us) to identify
@@ -140,14 +151,31 @@ static volatile int  g_mirror_ready;   /* 1 when a live push woke the encoder */
 static volatile uint32_t g_push_gen;   /* bumped on every push/repush/push_sync */
 static uint32_t      g_mirror_flags;
 static uintptr_t     g_surfs[DH_MAX_SURF];
+static unsigned long g_surf_inos[DH_MAX_SURF];
 static uint64_t      g_surf_hashes[DH_MAX_SURF];
 static int           g_nsurf;
 static int           g_active_surf;
+static uint32_t     *g_active_vaddr;
+
+typedef struct {
+    void     *frame_buf;
+    uint32_t *vaddr;
+    int       surf_idx;
+} dh_buf_map_t;
+static dh_buf_map_t  g_buf_map[8];
+static int           g_buf_map_cnt;
+
+typedef int (*dh_mem_get_size_fn)(void *mem_handle, uint64_t *out_sz);
+typedef int (*dh_mem_get_fd_fn)(void *mem_handle, int *out_fd);
+static dh_mem_get_size_fn g_mem_get_size;
+static dh_mem_get_fd_fn   g_mem_get_fd;
 
 static pthread_mutex_t g_mirror_mtx  = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_mirror_cond = PTHREAD_COND_INITIALIZER;
 
 #ifndef ODJI_DISPLAY_HOOK_TEST
+static void dh_log(const char *fmt, ...);
+
 static int dh_scan_maps_locked(void)
 {
     FILE *f = fopen("/proc/self/maps", "r");
@@ -170,10 +198,62 @@ static int dh_scan_maps_locked(void)
     }
     fclose(f);
     buf[off < cap ? off : cap - 1u] = 0;
-    g_nsurf = dh_maps_find(buf, g_surfs, DH_MAX_SURF);
+    g_nsurf = dh_maps_find_ex(buf, g_surfs, g_surf_inos, DH_MAX_SURF);
     free(buf);
     if (g_active_surf >= g_nsurf) g_active_surf = 0;
     return g_nsurf;
+}
+
+/* Map the HAL frame_buf passed to duss_hal_display_push_frame directly to its exact
+ * single 1920x1080 mapped DMA-BUF surface pointer via dmabuf inode match (cached O(1)
+ * after first 2 pushes). Lets mod_sdr_view write ONLY 1 surface instead of 2 (2x faster!). */
+static void dh_resolve_active_surface_locked(void *frame_buf)
+{
+    if (!frame_buf) return;
+    for (int k = 0; k < g_buf_map_cnt; k++) {
+        if (g_buf_map[k].frame_buf == frame_buf) {
+            g_active_surf = g_buf_map[k].surf_idx;
+            __atomic_store_n(&g_active_vaddr, g_buf_map[k].vaddr, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (!g_mem_get_size)
+        g_mem_get_size = (dh_mem_get_size_fn)dlsym(RTLD_DEFAULT, "duss_hal_mem_get_size");
+    if (!g_mem_get_fd)
+        g_mem_get_fd = (dh_mem_get_fd_fn)dlsym(RTLD_DEFAULT, "duss_hal_mem_get_fd");
+    if (!g_mem_get_size || !g_mem_get_fd) return;
+
+    void *mem_h = *(void **)((char *)frame_buf + 0x20);
+    if ((uintptr_t)mem_h < 0x10000u || (((uintptr_t)mem_h) & 7u) != 0u) return;
+
+    uint64_t sz = 0u;
+    if (g_mem_get_size(mem_h, &sz) != 0 || (uint32_t)sz != DH_FRAME_BYTES) return;
+
+    int fd_buf[2] = { -1, 0 };
+    if (g_mem_get_fd(mem_h, fd_buf) != 0 || fd_buf[0] < 0) return;
+
+    struct stat st;
+    if (fstat(fd_buf[0], &st) != 0 || st.st_ino == 0) return;
+
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1 || g_nsurf <= 0) dh_scan_maps_locked();
+        for (int i = 0; i < g_nsurf; i++) {
+            if (g_surf_inos[i] == (unsigned long)st.st_ino) {
+                uint32_t *va = (uint32_t *)g_surfs[i];
+                if (g_buf_map_cnt < 8) {
+                    g_buf_map[g_buf_map_cnt].frame_buf = frame_buf;
+                    g_buf_map[g_buf_map_cnt].vaddr     = va;
+                    g_buf_map[g_buf_map_cnt].surf_idx  = i;
+                    g_buf_map_cnt++;
+                }
+                g_active_surf = i;
+                __atomic_store_n(&g_active_vaddr, va, __ATOMIC_RELEASE);
+                dh_log("active-surf: frame_buf=%p -> surf[%d]=%p (ino=%lu)",
+                       frame_buf, i, (void *)va, g_surf_inos[i]);
+                return;
+            }
+        }
+    }
 }
 #endif
 
@@ -181,6 +261,8 @@ static int dh_scan_maps_locked(void)
 #ifndef ODJI_DISPLAY_HOOK_TEST
 static const uint32_t *dh_pick_surface_locked(void)
 {
+    uint32_t *act = __atomic_load_n(&g_active_vaddr, __ATOMIC_ACQUIRE);
+    if (act) return act;
     if (g_nsurf <= 0) return NULL;
     int picked = g_active_surf;
     for (int i = 0; i < g_nsurf; i++) {
@@ -227,6 +309,12 @@ void odji_display_hook_set_sdr_pre_push(void (*cb)(void))
     g_sdr_pre_push = cb;
 }
 
+__attribute__((visibility("default")))
+uint32_t *odji_display_hook_get_active_surface(void)
+{
+    return __atomic_load_n(&g_active_vaddr, __ATOMIC_ACQUIRE);
+}
+
 /* Pure helper for the host test: forward one call and count it. */
 int dh_forward(dh_push_fn real, void *h, int plane, void *buf,
                volatile unsigned long *count)
@@ -248,6 +336,9 @@ int duss_hal_display_push_frame(void *display_handle, int plane_id,
         g_last_plane = plane_id;
         g_last_buf = frame_buf;
         g_have_args = 1;
+#ifndef ODJI_DISPLAY_HOOK_TEST
+        dh_resolve_active_surface_locked(frame_buf);
+#endif
     }
     if (g_pre_push) g_pre_push();
     if (g_sdr_pre_push) g_sdr_pre_push();
@@ -632,8 +723,8 @@ static int dh_genlock_step(dh_genlock_t *gl, uint64_t present_us, uint64_t vsync
     }
 
     int desired = gl->slew_state;
-    const int enter_thr = 700;
-    const int exit_thr  = 250;
+    const int enter_thr = 1100;
+    const int exit_thr  = 350;
     if (gl->slew_state == 0) {
         if (gl->err_filt_us > enter_thr)       desired = +1; /* VSync too late -> faster Hz */
         else if (gl->err_filt_us < -enter_thr) desired = -1; /* VSync too early -> slower Hz */
@@ -660,7 +751,9 @@ static dh_wait_vsync_fn g_wait_vsync;
 static volatile int     g_oled_100hz_cap = -1; /* -1 unprobed, 0 unsupported (N3), 1 G3 */
 static volatile int     g_oled_mode      = DH_OLED_100HZ_GENLOCK;
 static volatile int     g_analog_active  = 0;
-static volatile int     g_analog_is_ntsc = 0;
+static volatile int     g_analog_is_ntsc = 1; /* start NTSC-safe (fixed 100 Hz 0x78d until locked PAL arrives) */
+static volatile int     g_analog_std_locked = 0;
+static volatile int     g_analog_std_votes  = 0;
 static volatile uint64_t g_analog_present_us = 0ULL;
 static volatile uint32_t g_analog_present_seq = 0u;
 static volatile uint32_t g_applied_timing = 0u;
@@ -739,7 +832,28 @@ void odji_display_hook_notify_analog_present(uint64_t present_us, int is_ntsc,
 {
     if (!dh_probe_oled_100hz_cap()) return;
     int prev_active = __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&g_analog_is_ntsc, is_ntsc ? 1 : 0, __ATOMIC_RELAXED);
+    int want_ntsc = is_ntsc ? 1 : 0;
+    if (!active) {
+        __atomic_store_n(&g_analog_std_locked, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_analog_std_votes, 0, __ATOMIC_RELAXED);
+    } else if (is_field_end) {
+        /* Update PAL/NTSC standard ONLY on verified locked fields with 8-field hysteresis
+         * so brief fades/snow NEVER flip OLED panel timing and cause screen flickering! */
+        if (!__atomic_load_n(&g_analog_std_locked, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_analog_is_ntsc, want_ntsc, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_analog_std_locked, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_analog_std_votes, 0, __ATOMIC_RELAXED);
+        } else if (want_ntsc != __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED)) {
+            int v = __atomic_load_n(&g_analog_std_votes, __ATOMIC_RELAXED) + 1;
+            if (v >= 8) {
+                __atomic_store_n(&g_analog_is_ntsc, want_ntsc, __ATOMIC_RELEASE);
+                v = 0;
+            }
+            __atomic_store_n(&g_analog_std_votes, v, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(&g_analog_std_votes, 0, __ATOMIC_RELAXED);
+        }
+    }
     if (active && is_field_end && present_us > 0ULL) {
         __atomic_store_n(&g_analog_present_us, present_us, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_analog_present_seq, 1u, __ATOMIC_RELEASE);
