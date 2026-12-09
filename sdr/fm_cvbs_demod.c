@@ -1661,6 +1661,7 @@ typedef struct {
     float            c_scale, y_scale, inv_video_span, frame_blank, dphi_line, uf_unit_r, uf_unit_i;
     double           L_exact, w_sc_d, w_sc_eff_d;
     const int       *line_for_y;
+    const uint8_t   *prime_only;
     const float     *t_edge, *blank_avg, *b_re, *b_im;
     const uint8_t   *line_locked, *b_ok;
     uint8_t         *row_written;
@@ -1691,7 +1692,7 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
     }
 
     for (int y = y_warm; y < y_end; y++) {
-        const int is_warmup = (y < y_start) ? 1 : 0;
+        const int is_warmup = (y < y_start || c->prime_only[y]) ? 1 : 0;
         int m = c->line_for_y[y];
         if (m < 0) { pal_pv = 0; continue; }
         if (!is_warmup && c->row_written[y]) { pal_pv = 0; continue; }
@@ -2775,10 +2776,9 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
          * NEVER overwrite crisp live video with a black horizontal bar! */
         if (!line_locked[m]) continue;
         if (d->hole_e > d->hole_s) {
-            /* no RF data here: keep the previous field's row (also the line after the hole, whose
-             * comb partner is missing) */
+            /* no RF data here: keep the previous field's row */
             const double ls = t0 + (double)m * L_exact;
-            if (ls + 1.05 * L_exact > (double)d->hole_s && ls - 1.10 * L_exact < (double)d->hole_e) continue;
+            if (ls + 1.05 * L_exact > (double)d->hole_s && ls - 0.10 * L_exact < (double)d->hole_e) continue;
         }
         float b_err = blank_avg[m] - frame_blank;
         if (b_err < 0.0f) b_err = -b_err;
@@ -2796,6 +2796,14 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             line_for_y[y] = m;
         }
     }
+
+    /* The first row after a gap (hole, unlocked lines) has no comb partner: 1D-only it shows as a
+     * coloured dashed line in the 2D-combed picture. Decode it only to prime the comb (like the slice
+     * warm-up rows) and leave the row to the gap concealment. */
+    uint8_t prime_only[CVBS_OUT_H_MAX];
+    for (int y = 0; y < active_h; y++) prime_only[y] = 0u;
+    for (int y = (y_min_valid > 0 ? y_min_valid : 0) + 1; y < active_h; y++)
+        if (line_for_y[y] >= 0 && line_for_y[y - 1] < 0) prime_only[y] = 1u;
 
     const float act_start_off = (is_pal ? 10.6f : 9.75f) * us_to_s;
     const float act_dur       = (is_pal ? 52.0f : 52.4f) * us_to_s;
@@ -2840,6 +2848,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     rctx.frame_blank = frame_blank; rctx.dphi_line = dphi_line;
     rctx.uf_unit_r = uf_unit_r; rctx.uf_unit_i = uf_unit_i;
     rctx.L_exact = L_exact; rctx.w_sc_d = w_sc_d; rctx.w_sc_eff_d = w_sc_eff_d;
+    rctx.prime_only = prime_only;
     rctx.line_for_y = line_for_y; rctx.t_edge = t_edge; rctx.blank_avg = blank_avg;
     rctx.b_re = b_re; rctx.b_im = b_im; rctx.line_locked = line_locked; rctx.b_ok = b_ok;
     rctx.row_written = row_written;
@@ -4347,6 +4356,7 @@ typedef struct {
     int src_h;
     int use_bilinear;
     int y_base;
+    int yoff_q8;
 } blit_ctx_t;
 
 #if CVBS_HAS_NEON
@@ -4374,7 +4384,9 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
         for (int y = y0; y < y1; y++) {
             uint32_t *__restrict__ dst = &c->dst_argb[y * c->dst_stride_px];
             if (use_bilinear) {
-                uint32_t sy_q8 = (uint32_t)((y * (src_h - 1) * 256) / 359);
+                int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
+                if (sy_i < 0) sy_i = 0; else if (sy_i > (src_h - 1) * 256) sy_i = (src_h - 1) * 256;
+                uint32_t sy_q8 = (uint32_t)sy_i;
                 int sy0 = (int)(sy_q8 >> 8);
                 int sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
                 uint32_t frac = sy_q8 & 0xffu;
@@ -4418,7 +4430,9 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
             for (int x = 0; x < x0; x++) dst[x] = 0xff000000u;
             uint32_t *__restrict__ mid = dst + x0;
             if (use_bilinear) {
-                uint32_t sy_q8 = (uint32_t)((y * (src_h - 1) * 256) / 359);
+                int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
+                if (sy_i < 0) sy_i = 0; else if (sy_i > (src_h - 1) * 256) sy_i = (src_h - 1) * 256;
+                uint32_t sy_q8 = (uint32_t)sy_i;
                 int sy0 = (int)(sy_q8 >> 8);
                 int sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
                 uint32_t frac = sy_q8 & 0xffu;
@@ -4498,6 +4512,7 @@ void fm_cvbs_blit_band_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_ar
     bctx.src_h = d->out_h > 0 ? d->out_h : 240;
     bctx.use_bilinear = (d->video_mode != CVBS_VMODE_RAW_CLR) ? 1 : 0;
     bctx.y_base = dst_y0;
+    bctx.yoff_q8 = d->blit_yoff_q8;
     int span = dst_y1 - dst_y0;
     if (d->parfor && span >= 24) {
         d->parfor(span, blit_640x360_slice, &bctx);

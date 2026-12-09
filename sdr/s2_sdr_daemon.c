@@ -489,6 +489,10 @@ static volatile u32 g_strip_slack = 131072u;  /* with gap fill the timeline is i
  * strip loop flywheels across failed strips instead of relocking, and the decoder keeps the previous
  * field's rows inside a hole. */
 static volatile u32 g_gapfill = 1u;
+/* Interlace: the two NTSC fields sit half a line apart. Drawn at the same place the picture bobs up and
+ * down by half a line at the field rate (measured in a DVR clip: +-0.6..0.75 canvas px frame to frame).
+ * The blit shifts field A and B by -/+ g_bob_q8/256 line (set-bob N, 0 = off). */
+static volatile s32 g_bob_q8 = -64;   /* sign measured: -64 = 0.10 px mean shift, +64 = 0.83, 0 = 0.25-0.44 */
 static volatile u32 g_fill_byte;      /* 0x100 | raw int8 blank level once a strip has measured it */
 #define FM_FLAG_GAP_FILL 8192u
 static u64 g_last_in_us;
@@ -3082,6 +3086,7 @@ static void demod_worker_main(void)
                 if (is_last_st) {
                     /* publish the field anyway (old content in the failed bands) so the display
                      * cadence and the DVR/live output stay at the field rate */
+                    g_demod.blit_yoff_q8 = (next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8;
                     render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, g_pipe_dbm, cur_ant,
                                            g_pipe_hsync, ++g_shm_seq_counter, 1, (const s8 *)g_slice_buf,
                                            win_len, next_slice, num_strips);
@@ -3172,10 +3177,11 @@ static void demod_worker_main(void)
             if (next_slice == 0) {
                 stream_vsync_abs = (double)win_start + v_rel;
             }
+            if (next_slice == 0) next_field_l = g_demod.tbc_field_lines;
+            g_demod.blit_yoff_q8 = is_pal ? 0 : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
             render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
                                    hs, seq_now, 1, (const s8 *)g_slice_buf, win_len,
                                    next_slice, num_strips);
-            if (next_slice == 0) next_field_l = g_demod.tbc_field_lines;
             if (is_last_st) {
                 u32 fnum = ++g_pipe_frames;
                 /* NTSC field origins alternate 263 / 262 lines apart; a 262.5 step put every other
@@ -4190,6 +4196,9 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-idle-ms ")) {
                             s32 v = parse_dec(line + 12);
                             g_idle_ms = (v < 0) ? 0u : (v > 1000 ? 1000u : (u32)v);
+                        } else if (starts_with(line, "set-bob ")) {
+                            s32 v = parse_dec(line + 8);
+                            g_bob_q8 = (v < -128) ? -128 : (v > 128 ? 128 : v);
                         } else if (starts_with(line, "set-gapfill ")) {
                             g_gapfill = (parse_dec(line + 12) != 0) ? 1u : 0u;
                         } else if (starts_with(line, "set-strips ")) {
