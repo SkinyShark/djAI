@@ -1841,7 +1841,11 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
 
             const float ref_c = -ur;
             const float ref_s = -ui;
-            const float v_sign_f = is_pal ? (-(float)pal_vs) : -1.0f;
+            /* PAL: v_sign = -pal_vs (pal_vs > 0 <=> burst at 225 deg <=> V inverted by the encoder).
+             * NTSC never switches V, i.e. every line is a "non-inverted" line -> +1 (same as the
+             * full-field path). -1 here mirrored all NTSC hues about the U axis (yellow -> green,
+             * red -> magenta/pink, blue -> violet, skin/wood -> green, white -> pink tint). */
+            const float v_sign_f = is_pal ? (-(float)pal_vs) : 1.0f;
 
             double ph_init = wrap_2pi_d(c->w_sc_d * (double)f_act0 +
                                         (c->w_sc_eff_d - c->w_sc_d) * (double)(c->act_start_off - c->cb_mid_off));
