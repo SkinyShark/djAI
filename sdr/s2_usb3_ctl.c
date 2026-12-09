@@ -114,6 +114,7 @@ struct linux_dirent64 {
 #define CMD_RESTORE_DIGITAL  14u
 #define CMD_IQ_FIELD_FM      15u
 #define CMD_SET_RX_GAIN      16u
+#define CMD_MEMBENCH         17u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -807,6 +808,22 @@ int c_main(int argc, char **argv)
         out_str("BENCH "); out_str(want_async ? "async" : "sync");
         out_str(" src=0x"); out_hex32(src); out_str(" bytes="); out_u64(got);
         out_str(" in "); print_rate(got, dt); out_str("\n");
+    } else if (streq(op, "membench") && argc >= 4) {
+        /* membench <addr_hex> <len_hex> [mode 0=LDM8 1=2xLDM4 2=LDR-stride16] */
+        u32 addr = parse_hex(argv[2]);
+        u32 len  = parse_hex(argv[3]);
+        u32 mode = (argc >= 5) ? parse_dec(argv[4]) : 0u;
+        struct odji_rsp rsp;
+        u32 res[4] = {0, 0, 0, 0};
+        if (send_cmd_hdr(fd, CMD_MEMBENCH, addr, len, mode, 0, &rsp, 5000) != 0 ||
+            bulk_read_exact(fd, (u8 *)res, sizeof(res), 5000) != 0) { rc = 1; goto out; }
+        out_str("MEMBENCH status=0x"); out_hex32(rsp.status);
+        out_str(" addr=0x"); out_hex32(addr);
+        out_str(" len="); out_u64(len);
+        out_str(" mode="); out_u64(res[3]);
+        out_str(" cycles="); out_u64(res[0]);
+        out_str(" ms="); out_u64(res[1]);
+        out_str("\n");
     } else if (streq(op, "drain")) {
         u32 ep_in = EP_IN, ep_out = EP_OUT;
         sys_ioctl(fd, USBDEVFS_CLEAR_HALT, &ep_in);
