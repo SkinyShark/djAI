@@ -448,8 +448,18 @@ def ensure_selinux_permissive_via_toolya(adb: Adb) -> bool:
     if r is not None and r.returncode == 0:
         ok("toolya reports SELinux set Permissive.")
         return True
-    warn("toolya did not set SELinux Permissive.")
-    return False
+    # toolya's immediate read_enforce() can flap on G3 (e.g. falling back to static
+    # ro.boot.selinux) even when the devmem poke actually succeeded — verify via ADB!
+    enf = adb.shell(
+        "getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null || true",
+        check=False,
+        timeout=10,
+    ).stdout.strip().lower()
+    if enf in ("permissive", "0"):
+        ok("SELinux confirmed Permissive via ADB after toolya poke!")
+        return True
+    warn("toolya did not confirm SELinux Permissive (will still re-probe /vendor write).")
+    return r is not None
 
 
 def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: bool, assume_yes: bool) -> Adb:
