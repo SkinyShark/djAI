@@ -48,6 +48,7 @@ typedef unsigned long      size_t;
 #define SYS_ppoll         73
 #define SYS_ioctl         29
 #define SYS_futex         98
+#define SYS_sched_setscheduler 119
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
 #define FUTEX_WAIT         0u
@@ -274,6 +275,14 @@ static u64 now_us(void)
     return (u64)ts.tv_sec * 1000000ULL + (u64)ts.tv_nsec / 1000ULL;
 }
 
+static void sleep_us(u64 us)
+{
+    struct timespec ts;
+    ts.tv_sec  = (s64)(us / 1000000ULL);
+    ts.tv_nsec = (s64)((us % 1000000ULL) * 1000ULL);
+    sc6(SYS_nanosleep, (u64)&ts, 0, 0, 0, 0, 0);
+}
+
 /* ---- Minimal freestanding string/format helpers ---- */
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == 0 && *b == 0; }
@@ -449,18 +458,36 @@ static int open_sparrow2_bulk10(void)
     return (int)fd;
 }
 
+static void prereq_reset(void);
+static int prereq_is_urb(struct usbdevfs_urb *r);
 static void close_sparrow2_bulk10(int fd)
 {
+    prereq_reset(); /* closing the fd discards any queued URB */
     if (fd < 0) return;
     u32 iface = IFACE_BULK10;
     sys_ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
     sys_close(fd);
 }
 
+/* The stock usb0bulk10 driver on the AP hangs/resets when a command (OUT) arrives while it is still
+ * completing IN requests. A SCHED_FIFO host answers within ~100 us, so keep a minimum gap between the
+ * last IN data and the next OUT (set-outgap us, default 300). */
+static volatile u32 g_out_gap_us = 300u;
+static volatile u32 g_strip_slack = 16384u; /* set-slack bytes: strip 'fell behind' tolerance (USB chunk) */
+static u64 g_last_in_us;
 static s64 bulk_xfer(int fd, u32 ep, void *buf, u32 len, u32 timeout_ms)
 {
     struct usbdevfs_bulktransfer bt = { ep, len, timeout_ms, 0, buf };
-    return sys_ioctl(fd, USBDEVFS_BULK, &bt);
+    if (!(ep & 0x80u) && g_out_gap_us) {
+        u64 t;
+        while ((t = now_us()) - g_last_in_us < (u64)g_out_gap_us) {
+            u64 left = (u64)g_out_gap_us - (t - g_last_in_us);
+            if (left > 60u) sleep_us(left - 50u);
+        }
+    }
+    s64 r = sys_ioctl(fd, USBDEVFS_BULK, &bt);
+    if (ep & 0x80u) g_last_in_us = now_us();
+    return r;
 }
 
 #define ASYNC_URB_N   16u
@@ -511,6 +538,7 @@ static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
                     continue;
                 }
                 if (rr < 0 || !reaped) { ok = 0; break; }
+                if (prereq_is_urb(reaped)) continue;
                 queued--;
                 if (reaped->status < 0) { ok = 0; break; }
                 u32 alen = (u32)reaped->actual_length;
@@ -542,6 +570,7 @@ static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
                 while (queued > 0u) {
                     struct usbdevfs_urb *reaped = NULL;
                     if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    if (prereq_is_urb(reaped)) continue;
                     queued--;
                 }
             }
@@ -565,16 +594,94 @@ static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
  * Analog VTX signals are ~18 MHz wide; the 10 MHz filter (bw=4) cuts the FM chroma sidebands. */
 #define FM_FLAG_WIDE_LAG2 16u
 #define FM_FLAG_RING_LK   32u
+#define FM_FLAG_USB_BIGREQ 4096u
 #define PATH_RXBW10       ODJI_DIR "/rxbw10"  /* exists -> user chose 10 MHz */
+/* Stream epoch = g_epoch_mul x 2 fields (set-epoch N). Every epoch boundary is a USB request/response
+ * turnaround during which the hook's DMA ring backs up; 4 (8 fields, ~136 ms NTSC) keeps boundaries rare
+ * enough for the M7 to work the backlog off and the 4-strip TBC to stay locked. */
+static volatile u32 g_epoch_mul = 4u;
+static volatile u32 g_fmflags_off = 0u; /* DIAG: hook FM flags to clear (set-fmflags-off N) */
+static volatile u32 g_fmflags_on = 0u;  /* DIAG: hook FM flags to add (set-fmflags-on N) */
 static volatile int g_rx_bw20 = 1;  /* user wish: 1 = 20 MHz (default), 0 = 10 MHz */
 static int g_bw20_on = 0;           /* hook is at bw=5 and the live RXDFE pair is known */
 static u32 g_bw20_base = 0u;        /* asel of the live pair: 0 = RXDFE2/3, 2 = RXDFE0/1 */
 static u32 g_bw20_fail = 0u;        /* consecutive bring-up failures; >= 3 -> stay at 10 MHz */
 
+/* ---- Pipelined stream requests (set-prereq 0/1) ----
+ * Right after a stream header arrives, the request for the next epoch is already queued as an async
+ * OUT URB. The hook picks it up the moment the current stream ends, so the epoch boundary no longer
+ * waits for this thread (USB turnaround + Linux scheduling, up to 100 ms under load). Host delays
+ * are then absorbed by the hook's 256 KiB TX ring (~17 ms) instead of the 2-4 ms DMA ring.
+ * Any other command first consumes the stream the queued request started (prereq_flush). */
+static volatile int        g_prereq_on = 0; /* off: an OUT arriving mid-stream resets the AP (stock usb0bulk10 race) */
+static struct odji_req     g_prereq;          /* request queued ahead */
+static struct usbdevfs_urb g_prereq_urb;
+static int g_prereq_urb_busy;  /* URB submitted, not reaped yet */
+static int g_prereq_urb_ok;    /* reaped URB status (valid when !busy) */
+static int g_prereq_stream;    /* the queued request's stream has not been read yet */
+static u32 g_prereq_flushes;   /* DIAG */
+
+static void prereq_reset(void)
+{
+    g_prereq_urb_busy = 0;
+    g_prereq_stream = 0;
+}
+
+/* Called by every IN reaper that may see the OUT URB first */
+static int prereq_is_urb(struct usbdevfs_urb *r)
+{
+    if (r != &g_prereq_urb) return 0;
+    g_prereq_urb_busy = 0;
+    g_prereq_urb_ok = (r->status == 0 && r->actual_length == (s32)sizeof(g_prereq)) ? 1 : 0;
+    return 1;
+}
+
+static int prereq_reap(int fd, u32 tmo_ms)
+{
+    u64 t0 = now_us();
+    while (g_prereq_urb_busy) {
+        struct usbdevfs_urb *r = NULL;
+        s64 rr = sys_ioctl(fd, USBDEVFS_REAPURBNDELAY, &r);
+        if (rr == 0 && r) { (void)prereq_is_urb(r); continue; }
+        if (rr != -11) return -1;
+        u64 el_ms = (now_us() - t0) / 1000ULL;
+        if (el_ms >= tmo_ms) {
+            sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_prereq_urb);
+            struct usbdevfs_urb *d = NULL;
+            sys_ioctl(fd, USBDEVFS_REAPURB, &d);
+            g_prereq_urb_busy = 0;
+            return -1;
+        }
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        u32 left = tmo_ms - (u32)el_ms;
+        struct timespec ts = { (s64)(left / 1000u), (s64)((left % 1000u) * 1000000u) };
+        s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+        if (pr < 0 && pr != -4) return -1;
+    }
+    return g_prereq_urb_ok ? 0 : -1;
+}
+
+static int prereq_submit(int fd, const struct odji_req *req)
+{
+    g_prereq = *req;
+    mset(&g_prereq_urb, 0, sizeof(g_prereq_urb));
+    g_prereq_urb.type          = USBDEVFS_URB_TYPE_BULK;
+    g_prereq_urb.endpoint      = EP_OUT;
+    g_prereq_urb.buffer        = &g_prereq;
+    g_prereq_urb.buffer_length = (s32)sizeof(g_prereq);
+    if (sys_ioctl(fd, USBDEVFS_SUBMITURB, &g_prereq_urb) < 0) return -1;
+    g_prereq_urb_busy = 1;
+    g_prereq_stream = 1;
+    return 0;
+}
+
+static int prereq_flush(int fd, u32 tmo);
+
 static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
                   struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+    if (g_prereq_stream && prereq_flush(fd, tmo < 3000u ? 3000u : tmo) != 0) return -1;
     /* Any retune / bandwidth change may move L1C to the other RXDFE pair: re-detect before streaming */
     if (cmd == CMD_TUNE_5G || cmd == CMD_RESTORE_DIGITAL || (cmd == CMD_SET_BW && a0 != 5u))
         g_bw20_on = 0;
@@ -585,6 +692,7 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
         if (!payload || rsp->len > max_len) return -1;
         if (bulk_read_exact(fd, (u8 *)payload, rsp->len, tmo) != 0) return -1;
     }
+    g_last_in_us = now_us();
     return 0;
 }
 
@@ -1849,6 +1957,7 @@ static int probe_hook_live(int *fdp)
         g_rf_hooked = 1;
         return 1;
     }
+    out_str("[sdr] hook PING failed -> hook not answering\n");
     close_sparrow2_bulk10(*fdp);
     *fdp = -1;
     g_rf_hooked = 0;
@@ -2020,6 +2129,8 @@ static volatile u32   g_bb_wake_seq       = 0u;
 static volatile u32   g_bb_epoch          = 0u;
 static volatile u32   g_bb_pk_iq          = 0u;
 static volatile u32   g_bb_overruns       = 0u;
+static volatile u32   g_bb_ovr_total      = 0u;  /* sum of hook DMA-ring overruns (all streams) */
+static volatile u32   g_bb_ovr_streams    = 0u;  /* streams that reported >= 1 overrun */
 static volatile u32   g_bb_usb_ms         = 0u;
 static volatile u32   g_bb_freq           = 5806u;
 static volatile u32   g_bb_band           = 4u;
@@ -2042,13 +2153,7 @@ static volatile int   g_locked_ntsc       = 0;
 static volatile u32   g_last_pk_iq        = 0u;
 static u8             g_worker_stack[65536u] __attribute__((aligned(16)));
 
-static __attribute__((unused)) void sleep_us(u32 us)
-{
-    struct timespec ts;
-    ts.tv_sec  = (s64)(us / 1000000u);
-    ts.tv_nsec = (s64)((us % 1000000u) * 1000u);
-    sc6(SYS_nanosleep, (u64)&ts, 0, 0, 0, 0, 0);
-}
+
 
 static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void), void *stack_top, u64 flags)
 {
@@ -2190,6 +2295,8 @@ static void bb_resume_worker(void)
 /* Stream exact `total` bytes directly from USB 3.0 Bulk IN into g_bb_ring as EVERY 2048 B
  * (133 us!) async URB completes! Remembers 2048 B CherryUSB framing after first transfer so
  * subsequent epochs skip the sync probe and launch all 16 async URBs immediately! */
+static s64 g_stream_fail_rc;   /* DIAG: errno of the failing IN read */
+static u32 g_stream_fail_got;  /* DIAG: bytes received before it failed */
 static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms)
 {
     u32 got = 0u;
@@ -2232,6 +2339,7 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms)
                     continue;
                 }
                 if (rr < 0 || !reaped) { ok = 0; break; }
+                if (prereq_is_urb(reaped)) continue;
                 queued--;
                 if (reaped->status < 0) { ok = 0; break; }
                 u32 alen = (u32)reaped->actual_length;
@@ -2257,6 +2365,7 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms)
                 while (queued > 0u) {
                     struct usbdevfs_urb *reaped = NULL;
                     if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    if (prereq_is_urb(reaped)) continue;
                     queued--;
                 }
             }
@@ -2270,7 +2379,11 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms)
         u32 rem = total - got;
         u32 chunk = rem > sizeof(s_fb_chunk) ? (u32)sizeof(s_fb_chunk) : rem;
         s64 n = bulk_xfer(fd, EP_IN, s_fb_chunk, chunk, timeout_ms);
-        if (n < 0) return -1;
+        if (n < 0) {
+            g_stream_fail_rc = n;
+            g_stream_fail_got = got;
+            return -1;
+        }
         if (n == 0) continue;
         bb_ring_push(s_fb_chunk, (u32)n);
         got += (u32)n;
@@ -2278,17 +2391,134 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms)
     return 0;
 }
 
+static u64 g_stream_hdr_us; /* DIAG: when the last stream header arrived */
+
+static void stream_fail_log(const char *step, s64 rc)
+{
+    char b[96], *bp = b;
+    bp = buf_str(bp, "[sdr] stream FAILED at ");
+    bp = buf_str(bp, step);
+    bp = buf_str(bp, " rc=");
+    if (rc < 0) { *bp++ = '-'; rc = -rc; }
+    bp = buf_u64(bp, (u64)rc);
+    *bp++ = '\n';
+    sys_write(1, b, (size_t)(bp - b));
+}
+
+/* prio 0 = SCHED_OTHER, 1..99 = SCHED_FIFO for the calling thread (analog.cmd: set-rt N) */
+static void set_stream_rt_prio(int prio)
+{
+    int param = prio;
+    s64 r = sc6(SYS_sched_setscheduler, 0u, (u64)(prio > 0 ? 1 : 0), (u64)&param, 0, 0, 0);
+    char b[64], *bp = b;
+    bp = buf_str(bp, "[sdr] stream thread prio=");
+    bp = buf_u64(bp, (u64)prio);
+    bp = buf_str(bp, r == 0 ? " ok\n" : " FAILED\n");
+    sys_write(1, b, (size_t)(bp - b));
+}
+/* AGC on the stream header (mean |IQ| at the end of the previous stream). With pipelined requests a
+ * change goes out with the next queued request, so the header after it still shows the old gain:
+ * skip that one decision (settle) instead of stepping twice. */
+static u32 g_agc_settle;
+static void agc_on_header(u32 cur_pk_iq)
+{
+    if (g_rf_gain_mode != 0) return;
+    if (g_agc_settle) { g_agc_settle--; return; }
+    s32 old_idx = g_rf_gain_idx, idx = old_idx;
+    u32 up_thr = (idx == 4) ? 85u : ((idx < 4) ? 115u : 175u);
+    u32 up_cnt = (idx == 4) ? 12u : 7u;
+    u32 hi_cnt = 2u;
+    /* streak counts are per 2-field epoch: keep the same reaction time for longer epochs */
+    if (g_epoch_mul > 1u) {
+        up_cnt = (up_cnt + g_epoch_mul - 1u) / g_epoch_mul;
+        hi_cnt = 1u;
+    }
+    if (cur_pk_iq >= 950u && idx >= 7) {
+        g_agc_hi_streak = 0u;
+        g_agc_low_streak = 0u;
+        idx -= 2;
+    } else if (cur_pk_iq >= 680u && idx > 0) {
+        g_agc_low_streak = 0u;
+        if (++g_agc_hi_streak >= hi_cnt) { g_agc_hi_streak = 0u; idx -= 1; }
+    } else if (cur_pk_iq < up_thr && idx < 12) {
+        g_agc_hi_streak = 0u;
+        if (++g_agc_low_streak >= up_cnt) { g_agc_low_streak = 0u; idx += 1; }
+    } else {
+        g_agc_hi_streak = 0u;
+        g_agc_low_streak = 0u;
+    }
+    if (idx != old_idx) {
+        if (idx < 0) idx = 0;
+        if (idx > 13) idx = 13;
+        g_rf_gain_idx = idx;
+        g_agc_settle = 1u;
+        char lbuf[80], *lp = lbuf;
+        lp = buf_str(lp, "[sdr] HW RFIC gain -> idx="); lp = buf_u64(lp, (u64)idx);
+        lp = buf_str(lp, " (in-stream) pk="); lp = buf_u64(lp, (u64)cur_pk_iq);
+        *lp++ = '\n';
+        sys_write(1, lbuf, (size_t)(lp - lbuf));
+    }
+}
+
+static int stream_req_same(const struct odji_req *a, const struct odji_req *b)
+{
+    return a->cmd == b->cmd && a->a0 == b->a0 && a->a1 == b->a1 && a->a3 == b->a3 &&
+           (a->a2 & 0xffu) == (b->a2 & 0xffu);
+}
+
+/* Header + data of one FM stream into g_bb_ring. agc: run the AGC on this header. */
+static int stream_read_one(int fd, u32 cmd, struct odji_rsp *rsp, u32 tmo, const struct odji_req *next)
+{
+    if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) { stream_fail_log("hdr", -1); return -1; }
+    g_stream_hdr_us = now_us();
+    if (g_prereq_urb_busy && prereq_reap(fd, tmo) != 0) { stream_fail_log("prereq", -1); return -1; }
+    if (rsp->magic != ODJI_MAGIC || rsp->cmd != cmd || rsp->len == 0u) { stream_fail_log("hdrbad", (s64)rsp->cmd); return -1; }
+    __atomic_store_n(&g_bb_pk_iq,    (rsp->status >> 16) & 0xffffu, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bb_overruns, rsp->status & 0x3fu,           __ATOMIC_RELAXED);
+    if (rsp->status & 0x3fu) {
+        g_bb_ovr_total += rsp->status & 0x3fu;  /* single writer (stream thread) */
+        g_bb_ovr_streams += 1u;
+    }
+    if (next) {
+        agc_on_header((rsp->status >> 16) & 0xffffu);
+        struct odji_req nr = *next;
+        nr.a2 = (nr.a2 & 0xffu) | ((g_rf_gain_mode == 0) ? (0x80000000u | ((u32)g_rf_gain_idx << 16)) : 0u);
+        if (g_prereq_on && !g_usb_2k_framing && prereq_submit(fd, &nr) != 0) prereq_reset();
+    }
+    g_stream_fail_rc = 0; g_stream_fail_got = 0u;
+    if (bulk_read_stream_to_ring(fd, rsp->len, tmo) != 0) {
+        stream_fail_log("data errno", g_stream_fail_rc);
+        stream_fail_log("data got", (s64)g_stream_fail_got);
+        stream_fail_log("data after_ms", (s64)((now_us() - g_stream_hdr_us) / 1000ULL));
+        return -1;
+    }
+    g_last_in_us = now_us();
+    return 0;
+}
+
+static int prereq_flush(int fd, u32 tmo)
+{
+    if (!g_prereq_stream) return 0;
+    g_prereq_stream = 0;
+    g_prereq_flushes++;
+    struct odji_rsp r;
+    if (stream_read_one(fd, g_prereq.cmd, &r, tmo, NULL) != 0) { prereq_reset(); return -1; }
+    return 0;
+}
+
 static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
                                  struct odji_rsp *rsp, u32 tmo)
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
-    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) return -1;
-    if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) return -1;
-    if (rsp->magic != ODJI_MAGIC || rsp->cmd != cmd || rsp->len == 0u) return -1;
-    __atomic_store_n(&g_bb_pk_iq,    (rsp->status >> 16) & 0xffffu, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_bb_overruns, rsp->status & 0x3fu,           __ATOMIC_RELAXED);
-    if (bulk_read_stream_to_ring(fd, rsp->len, tmo) != 0) return -1;
-    return 0;
+    req.a2 = (a2 & 0xffu) | ((g_rf_gain_mode == 0) ? (0x80000000u | ((u32)g_rf_gain_idx << 16)) : 0u);
+    if (g_prereq_stream && stream_req_same(&g_prereq, &req)) {
+        g_prereq_stream = 0;              /* already on its way: just read it */
+    } else {
+        if (g_prereq_stream && prereq_flush(fd, tmo) != 0) return -1;
+        s64 wr = bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000);
+        if (wr != (s64)sizeof(req)) { stream_fail_log("req", wr); return -1; }
+    }
+    return stream_read_one(fd, cmd, rsp, tmo, &req);
 }
 
 static void par_helper_loop(int id)
@@ -2430,6 +2660,7 @@ static void demod_worker_main(void)
     u32    s_perf_cnt        = 0u;
     u32    s_slice_ok_cnt    = 0u;
     u32    s_resync_cnt      = 0u;
+    u32    s_rs_win = 0u, s_rs_lap = 0u, s_rs_behind = 0u, s_rs_dec = 0u; /* DIAG: strip resync reasons */
     u64    s_sum_dec_us      = 0ULL;
     u64    s_sum_ren_us      = 0ULL;
     u64    s_sum_rf2shm_us   = 0ULL;
@@ -2502,6 +2733,7 @@ static void demod_worker_main(void)
             }
             if (ws_d < 0.0 || we_d <= ws_d || (we_d - ws_d) > (double)FM_FIELD_PAL_B) {
                 slice_locked = 0;
+                s_rs_win++;
                 continue;
             }
             u64 win_start = (u64)ws_d;
@@ -2512,11 +2744,14 @@ static void demod_worker_main(void)
                 continue;
             }
             u64 wr_now = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
+            /* The ring grows in USB read chunks (16 KiB = ~17 lines with the 24 KiB TX requests), so a
+             * window can be 'late' by up to one chunk the moment it becomes complete: allow that slack. */
             if (wr_now > win_start + (u64)(BB_RING_SZ - 32768u) ||
-                wr_now > win_end + (u64)(10.0 * L)) {
+                wr_now > win_end + (u64)(10.0 * L) + (u64)g_strip_slack) {
                 /* Ring lapped or fell behind -> jump straight to live edge (ZERO stale lag!) */
                 slice_locked = 0;
                 s_resync_cnt++;
+                if (wr_now > win_start + (u64)(BB_RING_SZ - 32768u)) s_rs_lap++; else s_rs_behind++;
                 continue;
             }
 
@@ -2535,6 +2770,7 @@ static void demod_worker_main(void)
                 /* 6.000 ms Sparrow2 DMA pause or signal fade -> instant 1-field full TBC recovery! */
                 slice_locked = 0;
                 s_resync_cnt++;
+                s_rs_dec++;
                 continue;
             }
 
@@ -2729,13 +2965,20 @@ static void demod_worker_main(void)
             }
         }
         if ((++s_perf_cnt & 63u) == 0u) {
-            char pb[160], *pp = pb;
+            char pb[260], *pp = pb;
             pp = buf_str(pp, "[perf] mode=TBC vm="); pp = buf_u64(pp, (u64)cur_vmode);
             pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
             pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, dec_us);
             pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, ren_us);
             pp = buf_str(pp, " sl_ok="); pp = buf_u64(pp, (u64)s_slice_ok_cnt);
+            pp = buf_str(pp, " rs win/lap/behind/dec="); pp = buf_u64(pp, (u64)s_rs_win);
+            pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_rs_lap);
+            pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_rs_behind);
+            pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_rs_dec);
             pp = buf_str(pp, " ok="); pp = buf_u64(pp, (u64)tbc_ok);
+            pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_ovr_total, __ATOMIC_RELAXED));
+            pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_ovr_streams, __ATOMIC_RELAXED));
+            pp = buf_str(pp, g_bw20_on ? " bw=20" : " bw=10");
             *pp++ = '\n';
             sys_write(1, pb, (size_t)(pp - pb));
         }
@@ -3082,6 +3325,13 @@ int c_main(int argc, char **argv)
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
     int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
     g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
+    /* The USB stream thread (this one) must answer each epoch boundary within ~1 ms: the hook's DMA ring
+     * holds only 2.1 ms (20 MHz) / 4.3 ms (10 MHz) of samples. Under the goggles' normal load (~17) a
+     * SCHED_OTHER thread is regularly preempted for several ms -> samples lost -> TBC loses lock.
+     * It mostly sleeps in USB I/O, so SCHED_FIFO costs the decoder threads almost nothing.
+     * Set after the workers are spawned so they keep SCHED_OTHER (they spin-wait). */
+    /* SCHED_FIFO for this thread is opt-in (set-rt N): it removes the boundary sample loss, but in 4 of 4
+     * runs the hook then died within 2.5-4 min (EPROTO/ESHUTDOWN mid-stream); 11.5 min clean without. */
 
     for (;;) {
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
@@ -3314,6 +3564,65 @@ int c_main(int argc, char **argv)
                             }
                         } else if (starts_with(line, "set-standard ")) {
                             g_std_override = parse_dec(line + 13);
+                        } else if (starts_with(line, "dump-fm")) {
+                            /* DIAG: last ~3 NTSC fields of raw 15.36 MSPS FM-S8 (incl. blanking/VBI) -> fmdump.s8 */
+                            static u8 s_fm_dump[786432];
+                            u64 wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
+                            u32 n = (u32)sizeof(s_fm_dump);
+                            if (wr < (u64)n) n = (u32)wr;
+                            if (n > 0u) {
+                                bb_ring_copy_out(wr - n, s_fm_dump, n);
+                                write_file_atomic(ODJI_DIR "/fmdump.tmp", ODJI_DIR "/fmdump.s8", (const char *)s_fm_dump, n);
+                            }
+                            char mb[64], *mp = mb;
+                            mp = buf_str(mp, "[dump-fm] bytes="); mp = buf_u64(mp, (u64)n);
+                            *mp++ = '\n';
+                            sys_write(1, mb, (size_t)(mp - mb));
+                        } else if (starts_with(line, "dump-mem ") && fd >= 0) {
+                            /* DIAG: "dump-mem <hexaddr> <hexlen>" -> ODJI_DIR/memdump.bin via CMD_READ_MEM */
+                            static u8 s_dump_buf[65536];
+                            const char *ap = line + 9;
+                            u32 addr = parse_hex(ap);
+                            while (*ap && *ap != ' ') ap++;
+                            while (*ap == ' ') ap++;
+                            u32 len = parse_hex(ap);
+                            s64 df = sys_open(ODJI_DIR "/memdump.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                            if (df >= 0) {
+                                u32 done = 0u;
+                                while (done < len) {
+                                    struct odji_rsp mrsp;
+                                    u32 n = len - done;
+                                    if (n > sizeof(s_dump_buf)) n = sizeof(s_dump_buf);
+                                    if (n > 2048u) n = 2048u; /* CPU-side CMD_R32 (DMA READ_MEM cannot see ITCM) */
+                                    if (s2_cmd(fd, CMD_R32, addr + done, n >> 2, 0, 0, &mrsp, s_dump_buf,
+                                               sizeof(s_dump_buf), 2000) != 0 || mrsp.len != n) break;
+                                    sys_write((int)df, s_dump_buf, n);
+                                    done += n;
+                                }
+                                sys_close((int)df);
+                                char mb[80], *mp = mb;
+                                mp = buf_str(mp, "[dump-mem] bytes="); mp = buf_u64(mp, (u64)done);
+                                *mp++ = '\n';
+                                sys_write(1, mb, (size_t)(mp - mb));
+                            }
+                        } else if (starts_with(line, "set-fmflags-on ")) {
+                            g_fmflags_on = (u32)parse_dec(line + 15);
+                        } else if (starts_with(line, "set-fmflags-off ")) {
+                            g_fmflags_off = (u32)parse_dec(line + 16);
+                        } else if (starts_with(line, "set-epoch ")) {
+                            s32 v = parse_dec(line + 10);
+                            g_epoch_mul = (v < 1) ? 1u : (v > 16 ? 16u : (u32)v);
+                        } else if (starts_with(line, "set-slack ")) {
+                            s32 v = parse_dec(line + 10);
+                            g_strip_slack = (v < 0) ? 0u : (v > 262144 ? 262144u : (u32)v);
+                        } else if (starts_with(line, "set-outgap ")) {
+                            s32 v = parse_dec(line + 11);
+                            g_out_gap_us = (v < 0) ? 0u : (v > 20000 ? 20000u : (u32)v);
+                        } else if (starts_with(line, "set-prereq ")) {
+                            g_prereq_on = parse_dec(line + 11) ? 1 : 0;
+                        } else if (starts_with(line, "set-rt ")) {
+                            s32 v = parse_dec(line + 7);
+                            set_stream_rt_prio((v < 0) ? 0 : (v > 90 ? 90 : (int)v));
                         } else if (starts_with(line, "set-rxbw ")) {
                             s32 v = parse_dec(line + 9);
                             g_rx_bw20 = (v == 10) ? 0 : 1;
@@ -3406,7 +3715,12 @@ int c_main(int argc, char **argv)
                 epoch_bytes = g_locked_ntsc ? 262144u : 311296u; /* exact 8192 B multiple @ 7.68M */
                 fm_flags |= 2u;   /* Sparrow2 M7 4-tap anti-aliased 2:1 decimator @ 7.68 MSPS */
             }
-            if (g_bw20_on && cur_vmode != 1) fm_flags |= FM_FLAG_WIDE_LAG2 | FM_FLAG_RING_LK;
+            if (g_bw20_on && cur_vmode != 1) fm_flags |= FM_FLAG_WIDE_LAG2;
+            /* G3 hook (ignored on N3): fast LK-SRAM DMA ring + 24 KiB USB requests. Without them the
+             * M7 needs ~52 cycles/byte (> 37.5 real-time budget) and drops ~25% of the signal. */
+            if (!is_probe) fm_flags |= FM_FLAG_RING_LK | FM_FLAG_USB_BIGREQ;
+            fm_flags &= ~g_fmflags_off;
+            if (!is_probe) fm_flags |= g_fmflags_on;
             if (worker_ok && is_probe) {
                 /* Isolated 4-chain antenna diversity probe (never pollutes live g_bb_ring!) */
                 bb_pause_worker();
@@ -3456,6 +3770,8 @@ int c_main(int argc, char **argv)
                 static u32 s_last_stream_asel  = 0xffffffffu;
                 static int s_last_stream_vmode = -1;
                 if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode) {
+                    /* the queued request still carries the old parameters: consume it before the new epoch */
+                    if (g_prereq_stream) (void)prereq_flush(fd, 3000);
                     s_last_stream_asel  = asel;
                     s_last_stream_vmode = cur_vmode;
                     bb_signal_epoch(pipe_pending_reset);
@@ -3470,38 +3786,77 @@ int c_main(int argc, char **argv)
                 bb_resume_worker();
 
                 u64 t_u0 = now_us();
-                if (s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes, asel, 0u, fm_flags,
+                if (s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes * g_epoch_mul, asel, 0u, fm_flags,
                                           &rsp, 3000) == 0) {
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
-                    u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
-
-                    /* LNA-aware Closed-loop Hardware RFIC AGC on true DC-subtracted mean_abs:
-                     * epoch is ~2 fields (~41 ms), so thresholds are scaled by 0.5x streak counts */
-                    if (g_rf_gain_mode == 0) {
-                        u32 up_thr = (g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u);
-                        u32 up_cnt = (g_rf_gain_idx == 4) ? 12u : 7u;
-                        if (cur_pk_iq >= 950u && g_rf_gain_idx >= 7) {
-                            g_agc_hi_streak = 0u;
-                            g_agc_low_streak = 0u;
-                            apply_rf_gain_idx(fd, g_rf_gain_idx - 2);
-                        } else if (cur_pk_iq >= 680u && g_rf_gain_idx > 0) {
-                            g_agc_low_streak = 0u;
-                            if (++g_agc_hi_streak >= 2u) {
-                                g_agc_hi_streak = 0u;
-                                apply_rf_gain_idx(fd, g_rf_gain_idx - 1);
+                    {
+                        /* DIAG: hook stats of the stream that just ended (loop/drain ms, max ring backlog, overruns) */
+                        static u32 s_diag_n;
+                        static u64 s_gap_t0, s_gap_max, s_hdr_max;
+                        u64 gap_us = s_gap_t0 ? (t_u0 - s_gap_t0) : 0ULL;
+                        u64 hdr_us = g_stream_hdr_us - t_u0;
+                        if (gap_us > s_gap_max) s_gap_max = gap_us;
+                        if (hdr_us > s_hdr_max) s_hdr_max = hdr_us;
+                        s_gap_t0 = now_us();
+                        if ((++s_diag_n & 63u) == 0u) {
+                            struct odji_rsp prsp;
+                            u32 info[8] = { 0 };
+                            if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &prsp, info, sizeof(info), 1000) == 0) {
+                                char db[320], *dp = db;
+                                u32 v = info[7];
+                                dp = buf_str(dp, "[hookdiag] loop_ms="); dp = buf_u64(dp, (u64)(v >> 24));
+                                dp = buf_str(dp, " drain_ms="); dp = buf_u64(dp, (u64)((v >> 16) & 0xffu));
+                                dp = buf_str(dp, " max_backlog_k="); dp = buf_u64(dp, (u64)(((v >> 6) & 0x3ffu) * 4u));
+                                dp = buf_str(dp, " ovr="); dp = buf_u64(dp, (u64)(v & 0x3fu));
+                                dp = buf_str(dp, " usb_ms="); dp = buf_u64(dp, usb_dt_ms);
+                                dp = buf_str(dp, " prev_gap_us="); dp = buf_u64(dp, gap_us);
+                                dp = buf_str(dp, " gap_max_us="); dp = buf_u64(dp, s_gap_max);
+                                dp = buf_str(dp, " hdr_us="); dp = buf_u64(dp, hdr_us);
+                                dp = buf_str(dp, " hdr_max_us="); dp = buf_u64(dp, s_hdr_max);
+                                s_gap_max = 0ULL; s_hdr_max = 0ULL;
+                                dp = buf_str(dp, " mul="); dp = buf_u64(dp, (u64)g_epoch_mul);
+                                dp = buf_str(dp, g_bw20_on ? " bw=20\n" : " bw=10\n");
+                                sys_write(1, db, (size_t)(dp - db));
                             }
-                        } else if (cur_pk_iq < up_thr && g_rf_gain_idx < 12) {
-                            g_agc_hi_streak = 0u;
-                            if (++g_agc_low_streak >= up_cnt) {
-                                g_agc_low_streak = 0u;
-                                apply_rf_gain_idx(fd, g_rf_gain_idx + 1);
+                            u32 st[24] = { 0 };
+                            if (s2_cmd(fd, 18u /* CMD_STREAM_STATS */, 0, 0, 0, 0, &prsp, st, sizeof(st), 1000) == 0) {
+                                char db[520], *dp = db;
+                                dp = buf_str(dp, "[m7stat] loop_us="); dp = buf_u64(dp, (u64)st[0] / 576ULL);
+                                dp = buf_str(dp, " pack_us="); dp = buf_u64(dp, (u64)st[1] / 576ULL);
+                                dp = buf_str(dp, " tx_us="); dp = buf_u64(dp, (u64)st[2] / 576ULL);
+                                dp = buf_str(dp, " tx_calls="); dp = buf_u64(dp, (u64)st[3]);
+                                dp = buf_str(dp, " out="); dp = buf_u64(dp, (u64)st[4]);
+                                dp = buf_str(dp, " pack_cyc_per_B_x100=");
+                                dp = buf_u64(dp, st[4] ? ((u64)st[1] * 100ULL / (u64)st[4]) : 0ULL);
+                                dp = buf_str(dp, " spin="); dp = buf_u64(dp, (u64)st[5]);
+                                dp = buf_str(dp, " txfull="); dp = buf_u64(dp, (u64)(st[6] & 0xffffu));
+                                dp = buf_str(dp, " bigreq="); dp = buf_u64(dp, (u64)(st[6] >> 24));
+                                dp = buf_str(dp, " scan="); dp = buf_u64(dp, (u64)((st[6] >> 16) & 0xffu));
+                                dp = buf_str(dp, " ovr="); dp = buf_u64(dp, (u64)st[7]);
+                                dp = buf_str(dp, " cont="); dp = buf_u64(dp, (u64)st[8]);
+                                dp = buf_str(dp, " snap="); dp = buf_u64(dp, (u64)st[9]);
+                                dp = buf_str(dp, " by_lag="); dp = buf_u64(dp, (u64)st[10]);
+                                dp = buf_str(dp, " by_time="); dp = buf_u64(dp, (u64)st[11]);
+                                dp = buf_str(dp, " last_lag_k="); dp = buf_u64(dp, (u64)(st[12] >> 10));
+                                dp = buf_str(dp, " last_us="); dp = buf_u64(dp, (u64)st[13]);
+                                dp = buf_str(dp, " last_ms="); dp = buf_u64(dp, (u64)st[14]);
+                                dp = buf_str(dp, " cont_max_k="); dp = buf_u64(dp, (u64)(st[15] >> 10));
+                                dp = buf_str(dp, " gap_drain_us="); dp = buf_u64(dp, (u64)st[16]);
+                                dp = buf_str(dp, " gap_cmd_us="); dp = buf_u64(dp, (u64)st[17]);
+                                dp = buf_str(dp, " max_drain_us="); dp = buf_u64(dp, (u64)st[18]);
+                                dp = buf_str(dp, " max_cmd_us="); dp = buf_u64(dp, (u64)st[19]);
+                                dp = buf_str(dp, " gain_us="); dp = buf_u64(dp, (u64)st[20]);
+                                dp = buf_str(dp, " flushes="); dp = buf_u64(dp, (u64)g_prereq_flushes);
+                                dp = buf_str(dp, g_prereq_on ? " prereq=1" : " prereq=0");
+                                *dp++ = '\n';
+                                sys_write(1, db, (size_t)(dp - db));
                             }
-                        } else {
-                            g_agc_hi_streak = 0u;
-                            g_agc_low_streak = 0u;
                         }
                     }
+                    u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
+
+                    (void)cur_pk_iq; /* AGC runs on the stream header (agc_on_header) */
                     frames  = g_pipe_frames;
                     cur_dbm = g_pipe_dbm;
                     hsync   = g_pipe_hsync;
