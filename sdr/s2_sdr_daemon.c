@@ -49,6 +49,8 @@ typedef unsigned long      size_t;
 #define SYS_ioctl         29
 #define SYS_futex         98
 #define SYS_sched_setscheduler 119
+#define SYS_setpriority   140
+#define SYS_gettid        178
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
 #define FUTEX_WAIT         0u
@@ -2416,6 +2418,47 @@ static void set_stream_rt_prio(int prio)
     bp = buf_str(bp, r == 0 ? " ok\n" : " FAILED\n");
     sys_write(1, b, (size_t)(bp - b));
 }
+/* CFS nice for the decoder threads (demod worker + 2 parfor helpers) and the USB stream thread.
+ * Measured with sdr/tools/bench_strip on the goggles under their normal load (dji_glasses keeps
+ * ~1.5 cores busy): one NTSC quarter-field strip takes 7.1 ms at nice 0 but 1.8 ms at nice -20,
+ * against a 4.17 ms budget. The decoder threads are raised only while video is locked, so decoding
+ * noise never starves the goggles' own UI. analog.cmd: set-nice-dec N, set-nice-usb N (-20..19). */
+static volatile s32 g_nice_dec = -20;
+static volatile s32 g_nice_usb = -20;
+static volatile s32 g_dec_tid[3];          /* demod worker, parfor helper 0, helper 1 */
+static s32          g_dec_nice_applied;    /* touched by the demod worker only */
+
+static s32 clamp_nice(s32 v) { return v < -20 ? -20 : (v > 19 ? 19 : v); }
+
+static s64 set_thread_nice(s32 tid, s32 nice)
+{
+    return sc6(SYS_setpriority, 0u /* PRIO_PROCESS: one thread */, (u64)(s64)tid, (u64)(s64)nice, 0, 0, 0);
+}
+
+static void log_nice(const char *who, s32 nice, s64 r)
+{
+    char b[64], *bp = b;
+    bp = buf_str(bp, "[sdr] ");
+    bp = buf_str(bp, who);
+    bp = buf_str(bp, " nice=");
+    if (nice < 0) { *bp++ = '-'; nice = -nice; }
+    bp = buf_u64(bp, (u64)nice);
+    bp = buf_str(bp, r == 0 ? " ok\n" : " FAILED\n");
+    sys_write(1, b, (size_t)(bp - b));
+}
+
+static void dec_nice_update(int locked)
+{
+    s32 want = locked ? g_nice_dec : 0;
+    if (want == g_dec_nice_applied) return;
+    g_dec_nice_applied = want;
+    s64 r = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_dec_tid[i] > 0 && set_thread_nice(g_dec_tid[i], want) != 0) r = -1;
+    }
+    log_nice("decoder", want, r);
+}
+
 /* AGC on the stream header (mean |IQ| at the end of the previous stream). With pipelined requests a
  * change goes out with the next queued request, so the header after it still shows the old gain:
  * skip that one decision (settle) instead of stepping twice. */
@@ -2524,6 +2567,7 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
 static void par_helper_loop(int id)
 {
     u32 seen = 0u;
+    g_dec_tid[1 + id] = (s32)sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
     for (;;) {
         u32 g = __atomic_load_n(&g_par_gen, __ATOMIC_ACQUIRE);
         if (g == seen) {
@@ -2648,6 +2692,7 @@ static s32 compute_rssi_dbm(u32 pk_iq)
 
 static void demod_worker_main(void)
 {
+    g_dec_tid[0] = (s32)sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
     u32    seen_epoch        = 0xffffffffu;
     u32    seen_reset_epoch  = 0u;
     u32    last_vmode        = 0xffffffffu;
@@ -2678,6 +2723,7 @@ static void demod_worker_main(void)
             continue;
         }
         __atomic_store_n(&g_bb_paused, 0u, __ATOMIC_RELEASE);
+        dec_nice_update(g_last_good_us != 0ULL && now_us() - g_last_good_us < 1000000ULL);
 
         u32 cur_epoch = __atomic_load_n(&g_bb_epoch, __ATOMIC_ACQUIRE);
         u32 cur_vmode = __atomic_load_n(&g_bb_vmode, __ATOMIC_ACQUIRE);
@@ -3331,7 +3377,9 @@ int c_main(int argc, char **argv)
      * It mostly sleeps in USB I/O, so SCHED_FIFO costs the decoder threads almost nothing.
      * Set after the workers are spawned so they keep SCHED_OTHER (they spin-wait). */
     /* SCHED_FIFO for this thread is opt-in (set-rt N): it removes the boundary sample loss, but in 4 of 4
-     * runs the hook then died within 2.5-4 min (EPROTO/ESHUTDOWN mid-stream); 11.5 min clean without. */
+     * runs the hook then died within 2.5-4 min (EPROTO/ESHUTDOWN mid-stream); 11.5 min clean without.
+     * A raised CFS nice keeps it ahead of the (also raised) decoder threads and the goggles' UI. */
+    log_nice("stream thread", g_nice_usb, set_thread_nice(0, g_nice_usb));
 
     for (;;) {
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
@@ -3620,6 +3668,11 @@ int c_main(int argc, char **argv)
                             g_out_gap_us = (v < 0) ? 0u : (v > 20000 ? 20000u : (u32)v);
                         } else if (starts_with(line, "set-prereq ")) {
                             g_prereq_on = parse_dec(line + 11) ? 1 : 0;
+                        } else if (starts_with(line, "set-nice-dec ")) {
+                            g_nice_dec = clamp_nice(parse_dec(line + 13));
+                        } else if (starts_with(line, "set-nice-usb ")) {
+                            g_nice_usb = clamp_nice(parse_dec(line + 13));
+                            log_nice("stream thread", g_nice_usb, set_thread_nice(0, g_nice_usb));
                         } else if (starts_with(line, "set-rt ")) {
                             s32 v = parse_dec(line + 7);
                             set_stream_rt_prio((v < 0) ? 0 : (v > 90 ? 90 : (int)v));
