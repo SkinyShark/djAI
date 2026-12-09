@@ -2426,6 +2426,7 @@ static void set_stream_rt_prio(int prio)
  * noise never starves the goggles' own UI. analog.cmd: set-nice-dec N, set-nice-usb N (-20..19). */
 static volatile s32 g_nice_dec = -20;
 static volatile s32 g_nice_usb = -20;
+static volatile s32 g_nice_dvr = -10;      /* DVR thread while recording (JPEG ~11 ms/frame at full CPU) */
 static volatile s32 g_dec_tid[3];          /* demod worker, parfor helper 0, helper 1 */
 static s32          g_dec_nice_applied;    /* touched by the demod worker only */
 
@@ -3235,6 +3236,7 @@ static void dvr_worker_main(void)
                 g_dvr_frames = 0u;
                 __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
+                log_nice("dvr thread", g_nice_dvr, set_thread_nice(0, g_nice_dvr));
                 char m[180], *mp = m;
                 mp = buf_str(mp, "[dvr] recording started: ");
                 mp = buf_str(mp, clip_path); *mp++ = '\n';
@@ -3246,6 +3248,7 @@ static void dvr_worker_main(void)
             }
         } else if (!want && dfd >= 0) {
             __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+            set_thread_nice(0, 0);
             dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
             sys_close(dfd);
             dfd = -1;
@@ -3296,6 +3299,7 @@ static void dvr_worker_main(void)
                     /* Storage reserve reached: close the clip cleanly and stop recording */
                     __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
+                    set_thread_nice(0, 0);
                     dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
                     sys_close(dfd);
                     dfd = -1;
@@ -3785,6 +3789,8 @@ int c_main(int argc, char **argv)
                             g_prereq_on = parse_dec(line + 11) ? 1 : 0;
                         } else if (starts_with(line, "set-nice-dec ")) {
                             g_nice_dec = clamp_nice(parse_dec(line + 13));
+                        } else if (starts_with(line, "set-nice-dvr ")) {
+                            g_nice_dvr = clamp_nice(parse_dec(line + 13));   /* next recording */
                         } else if (starts_with(line, "set-nice-usb ")) {
                             g_nice_usb = clamp_nice(parse_dec(line + 13));
                             log_nice("stream thread", g_nice_usb, set_thread_nice(0, g_nice_usb));

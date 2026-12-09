@@ -13,6 +13,13 @@
 #ifndef AG3N_DVR_MJPEG_H
 #define AG3N_DVR_MJPEG_H
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define DVR_NEON 1  /* bit-identical NEON paths (same integer math as the scalar code) */
+#else
+#define DVR_NEON 0
+#endif
+
 typedef unsigned char      dvr_u8;
 typedef unsigned short     dvr_u16;
 typedef unsigned int       dvr_u32;
@@ -182,12 +189,12 @@ static inline void dvr_flush_bits(dvr_bw_t *w)
 static inline int dvr_cat_bits(dvr_s32 v, dvr_u32 *out_bits)
 {
     dvr_s32 a = v < 0 ? -v : v;
-    int n = 0;
-    while (a > 0) { a >>= 1; n++; }
+    int n = a ? 32 - __builtin_clz((unsigned)a) : 0;
     *out_bits = (v < 0) ? (dvr_u32)(v + ((1 << n) - 1)) : (dvr_u32)v;
     return n;
 }
 
+#if !DVR_NEON
 /* Integer Loeffler 1D 8-point DCT (Q13 constants, scaled by sqrt(8)).
  * Separable 2D application yields exact 8x standard orthonormal DCT. */
 static void dvr_fdct_1d(dvr_s32 *d, int stride)
@@ -235,15 +242,105 @@ static void dvr_fdct_1d(dvr_s32 *d, int stride)
     d[3 * stride] = t6 + z3 + z4;
     d[1 * stride] = t7 + z2 + z5;
 }
+#endif
+
+#if DVR_NEON
+/* dvr_fdct_1d on 4 independent lanes: v[k] holds sample k of 4 vectors. */
+static inline void dvr_fdct_1d_x4(int32x4_t v[8])
+{
+    int32x4_t t0 = vaddq_s32(v[0], v[7]), t7 = vsubq_s32(v[0], v[7]);
+    int32x4_t t1 = vaddq_s32(v[1], v[6]), t6 = vsubq_s32(v[1], v[6]);
+    int32x4_t t2 = vaddq_s32(v[2], v[5]), t5 = vsubq_s32(v[2], v[5]);
+    int32x4_t t3 = vaddq_s32(v[3], v[4]), t4 = vsubq_s32(v[3], v[4]);
+
+    int32x4_t t10 = vaddq_s32(t0, t3), t13 = vsubq_s32(t0, t3);
+    int32x4_t t11 = vaddq_s32(t1, t2), t12 = vsubq_s32(t1, t2);
+    v[0] = vaddq_s32(t10, t11);
+    v[4] = vsubq_s32(t10, t11);
+    int32x4_t z1 = vshrq_n_s32(vmulq_n_s32(vaddq_s32(t12, t13), 4433), 13);
+    v[2] = vaddq_s32(z1, vshrq_n_s32(vmulq_n_s32(t13, 6270), 13));
+    v[6] = vsubq_s32(z1, vshrq_n_s32(vmulq_n_s32(t12, 15137), 13));
+
+    int32x4_t z2 = vaddq_s32(t4, t7), z3 = vaddq_s32(t5, t6);
+    int32x4_t z4 = vaddq_s32(t4, t6), z5 = vaddq_s32(t5, t7);
+    int32x4_t z6 = vshrq_n_s32(vmulq_n_s32(vaddq_s32(z4, z5), 9633), 13);
+    t4 = vshrq_n_s32(vmulq_n_s32(t4, 2446), 13);
+    t5 = vshrq_n_s32(vmulq_n_s32(t5, 16819), 13);
+    t6 = vshrq_n_s32(vmulq_n_s32(t6, 25172), 13);
+    t7 = vshrq_n_s32(vmulq_n_s32(t7, 12299), 13);
+    z2 = vshrq_n_s32(vmulq_n_s32(z2, -7373), 13);
+    z3 = vshrq_n_s32(vmulq_n_s32(z3, -20995), 13);
+    z4 = vaddq_s32(vshrq_n_s32(vmulq_n_s32(z4, -16069), 13), z6);
+    z5 = vaddq_s32(vshrq_n_s32(vmulq_n_s32(z5, -3196), 13), z6);
+    v[7] = vaddq_s32(vaddq_s32(t4, z2), z4);
+    v[5] = vaddq_s32(vaddq_s32(t5, z3), z5);
+    v[3] = vaddq_s32(vaddq_s32(t6, z3), z4);
+    v[1] = vaddq_s32(vaddq_s32(t7, z2), z5);
+}
+
+static inline void dvr_tr4(int32x4_t *a, int32x4_t *b, int32x4_t *c, int32x4_t *d)
+{
+    int32x4_t t0 = vtrn1q_s32(*a, *b), t1 = vtrn2q_s32(*a, *b);
+    int32x4_t t2 = vtrn1q_s32(*c, *d), t3 = vtrn2q_s32(*c, *d);
+    *a = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    *b = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+    *c = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    *d = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+}
+
+/* 8x8 transpose: lo[r] = columns 0-3 of row r, hi[r] = columns 4-7. */
+static inline void dvr_tr8(int32x4_t lo[8], int32x4_t hi[8])
+{
+    dvr_tr4(&lo[0], &lo[1], &lo[2], &lo[3]);
+    dvr_tr4(&hi[0], &hi[1], &hi[2], &hi[3]);
+    dvr_tr4(&lo[4], &lo[5], &lo[6], &lo[7]);
+    dvr_tr4(&hi[4], &hi[5], &hi[6], &hi[7]);
+    for (int i = 0; i < 4; i++) {
+        int32x4_t t = hi[i];
+        hi[i] = lo[4 + i];
+        lo[4 + i] = t;
+    }
+}
+
+/* Same result as the scalar row pass + column pass + quantisation, in natural order. */
+static inline void dvr_fdct_quant_neon(const dvr_s32 blk[64], const dvr_s32 qinv[64], dvr_s32 out[64])
+{
+    int32x4_t lo[8], hi[8];
+    for (int r = 0; r < 8; r++) {
+        lo[r] = vld1q_s32(blk + r * 8);
+        hi[r] = vld1q_s32(blk + r * 8 + 4);
+    }
+    dvr_tr8(lo, hi);           /* lanes = rows: the lane-wise DCT is the row pass */
+    dvr_fdct_1d_x4(lo);
+    dvr_fdct_1d_x4(hi);
+    dvr_tr8(lo, hi);           /* back to rows: the lane-wise DCT is the column pass */
+    dvr_fdct_1d_x4(lo);
+    dvr_fdct_1d_x4(hi);
+    const int32x4_t rnd = vdupq_n_s32(16384);
+    for (int r = 0; r < 8; r++) {
+        for (int h = 0; h < 2; h++) {
+            int32x4_t v = h ? hi[r] : lo[r];
+            int32x4_t q = vld1q_s32(qinv + r * 8 + h * 4);
+            int32x4_t m = vshrq_n_s32(vaddq_s32(vmulq_s32(vabsq_s32(v), q), rnd), 15);
+            vst1q_s32(out + r * 8 + h * 4, vbslq_s32(vcltzq_s32(v), vnegq_s32(m), m));
+        }
+    }
+}
+#endif
 
 static void dvr_encode_block(dvr_bw_t *w, dvr_s32 blk[64], dvr_s32 *prev_dc,
                              const dvr_s32 qinv[64],
                              const dvr_huff_t *dc_h, const dvr_huff_t *ac_h)
 {
+    dvr_s32 zz[64];
+#if DVR_NEON
+    dvr_s32 qn[64];
+    dvr_fdct_quant_neon(blk, qinv, qn);
+    for (int i = 0; i < 64; i++) zz[i] = qn[DVR_ZIGZAG[i]];
+#else
     for (int r = 0; r < 8; r++) dvr_fdct_1d(blk + r * 8, 1);
     for (int c = 0; c < 8; c++) dvr_fdct_1d(blk + c, 8);
 
-    dvr_s32 zz[64];
     for (int i = 0; i < 64; i++) {
         dvr_s32 v = blk[DVR_ZIGZAG[i]];
         dvr_s32 q = qinv[DVR_ZIGZAG[i]];
@@ -251,6 +348,7 @@ static void dvr_encode_block(dvr_bw_t *w, dvr_s32 blk[64], dvr_s32 *prev_dc,
         if (v >= 0) zz[i] = (v * q + 16384) >> 15;
         else        zz[i] = -(((-v) * q + 16384) >> 15);
     }
+#endif
 
     /* DC coefficient */
     dvr_s32 diff = zz[0] - *prev_dc;
@@ -368,6 +466,33 @@ static dvr_u32 dvr_encode_jpeg_argb(const dvr_u32 *argb, dvr_u32 width, dvr_u32 
                 dvr_u32 by_row = (dy >= 8u) ? 2u : 0u;
                 dvr_u32 sy = (dy & 7u) * 8u;
                 dvr_u32 cy_row = (dy >> 1) * 8u;
+#if DVR_NEON
+                if (mx + 16u <= width) {
+                    /* 16 px per row: same integer colour math and 2x2 chroma sums as below */
+                    const uint32x4_t m8 = vdupq_n_u32(0xffu);
+                    const int32x4_t  k128 = vdupq_n_s32(128);
+                    int32x4_t cbq[4], crq[4];
+                    __builtin_prefetch(row + mx + 32u);   /* 2 MCUs ahead: the 16 rows are 2.5 KB apart */
+                    for (int q4 = 0; q4 < 4; q4++) {
+                        uint32x4_t p = vld1q_u32(row + mx + (dvr_u32)q4 * 4u);
+                        int32x4_t r = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(p, 16), m8));
+                        int32x4_t g = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(p, 8), m8));
+                        int32x4_t b = vreinterpretq_s32_u32(vandq_u32(p, m8));
+                        int32x4_t yv = vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(k128, r, 77), g, 150), b, 29);
+                        yv = vsubq_s32(vshrq_n_s32(yv, 8), k128);
+                        cbq[q4] = vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(k128, r, -43), g, -85), b, 128), 8);
+                        crq[q4] = vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(k128, r, 128), g, -107), b, -21), 8);
+                        vst1q_s32(&yb[by_row + (dvr_u32)(q4 >> 1)][sy + (dvr_u32)(q4 & 1) * 4u], yv);
+                    }
+                    int32x4_t cb_lo = vpaddq_s32(cbq[0], cbq[1]), cb_hi = vpaddq_s32(cbq[2], cbq[3]);
+                    int32x4_t cr_lo = vpaddq_s32(crq[0], crq[1]), cr_hi = vpaddq_s32(crq[2], crq[3]);
+                    vst1q_s32(&cb[cy_row],      vaddq_s32(vld1q_s32(&cb[cy_row]),      cb_lo));
+                    vst1q_s32(&cb[cy_row + 4u], vaddq_s32(vld1q_s32(&cb[cy_row + 4u]), cb_hi));
+                    vst1q_s32(&cr[cy_row],      vaddq_s32(vld1q_s32(&cr[cy_row]),      cr_lo));
+                    vst1q_s32(&cr[cy_row + 4u], vaddq_s32(vld1q_s32(&cr[cy_row + 4u]), cr_hi));
+                    continue;
+                }
+#endif
                 for (dvr_u32 dx = 0; dx < 16u; dx++) {
                     dvr_u32 px = mx + dx;
                     if (px >= width) px = width - 1u;
