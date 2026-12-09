@@ -25,7 +25,7 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
 > We strictly keep `nal` lowercase so your eyes lock onto *Analog* (5.8 GHz CVBS FPV) and not an HR complaint. Your goggles are finally getting native analog video without strapping a brick to the front — **please don't make it weird.**
 
 > [!NOTE]
-> **Primary Repository & Attribution:** **AnalG3N** is maintained on **[Codeberg (`codeberg.org/yi5/AnalG3N`)](https://codeberg.org/yi5/AnalG3N)** and mirrored to [GitHub](https://github.com/0x796935/AnalG3N).
+> **Primary Repository & Attribution:** **AnalG3N** is maintained on **[Codeberg (`codeberg.org/yi5/AnalG3N`)](https://codeberg.org/yi5/AnalG3N)** and automatically mirrored to [GitHub](https://github.com/0x796935/AnalG3N).
 > It is an independent MIT-licensed fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)**. All original upstream Sparrow2 die research, DUML/root tooling, and the `odji-mods` loader architecture belong to **[LAP87](https://github.com/LAP87/OpenDJI)**.
 
 ---
