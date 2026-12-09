@@ -1043,6 +1043,13 @@ mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so""", keep_ro=
     adb.shell(
         "rm -f /data/local/tmp/odji/DISABLED /data/local/tmp/odji/state /data/local/tmp/odji/boot.log "
         "/data/local/tmp/odji/loader.log /data/local/tmp/odji/switch-aircraft.log; "
+        "for f in /data/local/tmp/odji/bg/*.jpg; do "
+        "  [ -f \"$f\" ] || continue; "
+        "  case \"$(basename \"$f\")\" in "
+        "    analg3n_*) ;; "
+        "    *_topo.jpg|*_topo_clean.jpg|*_obsidian.jpg|*_radar.jpg|*_night_grid.jpg|*_carbon.jpg|*_horizon.jpg) rm -f \"$f\" ;; "
+        "  esac; "
+        "done; "
         "touch /data/local/tmp/odji/MANUAL_UI_STOP; pkill -x dji_glasses 2>/dev/null || true; "
         "sleep 0.5; setprop dji.glasses_service 1; sleep 2.5; "
         "rm -f /data/local/tmp/odji/MANUAL_UI_STOP; "

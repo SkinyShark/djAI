@@ -44,6 +44,16 @@ if [ -d "$VENDOR_DIR/themes" ]; then
         fi
     done
 fi
+# Remove superseded legacy bundled wallpapers while keeping custom user images intact
+for old_bg in "$STATE_DIR/bg"/*.jpg; do
+    [ -f "$old_bg" ] || continue
+    case "$(basename "$old_bg")" in
+        analg3n_*) ;;
+        *_topo.jpg|*_topo_clean.jpg|*_obsidian.jpg|*_radar.jpg|*_night_grid.jpg|*_carbon.jpg|*_horizon.jpg)
+            rm -f "$old_bg" 2>/dev/null || true
+            ;;
+    esac
+done
 if [ -d "$VENDOR_DIR/bg" ]; then
     for bf in "$VENDOR_DIR/bg"/*.jpg; do
         [ -f "$bf" ] || continue
@@ -59,12 +69,22 @@ if [ -f "$STATE_DIR/bg/analg3n_topo.jpg" ]; then
         printf 'home=%s/bg/analg3n_topo.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
     else
         HOME_VAL="$(grep '^home=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
-        IDLE_LINE="$(grep '^idle=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 || true)"
-        [ -n "$IDLE_LINE" ] || IDLE_LINE="idle=stock"
+        IDLE_VAL="$(grep '^idle=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
+        [ -n "$IDLE_VAL" ] || IDLE_VAL="stock"
+        REWRITE_BG=0
         if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
-            printf 'home=%s/bg/analg3n_topo.jpg\n%s\n' "$STATE_DIR" "$IDLE_LINE" > "$STATE_DIR/bg.conf" 2>/dev/null || true
-        elif ! grep -q '^bg_rev=1$' "$STATE_DIR/analog.conf" 2>/dev/null && grep -q '^home=stock$' "$STATE_DIR/bg.conf" 2>/dev/null; then
-            printf 'home=%s/bg/analg3n_topo.jpg\n%s\n' "$STATE_DIR" "$IDLE_LINE" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+            HOME_VAL="$STATE_DIR/bg/analg3n_topo.jpg"
+            REWRITE_BG=1
+        elif ! grep -q '^bg_rev=1$' "$STATE_DIR/analog.conf" 2>/dev/null && [ "$HOME_VAL" = "stock" ]; then
+            HOME_VAL="$STATE_DIR/bg/analg3n_topo.jpg"
+            REWRITE_BG=1
+        fi
+        if [ "$IDLE_VAL" != "stock" ] && [ ! -f "$IDLE_VAL" ]; then
+            IDLE_VAL="stock"
+            REWRITE_BG=1
+        fi
+        if [ "$REWRITE_BG" = "1" ]; then
+            printf 'home=%s\nidle=%s\n' "$HOME_VAL" "$IDLE_VAL" > "$STATE_DIR/bg.conf" 2>/dev/null || true
         fi
     fi
 fi

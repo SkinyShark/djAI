@@ -2550,12 +2550,12 @@ static void am_scan_themes(void)
     g_set.theme_idx = idx;
 }
 
-static void am_scan_backgrounds(void)
+static int am_scan_backgrounds(void)
 {
     g_bg_count = 0;
     snprintf(g_bg_names[g_bg_count++], sizeof g_bg_names[0], "stock");
     DIR *d = opendir(AM_BG_DIR);
-    if (!d) return;
+    if (!d) return 0;
     struct dirent *e;
     while ((e = readdir(d)) && g_bg_count < AM_MAX_BGS) {
         if (e->d_name[0] == '.') continue;
@@ -2566,15 +2566,28 @@ static void am_scan_backgrounds(void)
     closedir(d);
     if (g_bg_count > 2)
         qsort(&g_bg_names[1], (size_t)(g_bg_count - 1), sizeof g_bg_names[0], am_cmp_name);
+    int healed = 0;
     if (strcmp(g_set.home_bg, "stock") != 0) {
         int found = 0, def_found = 0;
         for (int i = 1; i < g_bg_count; i++) {
             if (!strcmp(g_bg_names[i], g_set.home_bg)) found = 1;
             if (!strcmp(g_bg_names[i], AM_DEFAULT_BG)) def_found = 1;
         }
-        if (!found && def_found)
+        if (!found && def_found) {
             snprintf(g_set.home_bg, sizeof g_set.home_bg, "%s", AM_DEFAULT_BG);
+            healed = 1;
+        }
     }
+    if (strcmp(g_set.idle_bg, "stock") != 0) {
+        int found = 0;
+        for (int i = 1; i < g_bg_count; i++)
+            if (!strcmp(g_bg_names[i], g_set.idle_bg)) found = 1;
+        if (!found) {
+            snprintf(g_set.idle_bg, sizeof g_set.idle_bg, "stock");
+            healed = 1;
+        }
+    }
+    return healed;
 }
 
 static void am_load_theme(int idx)
@@ -3066,7 +3079,7 @@ static int am_start(void)
         am_settings_parse(buf, &g_set);
     }
     am_scan_themes();
-    am_scan_backgrounds();
+    if (am_scan_backgrounds()) migrate_conf = 1;
     am_load_theme(g_set.theme_idx);
     if (migrate_conf) am_write_conf();
     am_sync_qol_files();
