@@ -1,5 +1,16 @@
 # Changelog
 
+## v9.1 (4-Strip Quarter-Field Beam-Racing & G3-Gated OLED 100 Hz / VSync Genlock)
+
+- **4-Strip Quarter-Field Beam-Racing (`sdr/fm_cvbs_demod.{c,h}`, `sdr/s2_sdr_daemon.c`, `mods/mods/sdr-view/sdr_view.c`):**
+  - Generalized `fm_cvbs_decode_strip_tbc_i8()` to support **4-strip quarter-field decoding** (`72` PAL / `60` NTSC lines per strip → `~5.0 ms` PAL / `~4.17 ms` NTSC RF wait instead of `~10.0 ms` / `~8.34 ms`), with 2-line top & bottom overlap for zero-seam 2D PAL comb & vertical post-processing (`33.65 dB` vs full-field TBC, bit-exact 4-band canvas & OLED blitting).
+  - Anchored strip sync-slicing threshold to measured per-line back-porch & sync height (`tbc_frame_blank - 0.37 * tbc_frame_sync_h`) so solid-black or solid-white quarter-strips (night scenes / flash latency tests) stay rock-solid locked.
+  - Updated `s2_sdr_daemon` & `mod_sdr_view` to stream and 3-core NEON-blit quarter-height (`90` canvas / `270` OLED) dirty bands (`~0.65–0.9 ms` per strip!) and tag SHM flags with live `NTSC` + `field_end` markers.
+- **Hardware Capability-Gated OLED Refresh & VSync Genlock (`mods/mods/display-hook/display_hook.c`, `mods/mods/analog-menu/analog_menu.c`):**
+  - Strictly gated to **DJI Goggles 3 (`e3t_zv902`)** dual 100 Hz micro-OLED panels (`odji_display_hook_has_100hz()`); **DJI Goggles N3 (`e3t_zv300`)** 60 Hz LCD hardware is explicitly excluded (never issues VOP timing ioctls and hides the `OLED REFRESH` row from the Cascade Menu!).
+  - Added **`OLED REFRESH`** setting in `ANALOG FPV` (G3 only): **`100HZ GENLOCK`** (default: phase-locks OLED VSync ~1.6 ms after strip completion using live-verified factory VOP micro-steps `0x770` / `0x78d` / `0x775` for PAL), **`100HZ LOW-LAT`** (fixed `100.00 Hz`), and **`60HZ ECO`** (lower OLED power usage, with `59.94 Hz` 1:1 NTSC Genlock via `0x77f` / `0x780` / `0x77d` and `60.00 Hz` `0x796` for PAL).
+  - Saves factory idle timing (`0x7db`) on Analog entry and automatically restores it on exit back to stock DJI O4 or shutdown; runs VSync monitoring on a dedicated zero-idle-CPU background worker thread so live video blitting is never blocked.
+
 ## v9.0 (AnalG3N Rebrand & End-to-End Low-Latency Video Pipeline Rework)
 
 - **Rebrand to `AnalG3N` (**Anal**og + **G3** + **N**3):**

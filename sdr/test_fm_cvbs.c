@@ -599,6 +599,53 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST9 (6 ms DMA pause recovery)\n");
             failures++;
         }
+
+        /* 7d. 4-Strip (Quarter-Field) Beam-Racing TBC (AnalG3N v9.1):
+         *     Decode Field 1 as 4 independent 60-line strips (~4.17 ms each!), verify zero seams
+         *     vs full-field TBC, bit-exact 4-band canvas blit, and frames_completed increment! */
+        fm_cvbs_demod_t d_q;
+        memcpy(&d_q, &d_full, sizeof(d_q));
+        double Lq = d_q.tbc_L_exact;
+        double vq_abs = 80000.0 + d_q.tbc_vsync_off + 262.0 * Lq;
+        uint32_t f_before_q = d_q.frames_completed;
+        int q_ok = 1;
+        double q_ms = 0.0;
+        for (int k = 0; k < 4 && q_ok; k++) {
+            int y0 = k * 60;
+            int y1 = (k + 1) * 60;
+            uint32_t qs = (k == 0) ? (uint32_t)(vq_abs - 6.0 * Lq)
+                                   : (uint32_t)(vq_abs + (20.0 + (double)(y0 - 3)) * Lq);
+            uint32_t qe = (k == 3) ? (uint32_t)(vq_abs + (20.0 + 240.0 + 3.0) * Lq)
+                                   : (uint32_t)(vq_abs + (20.0 + (double)(y1 + 5)) * Lq);
+            double v_relq = vq_abs - (double)qs;
+            double tq0 = now_ms();
+            int ok_k = fm_cvbs_decode_strip_tbc_i8(&d_q, ph + qs, qe - qs, k, 4, &v_relq);
+            q_ms += now_ms() - tq0;
+            if (!ok_k) q_ok = 0;
+            if (k == 0) vq_abs = (double)qs + v_relq;
+        }
+        int dy_q = 0;
+        double psnr_q = compute_best_dy_psnr(ref_img, d_q.fb, &dy_q);
+        double psnr_q_same = compute_luma_psnr(d_f1.fb, d_q.fb);
+        static uint32_t q_full43[640 * 360], q_band43[640 * 360];
+        static uint32_t q_full16[640 * 360], q_band16[640 * 360];
+        fm_cvbs_blit_640x360_aspect(&d_q, q_full43, 640, 0);
+        fm_cvbs_blit_640x360_aspect(&d_q, q_full16, 640, 1);
+        for (int k = 0; k < 4; k++) {
+            fm_cvbs_blit_band_640x360_aspect(&d_q, q_band43, 640, 0, k * 90, (k + 1) * 90);
+            fm_cvbs_blit_band_640x360_aspect(&d_q, q_band16, 640, 1, k * 90, (k + 1) * 90);
+        }
+        int q_blit_eq = (memcmp(q_full43, q_band43, sizeof(q_full43)) == 0 &&
+                         memcmp(q_full16, q_band16, sizeof(q_full16)) == 0);
+        printf("TEST10 4-STRIP QUARTER-FIELD TBC:    ok=%d(%.2fms/4) f_inc=%u clr=%d psnr=%.2fdB(dy=%d) vs_same=%.2fdB blit_eq=%d\n",
+               q_ok, q_ms, d_q.frames_completed - f_before_q, d_q.color_locked,
+               psnr_q, dy_q, psnr_q_same, q_blit_eq);
+        if (!q_ok || (d_q.frames_completed - f_before_q) != 1u || !d_q.color_locked ||
+            dy_q != dy_full || psnr_q < 22.0 || psnr_q_same < 32.0 || !q_blit_eq) {
+            fprintf(stderr, "FAIL TEST10 (4-strip quarter-field TBC)\n");
+            failures++;
+        }
+
         free(paused_bb);
         free(ph);
         free(iq);

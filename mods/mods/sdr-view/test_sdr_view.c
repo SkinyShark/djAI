@@ -83,6 +83,15 @@ int main(int argc, char **argv)
     sv_blit_3x_direct_rows(surfs, 1, src, 0, 180, 1, 0);
     sv_blit_3x_direct_rows(surfs, 1, src, 180, 360, 1, 0);
     assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+
+    /* 4-strip quarter-field direct dirty-band blit ([0..90), [90..180), [180..270), [270..360)) */
+    memset(fb_band, 0, (size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+    for (int k = 0; k < 4; k++)
+        sv_blit_3x_direct_rows(surfs, 1, src, k * 90, (k + 1) * 90, 0, 1);
+    assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+    for (int k = 0; k < 4; k++)
+        sv_blit_3x_direct_rows(surfs, 1, src, k * 90, (k + 1) * 90, 1, 0);
+    assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
     free(fb_band);
 
     /* Popup parsing tests */

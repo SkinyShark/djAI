@@ -3726,14 +3726,16 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     return 1;
 }
 
-/* Streaming Rolling Half-Field Beam-Racing TBC decoder (AnalG3N v9.0):
- * Cuts RF-capture + decode latency in HALF (~10 ms PAL / ~8.3 ms NTSC slices!) while keeping
- * full TBC burst coherence, 2D PAL comb, zero midline seam (2-line vertical overlap), and
- * instant automatic fallback to full-field TBC whenever a 6.000 ms Sparrow2 DMA pause hits! */
-int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
-                                int slice_idx, double *io_vsync_rel)
+/* Streaming Rolling Multi-Strip Beam-Racing TBC decoder (AnalG3N v9.1):
+ * Supports num_strips == 4 (quarter-field: ~5.0 ms PAL / ~4.17 ms NTSC capture wait!) and 2 (half-field).
+ * Preserves full TBC burst coherence (+18 dB across 64..76 lines/strip), 2D PAL comb, zero strip seams
+ * (2-line vertical overlap on top & bottom), solid black/white flash-frame immunity (anchors sync threshold
+ * to measured back-porch & sync height!), and instant 1-field fallback on any 6.000 ms Sparrow2 DMA pause! */
+int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
+                                int strip_idx, int num_strips, double *io_vsync_rel)
 {
-    if (!d || !bb || !io_vsync_rel || count < 16384u) return 0;
+    if (!d || !bb || !io_vsync_rel || count < 12288u) return 0;
+    if ((num_strips != 2 && num_strips != 4) || strip_idx < 0 || strip_idx >= num_strips) return 0;
     if (d->tbc_L_exact < 200.0 || d->tbc_span < 18.0f) return 0;
 
     const float  fs           = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
@@ -3742,12 +3744,17 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     const int    field_lines  = is_pal ? 312 : 262;
     const int    first_active = is_pal ? 23  : 20;
     const int    active_h     = is_pal ? 288 : 240;
-    const int    half_h       = active_h >> 1; /* 144 PAL / 120 NTSC */
+    const int    strip_h      = active_h / num_strips; /* 72 PAL / 60 NTSC (4-strip), 144/120 (2-strip) */
+    const int    strip_y0     = strip_idx * strip_h;
+    const int    is_last      = (strip_idx == num_strips - 1) ? 1 : 0;
+    const int    strip_y1     = is_last ? active_h : ((strip_idx + 1) * strip_h);
     const double L_exact      = d->tbc_L_exact;
     const int    iL           = (int)(L_exact + 0.5);
     const int    is_quality   = (d->video_mode == CVBS_VMODE_QUALITY) ? 1 : 0;
 
-    /* Quick stride-16 slice histogram to track RF gain / brightness drift cleanly */
+    /* Quick stride-16 strip histogram + click-rate estimate.
+     * Anchors span & sync_thr to measured (tbc_frame_blank, tbc_frame_sync_h) so even
+     * 100% solid black or white quarter-strips (night ground / flash latency tests) NEVER lose lock! */
     uint32_t hist[256];
     for (int i = 0; i < 256; i++) hist[i] = 0u;
     uint32_t h_total = 0u, click_hits = 0u, click_chk = 0u;
@@ -3765,7 +3772,7 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     }
     if (click_chk > 0u) {
         float cr = (float)click_hits / (float)click_chk;
-        d->click_rate = 0.70f * d->click_rate + 0.30f * cr;
+        d->click_rate = 0.78f * d->click_rate + 0.22f * cr;
     }
     uint32_t t2 = (h_total * 2u) / 100u, t98 = (h_total * 98u) / 100u, acc = 0u;
     float p2 = -64.0f, p98 = 64.0f;
@@ -3776,10 +3783,17 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (!got98 && acc >= t98) { p98 = (float)(b - 128); got98 = 1; break; }
     }
     float sl_span = p98 - p2;
-    if (sl_span < 18.0f) return 0;
-    /* Blend smoothly with locked span/threshold so bright/dark half-fields never shift sync_thr! */
-    float span     = 0.65f * d->tbc_span + 0.35f * sl_span;
-    float sync_thr = 0.65f * d->tbc_sync_thr + 0.35f * (p2 + 0.18f * sl_span);
+    if (sl_span < 10.0f) return 0; /* Dead/flatline RF */
+
+    float est_span_sh = d->tbc_frame_sync_h * 3.5f;
+    if (est_span_sh < 18.0f) est_span_sh = d->tbc_span;
+    float eff_sl_span = (sl_span > est_span_sh * 0.75f) ? sl_span : (est_span_sh * 0.75f);
+    float span = 0.85f * d->tbc_span + 0.15f * eff_sl_span;
+    /* Sync tip = blank - sync_h, span = 3.5*sync_h => sync_tip + 0.18*span == blank - 0.37*sync_h */
+    float sh_thr = (d->tbc_frame_sync_h > 6.0f)
+                       ? (d->tbc_frame_blank - 0.37f * d->tbc_frame_sync_h)
+                       : (p2 + 0.18f * span);
+    float sync_thr = 0.85f * d->tbc_sync_thr + 0.15f * sh_thr;
 
     double v_rel = *io_vsync_rel;
     tbc_seg_t seg;
@@ -3794,8 +3808,8 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     int need_active;
     const float *use_duty = (const float *)0;
 
-    if (slice_idx == 0) {
-        /* Top Half: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
+    if (strip_idx == 0) {
+        /* Top Strip: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
         int pre_l = 5;
         double scan_t0 = v_rel - (double)pre_l * L_exact;
         while (scan_t0 < 24.0) { scan_t0 += L_exact; pre_l--; }
@@ -3845,8 +3859,8 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (d_orig < -4 || d_orig > 4) return 0;
 
         v_rel = scan_t0 + (double)vs_m * L_exact;
-        /* Render active lines [0 .. half_h + 2] (extra 2 bottom rows for zero-seam post-proc/bilinear) */
-        int last_y = is_quality ? (half_h + 2) : half_h;
+        /* Render active lines [0 .. strip_y1 + 2] (extra 2 bottom rows for zero-seam post-proc/bilinear) */
+        int last_y = is_quality ? (strip_y1 + 2) : strip_y1;
         if (last_y >= active_h) last_y = active_h - 1;
         double seg_t0 = v_rel + (double)first_active * L_exact;
         int n_l = last_y + 1;
@@ -3854,7 +3868,6 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
-        /* fl = (m - vs_orig) % field_lines -> want m=0 => fl=first_active => vs_orig = -first_active */
         seg.vs_orig = -first_active;
         seg.has_vs  = 1;
 
@@ -3862,30 +3875,32 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         ren_y1      = last_y + 1;
         y_min_valid = 0;
         pp_y0       = 0;
-        pp_y1       = half_h + 1; /* writes d->fb[0..half_h] so row 179 bilinear has exact fb[half_h]! */
+        pp_y1       = strip_y1 + 1; /* writes d->fb[0..strip_y1] so bilinear boundary row has exact fb[strip_y1]! */
         pp_lo       = 0;
         pp_hi       = ren_y1;
-        need_active = half_h;
+        need_active = strip_y1;
     } else {
-        /* Bottom Half: start 2 lines early (half_h - 2) for seamless PAL 2D comb & vertical post-proc! */
-        int start_y = (half_h >= 2) ? (half_h - 2) : 0;
+        /* Middle or Bottom Strip: 2-line top overlap (strip_y0 - 2) + 2-line bottom overlap (if not last)
+         * so 2D PAL comb & 3-tap vertical post-processing are 100% seamless across every strip boundary! */
+        int start_y = (strip_y0 >= 2) ? (strip_y0 - 2) : 0;
+        int last_y  = is_last ? (active_h - 1) : (is_quality ? (strip_y1 + 2) : strip_y1);
+        if (last_y >= active_h) last_y = active_h - 1;
         double seg_t0 = v_rel + (double)(first_active + start_y) * L_exact;
-        int n_l = active_h - start_y;
+        int n_l = last_y - start_y + 1;
         if (seg_t0 < 24.0 || seg_t0 + (double)n_l * L_exact > (double)count - 24.0) return 0;
 
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
-        /* m=0 => fl = first_active + start_y => vs_orig = -(first_active + start_y) */
         seg.vs_orig = -(first_active + start_y);
 
-        ren_y0      = is_quality ? start_y : half_h;
-        ren_y1      = active_h;
+        ren_y0      = is_quality ? start_y : strip_y0;
+        ren_y1      = last_y + 1;
         y_min_valid = start_y;
-        pp_y0       = half_h;
-        pp_y1       = active_h;
+        pp_y0       = strip_y0;
+        pp_y1       = is_last ? active_h : (strip_y1 + 1);
         pp_lo       = start_y;
-        pp_hi       = active_h;
-        need_active = active_h - half_h;
+        pp_hi       = ren_y1;
+        need_active = strip_y1 - strip_y0;
     }
 
     uint8_t row_written[CVBS_OUT_H_MAX];
@@ -3902,10 +3917,10 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                             &total_locked, &total_color_lines, &any_color_ok, &max_u_amp,
                             &sl_sh, &sl_blank, &ols_t0, &ols_L);
 
-    /* Require >= 65% clean H-sync lock across the slice (any 6 ms DMA pause drops below this -> full TBC!) */
+    /* Require >= 65% clean H-sync lock across the strip (any 6 ms DMA pause drops below this -> full TBC!) */
     if ((int)total_locked < (need_active * 65) / 100) return 0;
 
-    /* Fill any 1..3-row isolated dropout gaps within the slice */
+    /* Fill any 1..3-row isolated dropout gaps within the strip */
     if (is_quality) {
         int y = pp_lo;
         while (y < pp_hi) {
@@ -3969,21 +3984,22 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     }
 
     /* Refine sub-sample phase & crystal L_exact gently from OLS fit */
-    double new_L = 0.80 * L_exact + 0.20 * ols_L;
+    double l_alpha = (num_strips == 4) ? 0.12 : 0.20;
+    double new_L = (1.0 - l_alpha) * L_exact + l_alpha * ols_L;
     d->tbc_L_exact        = new_L;
     d->nom_line_samples   = (float)new_L;
     d->meas_line_samples  = (float)new_L;
     d->tbc_sync_thr       = sync_thr;
     d->tbc_span           = span;
-    d->tbc_frame_sync_h   = sl_sh;
-    d->tbc_frame_blank    = sl_blank;
+    d->tbc_frame_sync_h   = 0.75f * d->tbc_frame_sync_h + 0.25f * sl_sh;
+    d->tbc_frame_blank    = 0.75f * d->tbc_frame_blank  + 0.25f * sl_blank;
     d->out_h              = active_h;
 
-    if (slice_idx == 0) {
-        /* Exact sub-sample V-sync origin from OLS fit of active lines [0..half_h] */
+    if (strip_idx == 0) {
+        /* Exact sub-sample V-sync origin from OLS fit of active lines [0..strip_y1] */
         *io_vsync_rel = ols_t0 - (double)first_active * new_L;
         d->vsync_count++;
-    } else {
+    } else if (is_last) {
         d->frames_completed++;
     }
     d->hsync_count       += total_locked;
@@ -3992,6 +4008,12 @@ int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     if (max_u_amp > 0.0f) d->last_burst_amp = max_u_amp * max_u_amp;
     (void)field_lines;
     return 1;
+}
+
+int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
+                                int slice_idx, double *io_vsync_rel)
+{
+    return fm_cvbs_decode_strip_tbc_i8(d, bb, count, slice_idx, 2, io_vsync_rel);
 }
 
 #if !CVBS_HAS_NEON

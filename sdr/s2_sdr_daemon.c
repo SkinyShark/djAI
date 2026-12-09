@@ -962,17 +962,21 @@ static void dvr_submit_frame(const u32 *src)
 }
 
 /* Ultra-low-latency live Analog FPV video canvas renderer (640x360 -> 3x 1920x1080 OLED).
- * band_mode:
- *   0 = full frame [0..360) (initial lock, snow, aspect change, or 6 ms pause recovery)
- *   1 = rolling top half [0..180) + top 16 px OSD bar (published to live slot 0!)
- *   2 = rolling bottom half [180..360) + FPS/DVR tick (published to live slot 0!) */
+ * strip_idx / num_strips:
+ *   num_strips <= 1: full frame [0..360) (initial lock, snow, aspect change, or 6 ms pause recovery)
+ *   num_strips == 4: rolling quarter-field beam-racing strips [0..90), [90..180), [180..270), [270..360)
+ *                    (strip 0 draws top 16 px OSD bar; strip 3 ticks FPS/DVR & marks Genlock field-end!) */
 static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                    s32 sig_db, u32 ant_sel, u32 hsync_score,
                                    u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes,
-                                   int band_mode)
+                                   int strip_idx, int num_strips)
 {
+    const int is_strip = (num_strips > 1) ? 1 : 0;
+    const int is_first = (!is_strip || strip_idx == 0) ? 1 : 0;
+    const int is_last  = (!is_strip || strip_idx >= num_strips - 1) ? 1 : 0;
+
     u64 tnow = now_us();
-    if (band_mode == 0 || band_mode == 2) {
+    if (is_last) {
         if (g_fps_win_us == 0ULL) {
             g_fps_win_us = tnow;
             g_fps_win_cnt = 1u;
@@ -987,12 +991,16 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
     }
 
-    /* Always render live video into slot 0 so rolling top [0..180) & bottom [180..360) halves
-     * coexist seamlessly in the same raster buffer (disjoint memory regions -> zero tear!). */
+    /* Always render live video into slot 0 so rolling quarter-field strips [0..90), [90..180),
+     * [180..270), [270..360) coexist seamlessly in disjoint raster memory regions (zero tear!). */
     const u32 slot = 0u;
     u32 *dst = shm_acquire_slot_buf(slot);
-    u32 dy0 = (band_mode == 2) ? (CANVAS_H >> 1) : 0u;
-    u32 dy1 = (band_mode == 1) ? (CANVAS_H >> 1) : CANVAS_H;
+    u32 dy0 = 0u, dy1 = CANVAS_H;
+    if (is_strip) {
+        u32 band_h = CANVAS_H / (u32)num_strips;
+        dy0 = (u32)strip_idx * band_h;
+        dy1 = is_last ? CANVAS_H : ((u32)(strip_idx + 1) * band_h);
+    }
 
     if (cvbs_ok) {
         fm_cvbs_blit_band_640x360_aspect(&g_demod, dst, (int)CANVAS_W, g_aspect_16_9, (int)dy0, (int)dy1);
@@ -1025,8 +1033,8 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
     }
 
-    /* Draw minimal compact top OSD strip (16 px) on top-half or full-frame updates */
-    if (dy0 == 0u) {
+    /* Draw minimal compact top OSD strip (16 px) on top strip or full-frame updates */
+    if (is_first) {
         px_fill_buf(dst, 0, 0, CANVAS_W, 16, 0xff08121c);
         char hud[128], *p = hud;
         p = buf_str(p, "ANALOG ");
@@ -1076,10 +1084,18 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
             px_text_buf(dst, 576, 5, rb, 0xffffd8d8);
         }
     }
-    if (band_mode == 0 || band_mode == 2) {
+    if (is_last) {
         dvr_submit_frame(dst);
     }
-    u32 sflags = (g_aspect_16_9 ? 0u : 1u) | (band_mode ? 2u : 0u);
+    /* SHM flags:
+     *   bit 0: 4:3 pillarboxed
+     *   bit 1: rolling multi-strip beam-racing active
+     *   bit 2: live signal is 59.94 Hz NTSC (0 = 50 Hz PAL) -> OLED VSync Genlock
+     *   bit 3: locked field-complete marker (only when cvbs_ok so Genlock never hunts on snow!) */
+    u32 sflags = (g_aspect_16_9 ? 0u : 1u) |
+                 (is_strip ? 2u : 0u) |
+                 ((cvbs_ok && g_demod.detected_std == CVBS_STD_NTSC) ? 4u : 0u) |
+                 ((cvbs_ok && is_last) ? 8u : 0u);
     shm_commit_draw_buf_band(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score,
                              seq, dy0, dy1, sflags);
 }
@@ -1089,7 +1105,7 @@ static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_
                                      u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
 {
     render_live_video_band(freq_mhz, band_lbl, ch_num, sig_db, ant_sel, hsync_score,
-                           seq, cvbs_ok, bb, nbytes, 0);
+                           seq, cvbs_ok, bb, nbytes, 0, 1);
 }
 
 static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -2402,20 +2418,27 @@ static void demod_worker_main(void)
             slice_locked = 0;
         }
 
-        /* ---- FAST PATH: Rolling Half-Field Beam-Racing (~10 ms PAL / ~8.3 ms NTSC!) ---- */
+        /* ---- FAST PATH: 4-Strip Quarter-Field Beam-Racing (~5.0 ms PAL / ~4.17 ms NTSC!) ---- */
         if (slice_locked && g_demod.tbc_L_exact > 200.0) {
-            const int is_pal    = (g_demod.detected_std == CVBS_STD_PAL) ? 1 : 0;
-            const int first_act = is_pal ? 23  : 20;
-            const int active_h  = is_pal ? 288 : 240;
-            const int half_h    = active_h >> 1;
-            const double L      = g_demod.tbc_L_exact;
+            const int num_strips = 4;
+            const int is_pal     = (g_demod.detected_std == CVBS_STD_PAL) ? 1 : 0;
+            const int first_act  = is_pal ? 23  : 20;
+            const int active_h   = is_pal ? 288 : 240;
+            const int strip_h    = active_h / num_strips; /* 72 PAL / 60 NTSC */
+            const int y0         = next_slice * strip_h;
+            const int is_last_st = (next_slice == num_strips - 1) ? 1 : 0;
+            const int y1         = is_last_st ? active_h : ((next_slice + 1) * strip_h);
+            const double L       = g_demod.tbc_L_exact;
 
             double ws_d, we_d;
             if (next_slice == 0) {
                 ws_d = stream_vsync_abs - 6.0 * L;
-                we_d = stream_vsync_abs + (double)(first_act + half_h + 5) * L;
+                we_d = stream_vsync_abs + (double)(first_act + y1 + 5) * L;
+            } else if (!is_last_st) {
+                ws_d = stream_vsync_abs + (double)(first_act + y0 - 3) * L;
+                we_d = stream_vsync_abs + (double)(first_act + y1 + 5) * L;
             } else {
-                ws_d = stream_vsync_abs + (double)(first_act + half_h - 3) * L;
+                ws_d = stream_vsync_abs + (double)(first_act + y0 - 3) * L;
                 we_d = stream_vsync_abs + (double)(first_act + active_h + 3) * L;
             }
             if (ws_d < 0.0 || we_d <= ws_d || (we_d - ws_d) > (double)FM_FIELD_PAL_B) {
@@ -2431,7 +2454,7 @@ static void demod_worker_main(void)
             }
             u64 wr_now = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
             if (wr_now > win_start + (u64)(BB_RING_SZ - 32768u) ||
-                wr_now > win_end + (u64)(12.0 * L)) {
+                wr_now > win_end + (u64)(10.0 * L)) {
                 /* Ring lapped or fell behind -> jump straight to live edge (ZERO stale lag!) */
                 slice_locked = 0;
                 s_resync_cnt++;
@@ -2445,8 +2468,8 @@ static void demod_worker_main(void)
             u32 h_before = g_demod.hsync_count;
             u32 c_before = g_demod.color_lines_count;
             double v_rel = stream_vsync_abs - (double)win_start;
-            int sl_ok = fm_cvbs_decode_slice_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
-                                                    next_slice, &v_rel);
+            int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
+                                                    next_slice, num_strips, &v_rel);
             u64 t_dec1 = now_us();
 
             if (!sl_ok) {
@@ -2466,16 +2489,16 @@ static void demod_worker_main(void)
             g_locked_ntsc = (g_demod.detected_std == CVBS_STD_NTSC && g_std_override != 2) ? 1 : 0;
 
             s32 dbm = compute_rssi_dbm(cur_pk);
-            u32 hs = (h_gain * 2u) > 100u ? 100u : (h_gain * 2u);
+            u32 hs = (h_gain * (u32)num_strips) > 100u ? 100u : (h_gain * (u32)num_strips);
             g_pipe_dbm = dbm;
             g_pipe_hsync = hs;
 
             /* Score active chain for auto-diversity health */
-            s32 qscore = (s32)h_gain * 8 + 180 + (s32)clr_gain * 4 - (s32)(g_demod.click_rate * 500.0f);
+            s32 qscore = (s32)h_gain * 16 + 180 + (s32)clr_gain * 8 - (s32)(g_demod.click_rate * 500.0f);
             if (cur_chain < 4u) g_ant_scores[cur_chain] = qscore;
             if (cur_ant == 0u && g_ant_probe_rem == 0u) {
                 if (qscore < 600 && cur_pk >= 110u && cur_pk < 850u) {
-                    if (++g_poor_streak >= 90u) {
+                    if (++g_poor_streak >= 180u) {
                         g_poor_streak = 0u;
                         for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
                         g_ant_probe_idx = 0u;
@@ -2490,18 +2513,19 @@ static void demod_worker_main(void)
             u64 t_r0 = now_us();
             if (next_slice == 0) {
                 stream_vsync_abs = (double)win_start + v_rel;
-                render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
-                                       hs, seq_now, 1, (const s8 *)g_slice_buf, win_len, 1);
-                next_slice = 1;
-            } else {
+            }
+            render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
+                                   hs, seq_now, 1, (const s8 *)g_slice_buf, win_len,
+                                   next_slice, num_strips);
+            if (is_last_st) {
                 u32 fnum = ++g_pipe_frames;
-                render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
-                                       hs, seq_now, 1, (const s8 *)g_slice_buf, win_len, 2);
                 stream_vsync_abs += (is_pal ? 312.5 : 262.5) * g_demod.tbc_L_exact;
                 next_slice = 0;
                 if (fnum == 1u || (fnum & 15u) == 0u) {
                     write_analog_status(1, dbm, fnum, (u32)((t_dec1 - g_pipe_t_start) / 1000000ULL));
                 }
+            } else {
+                next_slice++;
             }
             u64 t_r1 = now_us();
             s_sum_dec_us += (t_dec1 - t_dec0);
@@ -2510,13 +2534,13 @@ static void demod_worker_main(void)
                 s_sum_rf2shm_us += (t_r1 - wake_ts);
             }
             s_slice_ok_cnt++;
-            if ((++s_perf_cnt & 127u) == 0u) {
+            if ((++s_perf_cnt & 255u) == 0u) {
                 char pb[180], *pp = pb;
-                pp = buf_str(pp, "[perf] mode=SLICE vm="); pp = buf_u64(pp, (u64)cur_vmode);
+                pp = buf_str(pp, "[perf] mode=STRIP4 vm="); pp = buf_u64(pp, (u64)cur_vmode);
                 pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
-                pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, s_sum_dec_us / 128ULL);
-                pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, s_sum_ren_us / 128ULL);
-                pp = buf_str(pp, " rf2shm_us="); pp = buf_u64(pp, s_sum_rf2shm_us / 128ULL);
+                pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, s_sum_dec_us / 256ULL);
+                pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, s_sum_ren_us / 256ULL);
+                pp = buf_str(pp, " rf2shm_us="); pp = buf_u64(pp, s_sum_rf2shm_us / 256ULL);
                 pp = buf_str(pp, " resync="); pp = buf_u64(pp, (u64)s_resync_cnt);
                 pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_overruns, __ATOMIC_RELAXED));
                 *pp++ = '\n';
@@ -2580,25 +2604,36 @@ static void demod_worker_main(void)
             g_nolock_streak = 0u;
             g_pol_locked = 1;
             g_last_good_us = t_dec1;
-            /* Transition immediately into Rolling Half-Field Beam-Racing on clean broad V-sync lock! */
+            /* Transition immediately into 4-Strip Quarter-Field Beam-Racing on clean broad V-sync lock! */
             if (g_demod.tbc_has_vsync && g_demod.tbc_L_exact > 200.0) {
-                const int is_pal    = (g_demod.detected_std == CVBS_STD_PAL) ? 1 : 0;
-                const int first_act = is_pal ? 23  : 20;
-                const int active_h  = is_pal ? 288 : 240;
-                const int half_h    = active_h >> 1;
-                const double L      = g_demod.tbc_L_exact;
-                const double f_step = (is_pal ? 312.5 : 262.5) * L;
-                double v_abs        = (double)win_start + g_demod.tbc_vsync_off;
-                u64 cur_wr          = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
+                const int num_strips = 4;
+                const int is_pal     = (g_demod.detected_std == CVBS_STD_PAL) ? 1 : 0;
+                const int first_act  = is_pal ? 23  : 20;
+                const int active_h   = is_pal ? 288 : 240;
+                const int strip_h    = active_h / num_strips;
+                const double L       = g_demod.tbc_L_exact;
+                const double f_step  = (is_pal ? 312.5 : 262.5) * L;
+                double v_abs         = (double)win_start + g_demod.tbc_vsync_off;
+                u64 cur_wr           = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
 
-                if (v_abs + (double)(first_act + active_h + 3) * L >= (double)cur_wr - 4.0 * L &&
-                    v_abs + (double)(first_act + half_h - 3) * L >= (double)ep_start) {
+                int picked = -1;
+                for (int k = 1; k < num_strips; k++) {
+                    double ks = v_abs + (double)(first_act + k * strip_h - 3) * L;
+                    double ke = (k == num_strips - 1)
+                                    ? (v_abs + (double)(first_act + active_h + 3) * L)
+                                    : (v_abs + (double)(first_act + (k + 1) * strip_h + 5) * L);
+                    if (ke >= (double)cur_wr - 4.0 * L && ks >= (double)ep_start) {
+                        picked = k;
+                        break;
+                    }
+                }
+                if (picked >= 0) {
                     stream_vsync_abs = v_abs;
-                    next_slice = 1;
+                    next_slice = picked;
                     slice_locked = 1;
                 } else {
                     v_abs += f_step;
-                    while (v_abs + (double)(first_act + half_h + 5) * L < (double)cur_wr - 4.0 * L) {
+                    while (v_abs + (double)(first_act + strip_h + 5) * L < (double)cur_wr - 4.0 * L) {
                         v_abs += f_step;
                     }
                     stream_vsync_abs = v_abs;
@@ -2627,7 +2662,7 @@ static void demod_worker_main(void)
             u32 seq_now = ++g_shm_seq_counter;
             u64 t_r0    = now_us();
             render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
-                                   hs, seq_now, cvbs_ok, (const s8 *)g_slice_buf, field_b, 0);
+                                   hs, seq_now, cvbs_ok, (const s8 *)g_slice_buf, field_b, 0, 1);
             ren_us = now_us() - t_r0;
             if (fnum == 1u || (fnum & 15u) == 0u) {
                 write_analog_status(cvbs_ok || dbm > -80 ? 1 : 0, dbm, fnum,

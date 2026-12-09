@@ -256,6 +256,68 @@ int main(void)
         assert(*(void **)(fake_mgr + 0x38) == NULL);
     }
 
+    /* Capability-gated G3 vs N3 OLED 100 Hz detection, timing matrix, and Genlock state machine */
+    {
+        assert(dh_device_supports_100hz("e3t_zv902") == 1); /* DJI Goggles 3 (100 Hz OLED) */
+        assert(dh_device_supports_100hz("e3t_zv300") == 0); /* DJI Goggles N3 (60 Hz LCD) */
+        assert(dh_device_supports_100hz("") == 0);
+        assert(dh_device_supports_100hz(NULL) == 0);
+        assert(dh_device_supports_100hz("e3t_unknown") == 0);
+
+        /* Probe cap: N3 MUST return 0 even when HAL symbols exist; G3 requires HAL symbols */
+        g_timing_get = (dh_timing_get_fn)(uintptr_t)1;
+        g_timing_set_sync = (dh_timing_set_fn)(uintptr_t)1;
+        g_wait_vsync = (dh_wait_vsync_fn)(uintptr_t)1;
+        g_oled_100hz_cap = -1;
+        snprintf(g_test_device_prop, sizeof g_test_device_prop, "e3t_zv300");
+        assert(odji_display_hook_has_100hz() == 0);
+
+        g_oled_100hz_cap = -1;
+        snprintf(g_test_device_prop, sizeof g_test_device_prop, "e3t_zv902");
+        assert(odji_display_hook_has_100hz() == 1);
+
+        /* Config parser */
+        assert(dh_parse_oled_mode("mode=0\n") == DH_OLED_60HZ_ECO);
+        assert(dh_parse_oled_mode("mode=1\n") == DH_OLED_100HZ_FIXED);
+        assert(dh_parse_oled_mode("mode=2\n") == DH_OLED_100HZ_GENLOCK);
+        assert(dh_parse_oled_mode("60\n") == DH_OLED_60HZ_ECO);
+        assert(dh_parse_oled_mode("genlock\n") == DH_OLED_100HZ_GENLOCK);
+        assert(dh_parse_oled_mode("") == DH_OLED_100HZ_GENLOCK);
+
+        /* Timing matrix: PAL & NTSC x Eco / Fixed 100 / Genlock */
+        uint32_t tm = 0;
+        int per = 0;
+        assert(dh_select_timing(DH_OLED_60HZ_ECO, 0, 0, &tm, &per) == 0 && tm == DH_TIMING_60_ECO && per == 16667);
+        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1, 0, &tm, &per) == 1 && tm == DH_TIMING_5994_NOM && per == 16683);
+        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1, +1, &tm, &per) == 1 && tm == DH_TIMING_5994_FAST);
+        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1, -1, &tm, &per) == 1 && tm == DH_TIMING_5994_SLOW);
+        assert(dh_select_timing(DH_OLED_100HZ_FIXED, 0, +1, &tm, &per) == 0 && tm == DH_TIMING_100_NOM);
+        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, 0, &tm, &per) == 1 && tm == DH_TIMING_100_NOM && per == 10000);
+        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, +1, &tm, &per) == 1 && tm == DH_TIMING_100_FAST);
+        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, -1, &tm, &per) == 1 && tm == DH_TIMING_100_SLOW);
+        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 1, +1, &tm, &per) == 0 && tm == DH_TIMING_100_NOM);
+
+        /* Genlock phase-error convergence & hysteresis:
+         * VSync arriving 4.0 ms AFTER present (too late, err = +2400 us) -> must slew FAST (+1). */
+        dh_genlock_t gl;
+        dh_genlock_reset(&gl);
+        int st1 = dh_genlock_step(&gl, 1006000ULL, 1000000ULL, 10000, 1006000ULL);
+        assert(st1 == +1);
+        /* Within 300 ms dwell, stays +1 even if margin hits target */
+        int st2 = dh_genlock_step(&gl, 1028400ULL, 1020000ULL, 10000, 1028400ULL);
+        assert(st2 == +1);
+        /* Once margin converges to ~1.6 ms and >= 300 ms elapsed -> returns to NOM (0) */
+        for (int k = 0; k < 16; k++) {
+            uint64_t t = 1400000ULL + (uint64_t)k * 20000ULL;
+            st2 = dh_genlock_step(&gl, t + 8400ULL, t, 10000, t + 8400ULL);
+        }
+        assert(st2 == 0);
+        /* VSync arriving just BEFORE present (present = vsync + 300 us -> margin = 9700 -> err = -1900 us) -> SLOW (-1) */
+        dh_genlock_reset(&gl);
+        int st3 = dh_genlock_step(&gl, 2000300ULL, 2000000ULL, 10000, 2000300ULL);
+        assert(st3 == -1);
+    }
+
     printf("test_display_hook: OK\n");
     return 0;
 }

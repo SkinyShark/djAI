@@ -43,6 +43,9 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -62,6 +65,7 @@
 #define AM_STATUS       AM_DIR "/analog.status"
 #define AM_LOG_FILE     AM_DIR "/analog-menu.log"
 #define AM_SOUNDS_FILE  AM_DIR "/sounds.mode"
+#define AM_OLED_HZ_FILE AM_DIR "/oled-hz.mode"
 #define AM_CAL_MODE     AM_DIR "/cal-hide.mode"
 #define AM_CAL_FLAG     AM_DIR "/cal-hide.on"
 #define AM_NIGHT_FLAG   AM_DIR "/night-ui.on"
@@ -70,7 +74,7 @@
 #define AM_THEME_DIR    AM_DIR "/themes"
 #define AM_DEFAULT_THEME "dji-dark"
 #define AM_DEFAULT_BG   "analg3n_topo.jpg"
-#define AM_VERSION      "9.0"
+#define AM_VERSION      "9.1"
 
 /* Cascade geometry on 1920x1080 OLED */
 #define AM_EDGE_MGN  32
@@ -117,6 +121,7 @@ typedef struct {
     int video_mode;      /* 0 QUALITY, 1 FAST B/W, 2 RAW CLR */
     int scan_bands;      /* 0 ALL 88, 1 COMMON 48 */
     int aspect;          /* 0 4:3, 1 16:9, 2 ZOOM */
+    int oled_hz_mode;    /* G3 only: 0 60HZ ECO, 1 100HZ LOW-LAT, 2 100HZ GENLOCK */
     int antenna;         /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1 */
     int gain;            /* 0 AUTO, 1..10 */
     int startup;         /* 0 ALWAYS DIGITAL, 1 REMEMBER */
@@ -242,6 +247,10 @@ static uint32_t g_theme_swatches[16] = { 0xFF00D1C1u };
 
 static int  g_bg_count = 1;
 static char g_bg_names[AM_MAX_BGS][64] = { "stock" };
+
+/* Hardware capability flag: 1 ONLY on DJI Goggles 3 (e3t_zv902, 100 Hz OLED);
+ * 0 on DJI Goggles N3 (e3t_zv300, 60 Hz LCD) so unsupported 100 Hz options stay hidden. */
+static int  g_has_oled_100hz = 0;
 
 static int am_clampi(int v, int lo, int hi)
 {
@@ -737,6 +746,7 @@ void am_settings_defaults(am_settings_t *s)
     s->video_mode = 0;         /* QUALITY */
     s->scan_bands = 1;         /* COMMON 48 */
     s->aspect = 0;             /* 4:3 */
+    s->oled_hz_mode = 2;       /* 100HZ GENLOCK (default on G3; hidden on N3) */
     s->antenna = 0;            /* AUTO 4CH */
     s->gain = 0;               /* AUTO */
     s->startup = 0;            /* ALWAYS DIGITAL */
@@ -829,6 +839,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     }
     am_get_int(text, "scan_bands", &s->scan_bands);
     am_get_int(text, "aspect", &s->aspect);
+    am_get_int(text, "oled_hz_mode", &s->oled_hz_mode);
     am_get_int(text, "antenna", &s->antenna);
     am_get_int(text, "gain", &s->gain);
     am_get_int(text, "startup", &s->startup);
@@ -871,6 +882,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->video_mode = am_clampi(s->video_mode, 0, 2);
     s->scan_bands = am_clampi(s->scan_bands, 0, 1);
     s->aspect = am_clampi(s->aspect, 0, 2);
+    s->oled_hz_mode = am_clampi(s->oled_hz_mode, 0, 2);
     s->antenna = am_clampi(s->antenna, 0, 4);
     s->gain = am_clampi(s->gain, 0, 10);
     s->startup = am_clampi(s->startup, 0, 1);
@@ -899,7 +911,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
     else snprintf(fine, sizeof fine, "%d", s->fine_tune);
     return snprintf(out, n,
         "mode=%d\nband=%s\nchannel=%d\nfreq_mhz=%d\nfine_tune=%s\n"
-        "standard=%d\nvideo_mode=%d\nscan_bands=%d\naspect=%d\nantenna=%d\n"
+        "standard=%d\nvideo_mode=%d\nscan_bands=%d\naspect=%d\noled_hz_mode=%d\nantenna=%d\n"
         "gain=%d\nstartup=%d\nmenu_side=%d\ntheme=%s\ntheme_idx=%d\n"
         "night_stock_ui=%d\nbrightness=%d\nhome_bg=%s\nidle_bg=%s\nbg_rev=%d\n"
         "dji_menu_beeps=%d\ndji_warnings=%d\nodji_menu_beeps=%d\n"
@@ -908,7 +920,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "dvr_log=%d\ndvr_quality=%d\ndebug=%d\ncontrast=%d\nsaturation=%d\n"
         "mirror=%d\nflip=%d\npreset_slot=%d\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
-        s->standard, s->video_mode, s->scan_bands, s->aspect, s->antenna,
+        s->standard, s->video_mode, s->scan_bands, s->aspect, s->oled_hz_mode, s->antenna,
         s->gain, s->startup, s->menu_side, s->theme, s->theme_idx,
         s->night_stock_ui, s->brightness, s->home_bg, s->idle_bg, s->bg_rev,
         s->dji_menu_beeps, s->dji_warnings, s->odji_menu_beeps,
@@ -965,7 +977,7 @@ static int am_scan_found(const am_status_t *st, int band, int ch)
 
 enum {
     /* Analog FPV */
-    R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_ASPECT,
+    R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_ASPECT, R_OLED_HZ,
     R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID,
     /* Audio & Beeps */
     R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET,
@@ -1004,7 +1016,12 @@ static const char *const AM_CAT_NAMES[AM_CAT_COUNT] = {
     "ANALOG FPV", "AUDIO & BEEPS", "DISPLAY & UI", "WARNINGS & QOL", "SYSTEM & LOGS"
 };
 
-static const int AM_CAT_ROWS[AM_CAT_COUNT][14] = {
+static const int AM_CAT_ANALOG_G3[15] = {
+    R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_ASPECT, R_OLED_HZ,
+    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1
+};
+
+static const int AM_CAT_ROWS[AM_CAT_COUNT][15] = {
     { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_ASPECT, R_ANTENNA,
       R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
     { R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET, -1 },
@@ -1016,10 +1033,12 @@ static const int AM_CAT_ROWS[AM_CAT_COUNT][14] = {
 static const int *am_cat_rows(int cat, int *count)
 {
     cat = am_clampi(cat, 0, AM_CAT_COUNT - 1);
+    const int *rows = (cat == AM_CAT_ANALOG && g_has_oled_100hz)
+                          ? AM_CAT_ANALOG_G3 : AM_CAT_ROWS[cat];
     int n = 0;
-    while (AM_CAT_ROWS[cat][n] >= 0) n++;
+    while (rows[n] >= 0) n++;
     if (count) *count = n;
-    return AM_CAT_ROWS[cat];
+    return rows;
 }
 
 typedef struct {
@@ -1037,6 +1056,7 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     case R_CHANNEL:       return (am_row_meta_t){ "CHANNEL", AM_RK_CHOICE, 0 };
     case R_VIDEO_MODE:    return (am_row_meta_t){ "VIDEO MODE", AM_RK_CHOICE, 0 };
     case R_ASPECT:        return (am_row_meta_t){ "ASPECT RATIO", AM_RK_CHOICE, 0 };
+    case R_OLED_HZ:       return (am_row_meta_t){ "OLED REFRESH", AM_RK_CHOICE, 0 };
     case R_ANTENNA:       return (am_row_meta_t){ "ANTENNA", AM_RK_CHOICE, 0 };
     case R_GAIN:          return (am_row_meta_t){ "RX GAIN", AM_RK_CHOICE, 0 };
     case R_STANDARD:      return (am_row_meta_t){ "TV STANDARD", AM_RK_CHOICE, 0 };
@@ -1137,6 +1157,7 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
 {
     static const char *const vmode[3] = { "QUALITY CLR", "FAST B/W", "RAW CLR" };
     static const char *const asp[3]   = { "4:3", "16:9", "ZOOM" };
+    static const char *const ohz[3]   = { "60HZ ECO", "100HZ LOW-LAT", "100HZ GENLOCK" };
     static const char *const ant[5]   = { "AUTO 4CH", "ANT2", "ANT3", "RX0", "RX1" };
     static const char *const stdn[3]  = { "AUTO", "NTSC", "PAL" };
 
@@ -1147,6 +1168,7 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_CHANNEL:       snprintf(buf, n, "CH %d (%dM)", s->channel + 1, s->freq_mhz); return;
     case R_VIDEO_MODE:    snprintf(buf, n, "%s", vmode[am_clampi(s->video_mode, 0, 2)]); return;
     case R_ASPECT:        snprintf(buf, n, "%s", asp[am_clampi(s->aspect, 0, 2)]); return;
+    case R_OLED_HZ:       snprintf(buf, n, "%s", ohz[am_clampi(s->oled_hz_mode, 0, 2)]); return;
     case R_ANTENNA:       snprintf(buf, n, "%s", ant[am_clampi(s->antenna, 0, 4)]); return;
     case R_GAIN:
         if (s->gain == 0) snprintf(buf, n, "AUTO");
@@ -1211,6 +1233,7 @@ static int am_pick_count(int row_id, int theme_count)
     case R_CHANNEL:    return 8;
     case R_VIDEO_MODE: return 3;
     case R_ASPECT:     return 3;
+    case R_OLED_HZ:    return 3;
     case R_ANTENNA:    return 5;
     case R_GAIN:       return 11; /* AUTO, 1..10 */
     case R_STANDARD:   return 3;
@@ -1233,6 +1256,7 @@ static int am_pick_current(int row_id, const am_settings_t *s)
     case R_CHANNEL:    return am_clampi(s->channel, 0, 7);
     case R_VIDEO_MODE: return am_clampi(s->video_mode, 0, 2);
     case R_ASPECT:     return am_clampi(s->aspect, 0, 2);
+    case R_OLED_HZ:    return am_clampi(s->oled_hz_mode, 0, 2);
     case R_ANTENNA:    return am_clampi(s->antenna, 0, 4);
     case R_GAIN:       return am_clampi(s->gain, 0, 10);
     case R_STANDARD:   return am_clampi(s->standard, 0, 2);
@@ -1281,6 +1305,15 @@ static void am_pick_label(int row_id, int idx, const am_settings_t *s,
     case R_ASPECT: {
         static const char *const a[3] = { "4:3  NATIVE", "16:9 STRETCH", "ZOOM CROP" };
         snprintf(buf, n, "%s", a[am_clampi(idx, 0, 2)]);
+        return;
+    }
+    case R_OLED_HZ: {
+        static const char *const o[3] = {
+            "60HZ ECO (LOW PWR)",
+            "100HZ (LOW LATENCY)",
+            "100HZ GENLOCK (FAST)"
+        };
+        snprintf(buf, n, "%s", o[am_clampi(idx, 0, 2)]);
         return;
     }
     case R_ANTENNA: {
@@ -1880,6 +1913,13 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
         ui->dirty = 1; ui->backend_dirty = 1;
         am_toast(ui, idx == 1 ? "ASPECT 16:9" : (idx == 2 ? "ASPECT ZOOM" : "ASPECT 4:3"));
         return AM_RES_APPLY;
+    case R_OLED_HZ:
+        s->oled_hz_mode = am_clampi(idx, 0, 2);
+        ui->dirty = 1; ui->qol_dirty = 1;
+        am_toast(ui, s->oled_hz_mode == 0 ? "OLED: 60HZ ECO (LOW POWER)"
+                   : (s->oled_hz_mode == 1 ? "OLED: 100HZ LOW-LATENCY"
+                                           : "OLED: 100HZ VSYNC GENLOCK"));
+        return AM_RES_APPLY;
     case R_ANTENNA:
         s->antenna = idx;
         ui->dirty = 1; ui->backend_dirty = 1;
@@ -2377,6 +2417,25 @@ static int g_pre_push_registered;
 static int (*g_repush)(void);
 static int (*g_sound_tick)(int);
 static int (*g_sound_preview)(int, int, int);
+static void (*g_oled_reload)(void);
+
+static void am_detect_oled_100hz(void)
+{
+    int (*has_fn)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_has_100hz");
+    if (has_fn) {
+        g_has_oled_100hz = has_fn() ? 1 : 0;
+        return;
+    }
+#ifdef __ANDROID__
+    char dev[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("ro.product.device", dev) > 0 &&
+        strcmp(dev, "e3t_zv902") == 0) {
+        g_has_oled_100hz = 1;
+        return;
+    }
+#endif
+    g_has_oled_100hz = 0;
+}
 static long g_last_render, g_last_repush, g_last_scan, g_last_theme, g_last_status;
 static am_rect_t g_panel;
 static int g_panel_valid;
@@ -2471,6 +2530,16 @@ static void am_sync_qol_files(void)
         snprintf(iline, sizeof iline, "idle=%s/%s", AM_BG_DIR, g_set.idle_bg);
     snprintf(bgbuf, sizeof bgbuf, "%s\n%s\n", hline, iline);
     am_write_atomic(AM_BG_CONF, bgbuf);
+
+    /* 5. G3-only OLED refresh / VSync Genlock setting -> mod_display_hook.so */
+    if (g_has_oled_100hz) {
+        char obuf[32];
+        snprintf(obuf, sizeof obuf, "mode=%d\n", am_clampi(g_set.oled_hz_mode, 0, 2));
+        am_write_atomic(AM_OLED_HZ_FILE, obuf);
+        if (!g_oled_reload)
+            g_oled_reload = (void (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_reload_oled_mode");
+        if (g_oled_reload) g_oled_reload();
+    }
 }
 
 static void am_append_cmd(const char *fmt, ...)
@@ -2853,9 +2922,11 @@ static int am_register_pre_push(void)
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     g_sound_tick = (int (*)(int))dlsym(RTLD_DEFAULT, "odji_sounds_menu_tick");
     g_sound_preview = (int (*)(int, int, int))dlsym(RTLD_DEFAULT, "odji_sounds_preview");
+    g_oled_reload = (void (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_reload_oled_mode");
+    am_detect_oled_100hz();
     g_pre_push_registered = 1;
-    am_log("pre-push hook registered (sound_tick=%p preview=%p)",
-           (void *)g_sound_tick, (void *)g_sound_preview);
+    am_log("pre-push hook registered (sound_tick=%p preview=%p oled_100hz=%d)",
+           (void *)g_sound_tick, (void *)g_sound_preview, g_has_oled_100hz);
     return 0;
 }
 
@@ -3082,10 +3153,11 @@ static int am_start(void)
     if (am_scan_backgrounds()) migrate_conf = 1;
     am_load_theme(g_set.theme_idx);
     if (migrate_conf) am_write_conf();
+    am_detect_oled_100hz();
     am_sync_qol_files();
     g_nsurf = am_scan_maps();
-    am_log("init: AnalG3N v" AM_VERSION " themes=%d bgs=%d surfs=%d",
-           g_theme_count, g_bg_count, g_nsurf);
+    am_log("init: AnalG3N v" AM_VERSION " themes=%d bgs=%d surfs=%d oled_100hz=%d",
+           g_theme_count, g_bg_count, g_nsurf, g_has_oled_100hz);
     am_register_pre_push();
     if (!g_sound_tick)
         g_sound_tick = (int (*)(int))dlsym(RTLD_DEFAULT, "odji_sounds_menu_tick");

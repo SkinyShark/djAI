@@ -93,7 +93,7 @@ typedef struct {
     uint64_t frame_ts_us;
     uint32_t dirty_y0;    /* dirty canvas start row [0..360) */
     uint32_t dirty_y1;    /* dirty canvas end row (0..360]; 0 -> full [0..360] */
-    uint32_t flags;       /* bit0 = 4:3 pillarboxed, bit1 = rolling half-field active */
+    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end */
     uint32_t reserved3;
     uint32_t pixels[2][SV_CANVAS_W * SV_CANVAS_H];
 } sv_shm_buf_t;
@@ -526,6 +526,7 @@ static int g_nsurf = 0;
 static int (*g_repush)(void) = NULL;
 static int (*g_push_sync)(void (*)(void *), void *) = NULL;
 static void (*g_set_sdr_pre_push)(void (*)(void)) = NULL;
+static void (*g_notify_analog_present)(uint64_t, int, int, int) = NULL;
 static unsigned long (*g_menu_ver)(void) = NULL;
 static int (*g_menu_composite)(uint32_t *fb, int stride) = NULL;
 static int (*g_menu_composite_rect)(uint32_t *fb, int stride, int *rx, int *ry, int *rw, int *rh) = NULL;
@@ -853,12 +854,13 @@ static int sv_read_canvas(uint32_t last_seq, int *seq_changed);
 /* Zero-copy lock-free mmap() reader for /tmp/odji-sdr-shm.bin (10 ns atomic load, 0 I/O!) */
 static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
                                      uint64_t *out_ts_us, int *out_dy0, int *out_dy1,
-                                     int *seq_changed)
+                                     uint32_t *out_flags, int *seq_changed)
 {
     if (seq_changed) *seq_changed = 0;
     if (out_ts_us) *out_ts_us = 0ULL;
     if (out_dy0) *out_dy0 = 0;
     if (out_dy1) *out_dy1 = (int)SV_CANVAS_H;
+    if (out_flags) *out_flags = 8u; /* full-frame default -> field_end=1 */
     long now = sv_now_ms();
 
     if (!g_shm) {
@@ -899,6 +901,7 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
         if (out_ts_us) *out_ts_us = g_shm->frame_ts_us;
         if (out_dy0) *out_dy0 = (int)dy0;
         if (out_dy1) *out_dy1 = (int)dy1;
+        if (out_flags) *out_flags = g_shm->flags;
         if (seq != last_seq && seq != 0u) {
             if (seq_changed) *seq_changed = 1;
         }
@@ -1210,9 +1213,11 @@ static void *sv_worker_main(void *arg)
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
     g_set_sdr_pre_push = (void (*)(void (*)(void)))dlsym(RTLD_DEFAULT, "odji_display_hook_set_sdr_pre_push");
+    g_notify_analog_present = (void (*)(uint64_t, int, int, int))dlsym(RTLD_DEFAULT, "odji_display_hook_notify_analog_present");
     if (g_set_sdr_pre_push) {
         g_set_sdr_pre_push(sv_pre_push);
-        sv_log("registered lock-free sdr pre-push hook (push_sync=%p)", (void *)g_push_sync);
+        sv_log("registered lock-free sdr pre-push hook (push_sync=%p genlock=%p)",
+               (void *)g_push_sync, (void *)g_notify_analog_present);
     }
     for (int b = 0; b < 2; b++) {
         if (posix_memalign((void **)&g_framebuf[b], 64, SV_FRAME_BYTES) != 0) g_framebuf[b] = NULL;
@@ -1276,6 +1281,7 @@ static void *sv_worker_main(void *arg)
                 __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
+                if (g_notify_analog_present) g_notify_analog_present(0ULL, 0, 0, 0);
                 sv_restore_video_bg();
                 video_active = 0;
                 last_seq = 0;
@@ -1319,6 +1325,7 @@ static void *sv_worker_main(void *arg)
                 __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
+                if (g_notify_analog_present) g_notify_analog_present(0ULL, 0, 0, 0);
                 sv_restore_video_bg();
                 video_active = 0;
                 last_seq = 0;
@@ -1334,10 +1341,11 @@ static void *sv_worker_main(void *arg)
         int seq_changed = 0;
         uint32_t cur_seq = 0;
         uint64_t frame_ts_us = 0ULL;
+        uint32_t shm_flags = 8u;
         int dirty_y0 = 0, dirty_y1 = (int)SV_CANVAS_H;
         const uint32_t *src_px = (g_nsurf > 0 && g_framebuf[0] && g_framebuf[1])
                                      ? sv_poll_video(last_seq, &cur_seq, &frame_ts_us,
-                                                     &dirty_y0, &dirty_y1, &seq_changed)
+                                                     &dirty_y0, &dirty_y1, &shm_flags, &seq_changed)
                                      : NULL;
         if (src_px) {
             if (!video_active) {
@@ -1445,6 +1453,12 @@ static void *sv_worker_main(void *arg)
                     t3 = sv_now_us();
                 }
                 long t4 = sv_now_us();
+                if (g_notify_analog_present) {
+                    g_notify_analog_present((uint64_t)t4,
+                                            (shm_flags & 4u) ? 1 : 0,
+                                            1,
+                                            (shm_flags & 8u) ? 1 : 0);
+                }
 
                 long tot = t4 - t0;
                 perf_sum_up_us += (t1 - t0);
@@ -1477,6 +1491,7 @@ static void *sv_worker_main(void *arg)
             __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
+            if (g_notify_analog_present) g_notify_analog_present(0ULL, 0, 0, 0);
             sv_restore_video_bg();
             sv_unmap_shm();
             video_active = 0;
@@ -1506,6 +1521,7 @@ static void *sv_worker_main(void *arg)
     __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_popup_ready, 0, __ATOMIC_RELEASE);
+    if (g_notify_analog_present) g_notify_analog_present(0ULL, 0, 0, 0);
     sv_par_shutdown();
     sv_unmap_shm();
     if (g_set_sdr_pre_push) g_set_sdr_pre_push(NULL);
@@ -1553,7 +1569,7 @@ static void sv_exit(void)
 
 static const odji_mod_t g_mod = {
     .name        = "sdr-view",
-    .version     = "0.2.0",
+    .version     = "0.3.0",
     .api_version = ODJI_MOD_API_VERSION,
     .init        = sv_init,
     .exit        = sv_exit,

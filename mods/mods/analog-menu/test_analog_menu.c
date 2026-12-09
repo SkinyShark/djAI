@@ -287,6 +287,7 @@ int main(int argc, char **argv)
     snprintf(s.theme, sizeof s.theme, "night-green");
     s.brightness = -20;
     s.aspect = 2;
+    s.oled_hz_mode = 0; /* 60HZ ECO */
     s.antenna = 2;
     s.gain = 7;
     s.dji_menu_beeps = 0;
@@ -306,7 +307,7 @@ int main(int argc, char **argv)
     CHECK(s2.standard == 2 && s2.video_mode == 1 &&
           s2.menu_side == 1 && s2.startup == 1, "settings enums");
     CHECK(!strcmp(s2.theme, "night-green") && s2.theme_idx == 5, "theme persist");
-    CHECK(s2.brightness == -20 && s2.aspect == 2 &&
+    CHECK(s2.brightness == -20 && s2.aspect == 2 && s2.oled_hz_mode == 0 &&
           s2.antenna == 2 && s2.gain == 7, "settings values");
     CHECK(s2.dji_menu_beeps == 0 && s2.dji_warnings == 0 &&
           s2.odji_menu_beeps == 1 && s2.sound_vol == 60 && s2.sound_pack == 3 &&
@@ -523,6 +524,40 @@ int main(int argc, char **argv)
     st.log_scanned = 1;
     rc = am_input(&ui, &s, &st, 28, 1500, g_theme_count); /* row 0: R_CLEAN_LOGS */
     CHECK(rc == AM_RES_CLEAN_LOGS, "OK on CLEAN INTERNAL LOGS queues cleanup");
+
+    /* ---- Capability-gated OLED REFRESH row: HIDDEN on N3, SHOWN & selectable on G3 ---- */
+    {
+        int cnt_n3 = 0, cnt_g3 = 0;
+        g_has_oled_100hz = 0; /* DJI Goggles N3 (60 Hz LCD) */
+        const int *rows_n3 = am_cat_rows(AM_CAT_ANALOG, &cnt_n3);
+        int has_row_n3 = 0;
+        for (int i = 0; i < cnt_n3; i++)
+            if (rows_n3[i] == R_OLED_HZ) has_row_n3 = 1;
+        CHECK(has_row_n3 == 0 && cnt_n3 == 12, "N3 hides OLED REFRESH row");
+
+        g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
+        const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
+        int oled_pos = -1;
+        for (int i = 0; i < cnt_g3; i++)
+            if (rows_g3[i] == R_OLED_HZ) oled_pos = i;
+        CHECK(oled_pos == 6 && cnt_g3 == 13, "G3 exposes OLED REFRESH row at index 6");
+
+        am_settings_defaults(&s);
+        CHECK(s.oled_hz_mode == 2, "G3 OLED refresh defaults to 100HZ GENLOCK (2)");
+        init_ui(&ui);
+        ui.cat = AM_CAT_ANALOG;
+        ui.depth = AM_DEPTH_SUB;
+        ui.sub_row[AM_CAT_ANALOG] = oled_pos;
+        CHECK(am_input(&ui, &s, &st, 28, 1550, g_theme_count) == AM_RES_NONE &&
+              ui.depth == AM_DEPTH_PICK && ui.pick_idx == 2, "OK opens OLED REFRESH picker");
+        /* Cycle DOWN (wraps 2 -> 0 = 60HZ ECO) and apply */
+        am_input(&ui, &s, &st, 103, 1550, g_theme_count);
+        CHECK(ui.pick_idx == 0, "picker cycles to 60HZ ECO");
+        rc = am_input(&ui, &s, &st, 28, 1550, g_theme_count);
+        CHECK(rc == AM_RES_APPLY && s.oled_hz_mode == 0 && ui.qol_dirty == 1 &&
+              strstr(ui.toast, "60HZ ECO") != NULL, "OLED REFRESH switches to 60HZ ECO");
+        g_has_oled_100hz = 0;
+    }
 
     /* ---- Armed interlock + Analog FPV switch ---- */
     init_ui(&ui);

@@ -158,10 +158,14 @@ int  fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t 
  *   - Top-to-bottom active-line render with true adjacent-line PAL delay comb
  * Returns 1 if locked field decoded, 0 if no valid CVBS lock (snow). */
 int  fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
-/* Streaming Rolling Half-Field Beam-Racing TBC decoder (AnalG3N v9.0):
- *   slice_idx == 0 (Top Half):    verifies/snaps broad V-sync at *io_vsync_rel, renders y=[0..half_h]
- *   slice_idx == 1 (Bottom Half): warms up PAL 2D comb/post-proc with 2-line overlap, renders [half_h..active_h)
+/* Streaming Rolling Multi-Strip Beam-Racing TBC decoder (AnalG3N v9.1, supports 2 or 4 strips/field):
+ *   strip_idx == 0 (Top Strip):   verifies/snaps broad V-sync at *io_vsync_rel, renders y=[0..strip_h]
+ *   strip_idx == 1..num_strips-2: 2-line top+bottom overlap for zero-seam PAL 2D comb & vertical post-proc
+ *   strip_idx == num_strips-1:    renders bottom strip [strip_y0..active_h) and increments frames_completed
  * Returns 1 on clean lock, 0 if a 6.000 ms DMA pause or sync dropout occurred (caller runs 1 full TBC re-lock). */
+int  fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
+                                 int strip_idx, int num_strips, double *io_vsync_rel);
+/* Backward-compatible 2-strip (half-field) wrapper calling fm_cvbs_decode_strip_tbc_i8(..., 2, ...). */
 int  fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  int slice_idx, double *io_vsync_rel);
 void fm_cvbs_begin_disjoint_field(fm_cvbs_demod_t *d, int start_line);
