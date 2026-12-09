@@ -297,6 +297,18 @@ int main(void)
         assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, -1, &tm, &per) == 1 && tm == DH_TIMING_100_SLOW);
         assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 1, +1, &tm, &per) == 0 && tm == DH_TIMING_100_NOM);
 
+        /* Verify dh_maps_find_ex extracts exact dmabuf inodes for single-surface matching */
+        const char *maps_ino =
+            "7cf22ba000-7cf2aa3000 rw-s 00000000 00:0a 250282 /dmabuf:\n"
+            "7cf2aa3000-7cf328c000 rw-s 00000000 00:0a 250281 /dmabuf:\n"
+            "7cef0f8000-7cef47c000 rw-s 00000000 00:0a 247733 /dmabuf:\n";
+        uintptr_t addrs_i[4] = {0};
+        unsigned long inos_i[4] = {0};
+        int ni = dh_maps_find_ex(maps_ino, addrs_i, inos_i, 4);
+        assert(ni == 2);
+        assert(addrs_i[0] == 0x7cf22ba000UL && inos_i[0] == 250282UL);
+        assert(addrs_i[1] == 0x7cf2aa3000UL && inos_i[1] == 250281UL);
+
         /* Genlock phase-error convergence & hysteresis:
          * VSync arriving 4.0 ms AFTER present (too late, err = +2400 us) -> must slew FAST (+1). */
         dh_genlock_t gl;
@@ -316,6 +328,22 @@ int main(void)
         dh_genlock_reset(&gl);
         int st3 = dh_genlock_step(&gl, 2000300ULL, 2000000ULL, 10000, 2000300ULL);
         assert(st3 == -1);
+
+        /* NTSC/PAL hysteresis: unlocked snow frames MUST NOT flip standard, and transient
+         * opposite-standard glitches (< 8 consecutive locked fields) MUST NOT flip OLED timing! */
+        odji_display_hook_notify_analog_present(0ULL, 0, 0, 0);
+        odji_display_hook_notify_analog_present(100000ULL, 1, 1, 1); /* locks NTSC immediately */
+        assert(g_analog_is_ntsc == 1);
+        for (int k = 0; k < 20; k++) {
+            odji_display_hook_notify_analog_present(110000ULL + (uint64_t)k * 10000ULL, 0, 1, 0); /* snow/mid-strip */
+        }
+        assert(g_analog_is_ntsc == 1);
+        for (int k = 0; k < 7; k++) {
+            odji_display_hook_notify_analog_present(400000ULL + (uint64_t)k * 20000ULL, 0, 1, 1); /* 7 PAL fields */
+        }
+        assert(g_analog_is_ntsc == 1);
+        odji_display_hook_notify_analog_present(600000ULL, 0, 1, 1); /* 8th PAL field -> flips cleanly */
+        assert(g_analog_is_ntsc == 0);
     }
 
     printf("test_display_hook: OK\n");

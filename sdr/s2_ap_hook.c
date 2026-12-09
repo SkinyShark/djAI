@@ -243,6 +243,18 @@ static uint32_t g_n_dmastill;
 static uint32_t g_n_lap;
 static uint32_t g_n_ctlfix;     /* DIAG (cumulative): DUMP_CTL found changed by someone else inside a stream */
 static uint32_t g_ctl_seen;     /* DIAG: last foreign DUMP_CTL value */
+/* Antenna switch diversity (flag 32768): state survives stream boundaries */
+static uint32_t g_n_antsw;      /* chain switches (cumulative) */
+static uint32_t g_div_t_c;      /* DWT CYCCNT of the last switch */
+static uint32_t g_div_hold_c;   /* rest time after the last switch before the next one */
+static uint32_t g_div_ready;    /* rest time elapsed (latched: CYCCNT wraps every 6.9 s) */
+static uint32_t g_div_exam;     /* 1 = just switched, new chain not judged yet */
+static uint32_t g_div_prev;     /* chain index we came from */
+static uint32_t g_div_env[4];   /* last known envelope per chain RX0, RX1, ANT2, ANT3 (0 = unknown) */
+static uint32_t g_div_slow;     /* slow envelope average of the active chain, Q6 (0 = reseed) */
+static uint32_t g_div_scan_ms;  /* XTASK tick of the last periodic look at another chain */
+static uint32_t g_div_scan_int; /* periodic look interval in ms (backs off while the others are weak) */
+static uint32_t g_div_scan_idx; /* round robin position */
 /* Gap filler: measured ring bytes per 2^20 DWT cycles (EMA over streams, 0 = not yet measured) */
 static uint32_t g_rate_q20;
 static uint32_t g_n_fill;       /* DIAG (cumulative): gaps filled */
@@ -1532,7 +1544,18 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     else if (ant_sel == 2u) ant_mask = 0x01u; /* RX0  (RXDFE0, G3) */
     else if (ant_sel == 3u) ant_mask = 0x02u; /* RX1  (RXDFE1, G3) */
     else                    ant_mask = ant_sel & 0x0fu;
-    const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
+    uint32_t expected_ctl         = 1u | (1u << 8) | (ant_mask << 16);
+    /* Switch diversity over the four receive chains: only one chain fits the M7 budget (two enabled
+     * chains double the ring rate), so the hook watches the envelope of the active chain, looks at the
+     * others now and then and rewrites the chain mask. The DMA keeps running: the sample timeline is not
+     * broken, a switch costs one phase step. */
+    const int div_on   = ((flags & 32768u) && keep_dma_warm && popcount4(ant_mask) == 1u) ? 1 : 0;
+    const int div_test = (flags & 65536u) ? 1 : 0;   /* DIAG: next chain every 100 ms regardless of level */
+    /* Periodic looks at the other chains cost 4 ms on a possibly much weaker chain (a visible noise band),
+     * so they are optional. Without them a chain is only left when it fades or another is known better. */
+    const int div_scan = (flags & 131072u) ? 1 : 0;
+    if (div_on && ((g_warm_ctl ^ expected_ctl) & 0xfff0ffffu) == 0u && popcount4((g_warm_ctl >> 16) & 0x0fu) == 1u)
+        expected_ctl = g_warm_ctl;                   /* stay on the chain diversity chose */
     const uint32_t need_dma_bytes = decim2_bw ? (total_out_bytes * 16u) : (total_out_bytes * 8u);
 
     uint32_t rd_off      = 0u;
@@ -1957,6 +1980,69 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                                 use_async_tx ? &live_mean_abs : NULL);
         }
         st_pack += DWT_CYCCNT_REG - st_p0;
+        if (div_on && use_async_tx && !fill_n && live_mean_abs != 0u) {
+            const uint32_t dnow = DWT_CYCCNT_REG;
+            const uint32_t env  = live_mean_abs;
+            const uint32_t cmask = (expected_ctl >> 16) & 0x0fu;
+            const uint32_t cur  = (cmask & 0x0cu) ? ((cmask & 0x08u) ? 3u : 2u) : ((cmask & 0x02u) ? 1u : 0u);
+            uint32_t to = 4u;
+            if (!g_div_ready && dnow - g_div_t_c > g_div_hold_c) g_div_ready = 1u;
+            if (g_div_exam) {
+                if (dnow - g_div_t_c > 2496000u) {                 /* 4 ms: mask latched, envelope settled */
+                    const uint32_t was = g_div_env[g_div_prev & 3u];
+                    g_div_exam = 0u;
+                    g_div_env[cur] = env;
+                    if (!div_test && env * 8u < was * 7u) {
+                        to = g_div_prev & 3u;                      /* worse than what we left: go back */
+                        g_div_hold_c = 93600000u;                  /* 150 ms */
+                        if (env * 2u < was) {                      /* far worse: look less often (max 32 s) */
+                            if (g_div_scan_int < 32000u) g_div_scan_int <<= 1;
+                        } else {
+                            g_div_scan_int = 2000u;
+                        }
+                    } else {
+                        g_div_hold_c   = div_test ? 62400000u : 18720000u;   /* 100 ms / 30 ms */
+                        g_div_scan_int = 2000u;
+                    }
+                }
+            } else {
+                if (g_div_slow == 0u) g_div_slow = env << 6;
+                else g_div_slow += env - (g_div_slow >> 6);
+                g_div_env[cur] = env;
+                if (g_div_ready) {
+                    const uint32_t slow = g_div_slow >> 6;
+                    const uint32_t tick = XTASK_GET_TICK();
+                    uint32_t best = 4u, best_env = 0u, unk = 4u;
+                    for (uint32_t k = 0u; k < 4u; k++) {
+                        if (k == cur) continue;
+                        if (g_div_env[k] == 0u) { if (unk == 4u) unk = k; }
+                        else if (g_div_env[k] > best_env) { best_env = g_div_env[k]; best = k; }
+                    }
+                    if (g_div_scan_int == 0u) g_div_scan_int = 2000u;
+                    if (unk < 4u) {
+                        to = unk;                                               /* never seen: look once */
+                    } else if (best < 4u && env * 4u < best_env * 3u) {
+                        to = best;                                              /* another chain known better */
+                    } else if (env * 5u < slow * 3u && best < 4u && best_env > env) {
+                        to = best;                                              /* faded to < 60 % */
+                    } else if (div_test || (div_scan && tick - g_div_scan_ms > g_div_scan_int)) {
+                        g_div_scan_idx = (g_div_scan_idx + 1u) & 3u;            /* periodic look, round robin */
+                        if (g_div_scan_idx == cur) g_div_scan_idx = (g_div_scan_idx + 1u) & 3u;
+                        to = g_div_scan_idx;
+                        g_div_scan_ms = tick;
+                    }
+                    if (to < 4u) { g_div_prev = cur; g_div_exam = 1u; }
+                }
+            }
+            if (to < 4u) {
+                expected_ctl = (expected_ctl & 0xfff0ffffu) | ((1u << to) << 16);
+                REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
+                g_div_t_c   = dnow;
+                g_div_ready = 0u;
+                g_div_slow  = 0u;
+                g_n_antsw++;
+            }
+        }
         rd_off += take << 3;
         if (rd_off >= ring_len) rd_off -= ring_len;
         produced += n_out;
@@ -2015,8 +2101,13 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             if (meas > (rate_nom_q20 >> 1) && meas < (rate_nom_q20 << 1))
                 g_rate_q20 = g_rate_q20 ? (g_rate_q20 - (g_rate_q20 >> 3) + (meas >> 3)) : meas;
         }
-        g_stream_stats[24] = g_n_ctlfix;
-        g_stream_stats[25] = g_ctl_seen;
+        g_stream_stats[24] = (g_n_ctlfix & 0xffffu) | ((g_n_antsw & 0xfffu) << 16) |
+                             (((expected_ctl >> 16) & 0x0fu) << 28);
+        g_stream_stats[25] = div_on ? (((g_div_env[0] >> 3) > 255u ? 255u : (g_div_env[0] >> 3)) |
+                                       (((g_div_env[1] >> 3) > 255u ? 255u : (g_div_env[1] >> 3)) << 8) |
+                                       (((g_div_env[2] >> 3) > 255u ? 255u : (g_div_env[2] >> 3)) << 16) |
+                                       (((g_div_env[3] >> 3) > 255u ? 255u : (g_div_env[3] >> 3)) << 24))
+                                    : g_ctl_seen;
         g_stream_stats[26] = g_n_fill;
         g_stream_stats[27] = st_fill_max;
         g_stream_stats[28] = (st_miss_min == 0xffffffffu) ? 0u : st_miss_min;   /* raw (unsnapped) estimate */

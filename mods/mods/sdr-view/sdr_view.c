@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <errno.h>
 #include <dlfcn.h>
@@ -93,7 +94,7 @@ typedef struct {
     uint64_t frame_ts_us;
     uint32_t dirty_y0;    /* dirty canvas start row [0..360) */
     uint32_t dirty_y1;    /* dirty canvas end row (0..360]; 0 -> full [0..360] */
-    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end */
+    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end, bit4=left HUD, bit5=right HUD */
     uint32_t reserved3;
     uint32_t pixels[2][SV_CANVAS_W * SV_CANVAS_H];
 } sv_shm_buf_t;
@@ -421,7 +422,8 @@ static inline void sv_wc_copy_u32(uint32_t *__restrict__ dst,
 }
 
 /* Direct L1-row NEON 3x upscaler over source rows [y0..y1) straight into DMA-BUF surfaces.
- * Thread-safe across disjoint [y0..y1) slices for 3-core parallel blitting (~1.8 ms/half-field!). */
+ * Thread-safe across disjoint [y0..y1) slices for 3-core parallel blitting (~1.8 ms/half-field!).
+ * is_4_3 bitmask: bit0 = 4:3 pillarbox skip, bit1 = left 4:3 HUD [116..244), bit2 = right 4:3 HUD [116..244). */
 void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
                             int y0, int y1, int is_4_3, int full_clear_bars)
 {
@@ -429,11 +431,15 @@ void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
     if (y0 < 0) y0 = 0;
     if (y1 > (int)SV_CANVAS_H) y1 = (int)SV_CANVAS_H;
     uint32_t row_buf[SV_FRAME_W] __attribute__((aligned(64)));
+    int skip_bars = (is_4_3 & 1) && !full_clear_bars;
+    int left_hud  = (is_4_3 & 2) != 0;
+    int right_hud = (is_4_3 & 4) != 0;
 
     for (int y = y0; y < y1; y++) {
         const uint32_t *srow = src_px + (size_t)y * (size_t)SV_CANVAS_W;
-        int sx0 = (is_4_3 && !full_clear_bars && y >= 16) ? 80 : 0;
-        int sx1 = (is_4_3 && !full_clear_bars && y >= 16) ? 560 : (int)SV_CANVAS_W;
+        int in_hud_y = (y >= 116 && y < 244);
+        int sx0 = (skip_bars && y >= 16 && !(left_hud  && in_hud_y)) ? 80 : 0;
+        int sx1 = (skip_bars && y >= 16 && !(right_hud && in_hud_y)) ? 560 : (int)SV_CANVAS_W;
         uint32_t *out = row_buf + sx0 * 3;
         int x = sx0;
 #ifdef __ARM_NEON
@@ -527,6 +533,8 @@ static int (*g_repush)(void) = NULL;
 static int (*g_push_sync)(void (*)(void *), void *) = NULL;
 static void (*g_set_sdr_pre_push)(void (*)(void)) = NULL;
 static void (*g_notify_analog_present)(uint64_t, int, int, int) = NULL;
+static uint32_t *(*g_get_active_surf)(void) = NULL;
+static uint32_t *g_last_blit_surf = NULL;
 static unsigned long (*g_menu_ver)(void) = NULL;
 static int (*g_menu_composite)(uint32_t *fb, int stride) = NULL;
 static int (*g_menu_composite_rect)(uint32_t *fb, int stride, int *rx, int *ry, int *rw, int *rh) = NULL;
@@ -557,9 +565,11 @@ static long sv_now_us(void)
     return ts.tv_sec * 1000000L + ts.tv_nsec / 1000L;
 }
 
-/* ---- 3-Thread Persistent NEON Blit Pool (sv_worker + 2 helpers) ----
- * Slashes DMA-BUF write time from ~14.5 ms (1 core full frame) to ~1.8 ms (3 cores dirty half-field!)
- * with 0% idle CPU when sleeping on FUTEX_WAIT_PRIVATE. */
+/* ---- Adaptive 2/3-Thread Zero-Livelock NEON Blit Pool ----
+ * Uses 2 threads (sv_worker + 1 helper) on quarter-strips (<200 rows) so s2_sdr_daemon(2) +
+ * mod_sdr_view(2) fit cleanly inside E3T's 4 Cortex-A55 cores with ZERO oversubscription, and
+ * 3 threads on full-frame copies. Per-helper futex kicks + atomic completion futex eliminate
+ * spin-wait livelock completely under Linux CFS preemption! */
 #define SV_FUTEX_WAIT         0
 #define SV_FUTEX_WAIT_PRIVATE 128
 #define SV_FUTEX_WAKE_PRIVATE 129
@@ -569,8 +579,10 @@ static pthread_mutex_t  g_par_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t        g_par_thr[2];
 static volatile int     g_par_alive = 0;
 static volatile int     g_par_stop  = 0;
-static volatile uint32_t g_par_gen  = 0u;
-static volatile uint32_t g_par_done[2] = { 0u, 0u };
+static volatile uint32_t g_par_kick[2] = { 0u, 0u };
+static volatile uint32_t g_par_active  = 1u;
+static volatile uint32_t g_par_rem     = 0u;
+static volatile uint32_t g_par_waiter  = 0u;
 static int              g_par_y0 = 0, g_par_y1 = 0;
 static sv_par_fn_t      g_par_fn = NULL;
 static void            *g_par_ctx = NULL;
@@ -578,22 +590,23 @@ static void            *g_par_ctx = NULL;
 static void *sv_par_helper(void *arg)
 {
     int id = (int)(intptr_t)arg;
+    setpriority(PRIO_PROCESS, 0, -10); /* match demod priority (-10), stay below USB3 (-16) */
     uint32_t seen = 0u;
     for (;;) {
-        uint32_t g = __atomic_load_n(&g_par_gen, __ATOMIC_ACQUIRE);
+        uint32_t g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
         if (g == seen) {
             if (__atomic_load_n(&g_par_stop, __ATOMIC_ACQUIRE)) break;
             uint32_t spin = 0u;
-            while (g == seen && ++spin < 400u) {
+            while (g == seen && ++spin < 600u) {
 #if defined(__aarch64__)
                 __asm__ volatile("yield" ::: "memory");
 #endif
-                g = __atomic_load_n(&g_par_gen, __ATOMIC_ACQUIRE);
+                g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
             }
             if (g == seen) {
                 if (__atomic_load_n(&g_par_stop, __ATOMIC_ACQUIRE)) break;
 #ifdef SYS_futex
-                syscall(SYS_futex, (uint32_t *)&g_par_gen, SV_FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+                syscall(SYS_futex, (uint32_t *)&g_par_kick[id], SV_FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
 #else
                 usleep(200);
 #endif
@@ -604,12 +617,25 @@ static void *sv_par_helper(void *arg)
         if (__atomic_load_n(&g_par_stop, __ATOMIC_ACQUIRE)) break;
         int base = g_par_y0;
         int span = g_par_y1 - base;
+        uint32_t nhelp = g_par_active;
         sv_par_fn_t fn = g_par_fn;
         void *ctx = g_par_ctx;
-        int a = base + ((id == 0) ? (span / 3) : ((span * 2) / 3));
-        int b = base + ((id == 0) ? ((span * 2) / 3) : span);
+        int a, b;
+        if (nhelp <= 1u) {
+            a = base + span / 2;
+            b = base + span;
+        } else {
+            a = base + ((id == 0) ? (span / 3) : ((span * 2) / 3));
+            b = base + ((id == 0) ? ((span * 2) / 3) : span);
+        }
         if (fn && b > a) fn(a, b, ctx);
-        __atomic_store_n(&g_par_done[id], seen, __ATOMIC_RELEASE);
+        if (__atomic_sub_fetch(&g_par_rem, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            if (__atomic_load_n(&g_par_waiter, __ATOMIC_ACQUIRE) != 0u) {
+#ifdef SYS_futex
+                syscall(SYS_futex, (uint32_t *)&g_par_rem, SV_FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#endif
+            }
+        }
     }
     return NULL;
 }
@@ -617,18 +643,21 @@ static void *sv_par_helper(void *arg)
 static void sv_par_init(void)
 {
     g_par_stop = 0;
-    g_par_gen = 0u;
-    g_par_done[0] = g_par_done[1] = 0u;
+    g_par_kick[0] = g_par_kick[1] = 0u;
+    g_par_rem = 0u;
+    g_par_waiter = 0u;
     int ok0 = (pthread_create(&g_par_thr[0], NULL, sv_par_helper, (void *)(intptr_t)0) == 0);
     int ok1 = (pthread_create(&g_par_thr[1], NULL, sv_par_helper, (void *)(intptr_t)1) == 0);
     if (ok0 && ok1) {
         g_par_alive = 1;
     } else {
         __atomic_store_n(&g_par_stop, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_par_gen, 1u, __ATOMIC_RELEASE);
+        for (int i = 0; i < 2; i++) {
+            __atomic_store_n(&g_par_kick[i], 1u, __ATOMIC_RELEASE);
 #ifdef SYS_futex
-        syscall(SYS_futex, (uint32_t *)&g_par_gen, SV_FUTEX_WAKE_PRIVATE, 2, NULL, NULL, 0);
+            syscall(SYS_futex, (uint32_t *)&g_par_kick[i], SV_FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 #endif
+        }
         if (ok0) pthread_join(g_par_thr[0], NULL);
         if (ok1) pthread_join(g_par_thr[1], NULL);
         g_par_alive = 0;
@@ -639,11 +668,13 @@ static void sv_par_shutdown(void)
 {
     if (!g_par_alive) return;
     __atomic_store_n(&g_par_stop, 1, __ATOMIC_RELEASE);
-    uint32_t ng = __atomic_load_n(&g_par_gen, __ATOMIC_RELAXED) + 1u;
-    __atomic_store_n(&g_par_gen, ng, __ATOMIC_RELEASE);
+    for (int i = 0; i < 2; i++) {
+        uint32_t nk = __atomic_load_n(&g_par_kick[i], __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&g_par_kick[i], nk, __ATOMIC_RELEASE);
 #ifdef SYS_futex
-    syscall(SYS_futex, (uint32_t *)&g_par_gen, SV_FUTEX_WAKE_PRIVATE, 2, NULL, NULL, 0);
+        syscall(SYS_futex, (uint32_t *)&g_par_kick[i], SV_FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 #endif
+    }
     pthread_join(g_par_thr[0], NULL);
     pthread_join(g_par_thr[1], NULL);
     g_par_alive = 0;
@@ -651,25 +682,46 @@ static void sv_par_shutdown(void)
 
 static void sv_par_dispatch(int y0, int y1, sv_par_fn_t fn, void *ctx)
 {
-    if (!g_par_alive || (y1 - y0) < 24 || pthread_mutex_trylock(&g_par_mtx) != 0) {
+    int span = y1 - y0;
+    if (!g_par_alive || span < 24 || pthread_mutex_trylock(&g_par_mtx) != 0) {
         fn(y0, y1, ctx);
         return;
     }
-    g_par_y0  = y0;
-    g_par_y1  = y1;
-    g_par_fn  = fn;
-    g_par_ctx = ctx;
-    uint32_t ng = __atomic_load_n(&g_par_gen, __ATOMIC_RELAXED) + 1u;
-    __atomic_store_n(&g_par_gen, ng, __ATOMIC_RELEASE);
+    uint32_t nhelp = (span >= 200) ? 2u : 1u;
+    g_par_y0     = y0;
+    g_par_y1     = y1;
+    g_par_active = nhelp;
+    g_par_fn     = fn;
+    g_par_ctx    = ctx;
+    __atomic_store_n(&g_par_waiter, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_par_rem, nhelp, __ATOMIC_RELEASE);
+    for (uint32_t i = 0u; i < nhelp; i++) {
+        uint32_t nk = __atomic_load_n(&g_par_kick[i], __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&g_par_kick[i], nk, __ATOMIC_RELEASE);
 #ifdef SYS_futex
-    syscall(SYS_futex, (uint32_t *)&g_par_gen, SV_FUTEX_WAKE_PRIVATE, 2, NULL, NULL, 0);
+        syscall(SYS_futex, (uint32_t *)&g_par_kick[i], SV_FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 #endif
-    fn(y0, y0 + (y1 - y0) / 3, ctx);
-    while (__atomic_load_n(&g_par_done[0], __ATOMIC_ACQUIRE) != ng ||
-           __atomic_load_n(&g_par_done[1], __ATOMIC_ACQUIRE) != ng) {
+    }
+    fn(y0, y0 + ((nhelp <= 1u) ? (span / 2) : (span / 3)), ctx);
+    uint32_t spin = 0u;
+    while (__atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u) {
+        if (++spin < 600u) {
 #if defined(__aarch64__)
-        __asm__ volatile("yield" ::: "memory");
+            __asm__ volatile("yield" ::: "memory");
 #endif
+        } else {
+            __atomic_store_n(&g_par_waiter, 1u, __ATOMIC_RELEASE);
+            uint32_t rem = __atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE);
+            if (rem != 0u) {
+#ifdef SYS_futex
+                syscall(SYS_futex, (uint32_t *)&g_par_rem, SV_FUTEX_WAIT_PRIVATE, rem, NULL, NULL, 0);
+#else
+                sched_yield();
+#endif
+            }
+            __atomic_store_n(&g_par_waiter, 0u, __ATOMIC_RELAXED);
+            spin = 0u;
+        }
     }
     pthread_mutex_unlock(&g_par_mtx);
 }
@@ -691,12 +743,15 @@ static void sv_direct_par_slice(int y0, int y1, void *arg)
 /* Ultra-low-latency 3-core parallel direct L1-row NEON 3x upscaler straight into DMA-BUF surfaces!
  * Blits ONLY the dirty source band [dirty_y0..dirty_y1) (half-field = 50% fewer bytes -> ~1.8 ms!). */
 static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint32_t *src_px,
-                                         int dirty_y0, int dirty_y1, int *io_pillar_cleared)
+                                         int dirty_y0, int dirty_y1, uint32_t shm_flags,
+                                         int *io_pillar_cleared)
 {
-    int is_4_3 = (src_px[180u * SV_CANVAS_W + 0u]   == 0xff000000u &&
+    int is_4_3 = (shm_flags & 1u) ? 1 :
+                 (src_px[180u * SV_CANVAS_W + 0u]   == 0xff000000u &&
                   src_px[180u * SV_CANVAS_W + 79u]  == 0xff000000u &&
                   src_px[180u * SV_CANVAS_W + 560u] == 0xff000000u &&
                   src_px[180u * SV_CANVAS_W + 639u] == 0xff000000u);
+    int bar_mask = is_4_3 ? (1 | ((shm_flags & 16u) ? 2 : 0) | ((shm_flags & 32u) ? 4 : 0)) : 0;
     int full_clear_bars = (is_4_3 && !(*io_pillar_cleared));
     if (!is_4_3) *io_pillar_cleared = 0;
 
@@ -705,15 +760,32 @@ static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint
         y0 = 0;
         y1 = (int)SV_CANVAS_H;
     }
-    sv_direct_par_t ctx = { surfs, nsurf, src_px, is_4_3, full_clear_bars };
+    sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars };
     sv_par_dispatch(y0, y1, sv_direct_par_slice, &ctx);
     if (is_4_3 && y0 == 0 && y1 == (int)SV_CANVAS_H) *io_pillar_cleared = 1;
 }
 
+/* Validate the exact active scanout surface exported by mod_display_hook against our
+ * known 1920x1080 dmabuf table. Returns that single pointer when valid (2x faster DMA-BUF!),
+ * or NULL to fall back safely to updating all g_nsurf surfaces. */
+static uint32_t *sv_get_verified_active_surf(void)
+{
+    if (!g_get_active_surf) return NULL;
+    uint32_t *act = g_get_active_surf();
+    if (!act) return NULL;
+    for (int i = 0; i < g_nsurf; i++) {
+        if (g_surfs[i] == act) return act;
+    }
+    return NULL;
+}
+
 typedef struct {
     const uint32_t *src;
+    uint32_t **surfs;
+    int nsurf;
     int y0;
     int y1;
+    int used_single;
 } sv_copy_ctx_t;
 
 static void sv_copy_par_slice(int y0, int y1, void *arg)
@@ -721,15 +793,34 @@ static void sv_copy_par_slice(int y0, int y1, void *arg)
     const sv_copy_ctx_t *c = (const sv_copy_ctx_t *)arg;
     size_t off = (size_t)y0 * (size_t)SV_FRAME_W;
     size_t cnt = (size_t)(y1 - y0) * (size_t)SV_FRAME_W;
-    for (int i = 0; i < g_nsurf; i++) {
-        sv_wc_copy_u32(g_surfs[i] + off, c->src + off, cnt);
+    for (int i = 0; i < c->nsurf; i++) {
+        sv_wc_copy_u32(c->surfs[i] + off, c->src + off, cnt);
     }
 }
 
 static void sv_sync_copy_cb(void *arg)
 {
-    const sv_copy_ctx_t *c = (const sv_copy_ctx_t *)arg;
-    sv_par_dispatch(c->y0, c->y1, sv_copy_par_slice, (void *)c);
+    sv_copy_ctx_t *c = (sv_copy_ctx_t *)arg;
+    uint32_t *act = sv_get_verified_active_surf();
+    uint32_t *one[1];
+    int y0 = c->y0, y1 = c->y1;
+    if (act) {
+        if (act != g_last_blit_surf) {
+            y0 = 0;
+            y1 = SV_FRAME_H;
+            g_last_blit_surf = act;
+        }
+        one[0] = act;
+        c->surfs = one;
+        c->nsurf = 1;
+        c->used_single = 1;
+    } else {
+        c->surfs = g_surfs;
+        c->nsurf = g_nsurf;
+        c->used_single = 0;
+        g_last_blit_surf = NULL;
+    }
+    sv_par_dispatch(y0, y1, sv_copy_par_slice, (void *)c);
 }
 
 typedef struct {
@@ -748,13 +839,44 @@ typedef struct {
     const uint32_t *src_px;
     int dirty_y0;
     int dirty_y1;
+    int extra_y0;
+    int extra_y1;
+    uint32_t shm_flags;
     int *pillar_cleared;
+    int used_single;
+    long blit_end_us;
 } sv_direct_ctx_t;
 
 static void sv_sync_direct_cb(void *arg)
 {
-    const sv_direct_ctx_t *c = (const sv_direct_ctx_t *)arg;
-    sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->pillar_cleared);
+    sv_direct_ctx_t *c = (sv_direct_ctx_t *)arg;
+    uint32_t *act = sv_get_verified_active_surf();
+    if (act) {
+        int dy0 = c->dirty_y0, dy1 = c->dirty_y1;
+        int ey0 = c->extra_y0, ey1 = c->extra_y1;
+        if (act != g_last_blit_surf) {
+            /* Surface switched (or first frame): repaint full frame cleanly once */
+            dy0 = 0;
+            dy1 = (int)SV_CANVAS_H;
+            ey0 = ey1 = 0;
+            if (c->pillar_cleared) *c->pillar_cleared = 0;
+            g_last_blit_surf = act;
+        }
+        uint32_t *one[1] = { act };
+        c->used_single = 1;
+        if (ey1 > ey0) {
+            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, c->pillar_cleared);
+        }
+        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, c->pillar_cleared);
+    } else {
+        c->used_single = 0;
+        g_last_blit_surf = NULL;
+        if (c->extra_y1 > c->extra_y0) {
+            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->shm_flags, c->pillar_cleared);
+        }
+        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->shm_flags, c->pillar_cleared);
+    }
+    c->blit_end_us = sv_now_us();
 }
 
 static void sv_sync_popup_cb(void *arg)
@@ -779,15 +901,21 @@ static void sv_pre_push(void)
     int fb_has_menu = __atomic_load_n(&g_fb_has_menu, __ATOMIC_ACQUIRE);
     int direct_live = __atomic_load_n(&g_fb_direct_live, __ATOMIC_ACQUIRE);
 
+    uint32_t *act = sv_get_verified_active_surf();
+    uint32_t *one[1] = { act };
+    uint32_t **dst_surfs = act ? one : g_surfs;
+    int dst_nsurf = act ? 1 : g_nsurf;
+
     /* Case 1: Menu is open (or composited backbuffer is active) -> lock-free copy of
      * the latest complete, already-menu-composited front buffer (ZERO trylock failure!) */
     if (fb_valid && (fb_has_menu || !direct_live)) {
         int front = __atomic_load_n(&g_fb_front, __ATOMIC_ACQUIRE) & 1;
         const uint32_t *src = g_framebuf[front];
         if (src) {
-            for (int i = 0; i < g_nsurf; i++) {
-                memcpy(g_surfs[i], src, SV_FRAME_BYTES);
+            for (int i = 0; i < dst_nsurf; i++) {
+                sv_wc_copy_u32(dst_surfs[i], src, (size_t)SV_FRAME_W * (size_t)SV_FRAME_H);
             }
+            if (act) g_last_blit_surf = act;
             return;
         }
     }
@@ -797,7 +925,8 @@ static void sv_pre_push(void)
         (g_shm->mode == 1u || g_shm->mode == 2u)) {
         int dummy = 0;
         uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, &dummy);
+        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, g_shm->flags, &dummy);
+        if (act) g_last_blit_surf = act;
         return;
     }
 
@@ -1209,15 +1338,17 @@ static void sv_poll_buttons(int *fds, int nfds,
 static void *sv_worker_main(void *arg)
 {
     (void)arg;
+    setpriority(PRIO_PROCESS, 0, -10); /* equal to s2_sdr_daemon demod (-10), below USB3 (-16) */
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
     g_set_sdr_pre_push = (void (*)(void (*)(void)))dlsym(RTLD_DEFAULT, "odji_display_hook_set_sdr_pre_push");
     g_notify_analog_present = (void (*)(uint64_t, int, int, int))dlsym(RTLD_DEFAULT, "odji_display_hook_notify_analog_present");
+    g_get_active_surf = (uint32_t *(*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_get_active_surface");
     if (g_set_sdr_pre_push) {
         g_set_sdr_pre_push(sv_pre_push);
-        sv_log("registered lock-free sdr pre-push hook (push_sync=%p genlock=%p)",
-               (void *)g_push_sync, (void *)g_notify_analog_present);
+        sv_log("registered lock-free sdr pre-push hook (push_sync=%p genlock=%p act=%p)",
+               (void *)g_push_sync, (void *)g_notify_analog_present, (void *)g_get_active_surf);
     }
     for (int b = 0; b < 2; b++) {
         if (posix_memalign((void **)&g_framebuf[b], 64, SV_FRAME_BYTES) != 0) g_framebuf[b] = NULL;
@@ -1249,7 +1380,9 @@ static void *sv_worker_main(void *arg)
     long perf_max_tot_us = 0;
     long perf_win_start_us = sv_now_us();
     int prev_my0 = 0, prev_my1 = 0;
+    int prev_dy1 = 0;
     int pillar_cleared = 0;
+    uint32_t prev_layout_flags = 0xffffffffu;
     unsigned long last_stock_gen = 0;
 
     while (g_run) {
@@ -1357,7 +1490,10 @@ static void *sv_worker_main(void *arg)
                 dirty_y0 = 0;
                 dirty_y1 = (int)SV_CANVAS_H;
                 pillar_cleared = 0;
+                prev_layout_flags = 0xffffffffu;
+                g_last_blit_surf = NULL;
                 prev_my0 = prev_my1 = 0;
+                prev_dy1 = 0;
                 last_stock_gen = __atomic_load_n(&g_stock_push_gen, __ATOMIC_RELAXED);
                 perf_win_start_us = sv_now_us();
                 perf_frames = 0;
@@ -1366,30 +1502,60 @@ static void *sv_worker_main(void *arg)
             if (seq_changed || cur_menu_ver != last_menu_ver) {
                 if (perf_frames == 0UL) perf_win_start_us = sv_now_us();
                 int menu_just_toggled = ((cur_menu_ver != 0UL) != (last_menu_ver != 0UL));
-                int missed_seq = (last_seq != 0u && cur_seq > last_seq + 1u) ? 1 : 0;
+                uint32_t seq_gap = (last_seq != 0u && cur_seq > last_seq) ? (cur_seq - last_seq) : 1u;
                 last_seq = cur_seq;
                 last_menu_ver = cur_menu_ver;
 
                 long t0 = sv_now_us();
                 long t1 = t0, t2 = t0, t3 = t0;
+                int used_single = 0;
                 if (cur_menu_ver == 0UL && prev_my1 == 0 && seq_changed && !menu_just_toggled) {
-                    /* FAST PATH (live flying, no menu): 3-core direct L1-row NEON 3x dirty-band
-                     * straight into DMA-BUF under g_push_mtx (~1.8 ms/half-field!).
-                     * If a seq was skipped, force full [0..360] so neither half is ever stale. */
+                    /* FAST PATH (live flying, no menu): 2-core direct L1-row NEON 3x dirty-band
+                     * straight into single active DMA-BUF under g_push_mtx (~1.5 ms/quarter-strip!).
+                     * Anti-cascade catchup: if exactly 1 strip was skipped (seq_gap == 2), blit ONLY
+                     * the missed strip + current strip (~180 rows = ~3.0 ms < 5 ms strip!) instead of
+                     * forcing all 360 rows, preventing feedback cascades completely! */
                     __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_fb_direct_live, 1, __ATOMIC_RELEASE);
                     sv_direct_ctx_t dctx;
                     dctx.src_px = src_px;
-                    dctx.dirty_y0 = missed_seq ? 0 : dirty_y0;
-                    dctx.dirty_y1 = missed_seq ? (int)SV_CANVAS_H : dirty_y1;
+                    dctx.dirty_y0 = dirty_y0;
+                    dctx.dirty_y1 = dirty_y1;
+                    dctx.extra_y0 = 0;
+                    dctx.extra_y1 = 0;
+                    if (seq_gap == 2u) {
+                        if (prev_dy1 > 0 && prev_dy1 < dirty_y0) {
+                            dctx.dirty_y0 = prev_dy1; /* contiguous 2-strip catchup */
+                        } else if (prev_dy1 > 0 && prev_dy1 < (int)SV_CANVAS_H && dirty_y0 == 0) {
+                            dctx.extra_y0 = prev_dy1; /* wrapped tail strip [prev_dy1..360) + [0..90) */
+                            dctx.extra_y1 = (int)SV_CANVAS_H;
+                        } else {
+                            dctx.dirty_y0 = 0;
+                            dctx.dirty_y1 = (int)SV_CANVAS_H;
+                        }
+                    } else if (seq_gap > 2u) {
+                        dctx.dirty_y0 = 0;
+                        dctx.dirty_y1 = (int)SV_CANVAS_H;
+                    }
+                    uint32_t layout_flags = shm_flags & (1u | 16u | 32u);
+                    if (layout_flags != prev_layout_flags) {
+                        /* Aspect or 4:3 side HUD position changed -> clear old pillarboxes cleanly once */
+                        pillar_cleared = 0;
+                        prev_layout_flags = layout_flags;
+                    }
+                    dctx.shm_flags = shm_flags;
                     dctx.pillar_cleared = &pillar_cleared;
+                    dctx.used_single = 0;
+                    dctx.blit_end_us = t0;
                     if (g_push_sync) {
                         g_push_sync(sv_sync_direct_cb, &dctx);
                     } else {
                         sv_sync_direct_cb(&dctx);
                         if (g_repush) g_repush();
                     }
-                    t1 = t2 = t3 = sv_now_us();
+                    used_single = dctx.used_single;
+                    prev_dy1 = dirty_y1;
+                    t1 = t2 = t3 = (dctx.blit_end_us >= t0) ? dctx.blit_end_us : sv_now_us();
                 } else {
                     pillar_cleared = 0;
                     int front = __atomic_load_n(&g_fb_front, __ATOMIC_ACQUIRE) & 1;
@@ -1442,14 +1608,18 @@ static void *sv_worker_main(void *arg)
 
                     sv_copy_ctx_t cctx;
                     cctx.src = dst_fb;
+                    cctx.surfs = g_surfs;
+                    cctx.nsurf = g_nsurf;
                     cctx.y0 = copy_y0;
                     cctx.y1 = copy_y1;
+                    cctx.used_single = 0;
                     if (g_push_sync) {
                         g_push_sync(sv_sync_copy_cb, &cctx);
                     } else {
                         sv_sync_copy_cb(&cctx);
                         if (g_repush) g_repush();
                     }
+                    used_single = cctx.used_single;
                     t3 = sv_now_us();
                 }
                 long t4 = sv_now_us();
@@ -1474,9 +1644,9 @@ static void *sv_worker_main(void *arg)
                     long win_us = t4 - perf_win_start_us;
                     long fps_x10 = (win_us > 0) ? (1200000000L / win_us) : 0L;
                     long avg_lat = perf_lat_cnt ? (perf_sum_lat_us / perf_lat_cnt) : 0L;
-                    sv_log("perf (120f, %ld.%ldfps, shm->oled=%ldus, menu=%d, surfs=%d): up=%ldus menu=%ldus dma=%ldus repush=%ldus max=%ldus",
+                    sv_log("perf (120f, %ld.%ldfps, shm->oled=%ldus, menu=%d, surfs=%d, 1surf=%d): up=%ldus menu=%ldus dma=%ldus repush=%ldus max=%ldus",
                            fps_x10 / 10L, fps_x10 % 10L, avg_lat,
-                           cur_menu_ver != 0UL ? 1 : 0, g_nsurf,
+                           cur_menu_ver != 0UL ? 1 : 0, g_nsurf, used_single,
                            perf_sum_up_us / 120L, perf_sum_menu_us / 120L,
                            perf_sum_dma_us / 120L, perf_sum_repush_us / 120L,
                            perf_max_tot_us);

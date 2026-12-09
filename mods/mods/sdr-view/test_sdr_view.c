@@ -92,6 +92,15 @@ int main(int argc, char **argv)
     for (int k = 0; k < 4; k++)
         sv_blit_3x_direct_rows(surfs, 1, src, k * 90, (k + 1) * 90, 1, 0);
     assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+
+    /* 4:3 side Antenna HUD mask (bit1=LEFT, bit2=RIGHT on y=[116..244)) updates active sidebar only */
+    src[150 * SV_CANVAS_W + 20]  = 0xff28f29cu; /* left HUD pixel */
+    src[150 * SV_CANVAS_W + 600] = 0xff2ae8ffu; /* right HUD pixel */
+    sv_blit_3x_direct_rows(surfs, 1, src, 90, 180, 1 | 2, 0); /* LEFT HUD enabled */
+    assert(fb_band[(150 * 3) * SV_FRAME_W + (20 * 3)]  == 0xff28f29cu);
+    assert(fb_band[(150 * 3) * SV_FRAME_W + (600 * 3)] == 0xff000000u); /* right bar untouched */
+    sv_blit_3x_direct_rows(surfs, 1, src, 90, 180, 1 | 4, 0); /* RIGHT HUD enabled */
+    assert(fb_band[(150 * 3) * SV_FRAME_W + (600 * 3)] == 0xff2ae8ffu);
     free(fb_band);
 
     /* Popup parsing tests */
