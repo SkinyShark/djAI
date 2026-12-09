@@ -2701,21 +2701,28 @@ static void demod_worker_main(void)
     int    slice_locked      = 0;
     int    next_slice        = 0;
     double stream_vsync_abs  = 0.0;
+    double next_field_l      = 0.0;   /* lines from stream_vsync_abs to the next field's origin */
     u64    last_full_end     = 0ULL;
     u32    s_novsync_streak  = 0u;
     u32    s_perf_cnt        = 0u;
     u32    s_slice_ok_cnt    = 0u;
     u32    s_resync_cnt      = 0u;
     u32    s_rs_win = 0u, s_rs_lap = 0u, s_rs_behind = 0u, s_rs_dec = 0u; /* DIAG: strip resync reasons */
+    static u32 s_sf[10];        /* DIAG: strip decode failures by fm_cvbs strip_fail code */
     u64    s_sum_dec_us      = 0ULL;
     u64    s_sum_ren_us      = 0ULL;
     u64    s_sum_rf2shm_us   = 0ULL;
+    u64    relock_pos        = 0ULL;  /* != 0: fast V-relock searching from here (NTSC) */
+    u64    relock_limit      = 0ULL;
+    u64    relock_wait       = 0ULL;
+    u32    s_relock_ok = 0u, s_relock_fail = 0u;
 
     for (;;) {
         if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
             !__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&g_bb_paused, 1u, __ATOMIC_RELEASE);
             slice_locked = 0;
+            relock_pos = 0ULL;
             u32 wseq = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&g_bb_pause_req, __ATOMIC_ACQUIRE) ||
                 !__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
@@ -2742,6 +2749,7 @@ static void demod_worker_main(void)
             seen_epoch   = cur_epoch;
             last_vmode   = cur_vmode;
             slice_locked = 0;
+            relock_pos   = 0ULL;
             last_full_end = __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE);
             demod_ensure_config(cur_vmode, do_reset, cur_ant);
         } else {
@@ -2798,6 +2806,11 @@ static void demod_worker_main(void)
                 /* Ring lapped or fell behind -> jump straight to live edge (ZERO stale lag!) */
                 slice_locked = 0;
                 s_resync_cnt++;
+                if (!is_pal) {
+                    relock_pos   = wr_now - (u64)(24.0 * L);
+                    relock_limit = relock_pos + (u64)(330.0 * L);
+                    relock_wait  = 0ULL;
+                }
                 if (wr_now > win_start + (u64)(BB_RING_SZ - 32768u)) s_rs_lap++; else s_rs_behind++;
                 continue;
             }
@@ -2814,10 +2827,17 @@ static void demod_worker_main(void)
             u64 t_dec1 = now_us();
 
             if (!sl_ok) {
-                /* 6.000 ms Sparrow2 DMA pause or signal fade -> instant 1-field full TBC recovery! */
+                /* Sample gap (stream boundary) or signal fade: relock on the next field's V-sync (NTSC),
+                 * else 1-field full TBC recovery */
                 slice_locked = 0;
                 s_resync_cnt++;
                 s_rs_dec++;
+                if (!is_pal) {
+                    relock_pos   = win_start;
+                    relock_limit = win_start + (u64)(330.0 * L);
+                    relock_wait  = 0ULL;
+                }
+                if (g_demod.strip_fail >= 0 && g_demod.strip_fail < 10) s_sf[g_demod.strip_fail]++;
                 continue;
             }
 
@@ -2859,9 +2879,14 @@ static void demod_worker_main(void)
             render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
                                    hs, seq_now, 1, (const s8 *)g_slice_buf, win_len,
                                    next_slice, num_strips);
+            if (next_slice == 0) next_field_l = g_demod.tbc_field_lines;
             if (is_last_st) {
                 u32 fnum = ++g_pipe_frames;
-                stream_vsync_abs += (is_pal ? 312.5 : 262.5) * g_demod.tbc_L_exact;
+                /* NTSC field origins alternate 263 / 262 lines apart; a 262.5 step put every other
+                 * field's H-sync grid half a line off and forced a full-TBC recovery each time. */
+                if (next_field_l < 250.0) next_field_l = is_pal ? 312.5 : 262.5;
+                stream_vsync_abs += next_field_l * g_demod.tbc_L_exact;
+                next_field_l = (is_pal ? 625.0 : 525.0) - next_field_l;
                 next_slice = 0;
                 if (fnum == 1u || (fnum & 15u) == 0u) {
                     write_analog_status(1, dbm, fnum, (u32)((t_dec1 - g_pipe_t_start) / 1000000ULL));
@@ -2877,19 +2902,61 @@ static void demod_worker_main(void)
             }
             s_slice_ok_cnt++;
             if ((++s_perf_cnt & 255u) == 0u) {
-                char pb[180], *pp = pb;
+                char pb[224], *pp = pb;
                 pp = buf_str(pp, "[perf] mode=STRIP4 vm="); pp = buf_u64(pp, (u64)cur_vmode);
                 pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
                 pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, s_sum_dec_us / 256ULL);
                 pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, s_sum_ren_us / 256ULL);
                 pp = buf_str(pp, " rf2shm_us="); pp = buf_u64(pp, s_sum_rf2shm_us / 256ULL);
                 pp = buf_str(pp, " resync="); pp = buf_u64(pp, (u64)s_resync_cnt);
+                pp = buf_str(pp, " relock="); pp = buf_u64(pp, (u64)s_relock_ok);
+                pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_relock_fail);
                 pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_overruns, __ATOMIC_RELAXED));
                 *pp++ = '\n';
                 sys_write(1, pb, (size_t)(pp - pb));
                 s_sum_dec_us = s_sum_ren_us = s_sum_rf2shm_us = 0ULL;
             }
             last_full_end = win_end;
+            continue;
+        }
+
+        /* ---- FAST V-RELOCK (NTSC): after a failed or late strip, find the next field's V-sync in the
+         * incoming samples (cheap) and go on with its strip 0, instead of waiting for a fresh field and
+         * decoding it fully (10-19 ms), which cost 2-3 fields per failure. Gives up after ~1.25 fields. ---- */
+        if (!slice_locked && relock_pos != 0ULL && g_demod.tbc_L_exact > 200.0) {
+            const double L = g_demod.tbc_L_exact;
+            u64 ep0 = __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE);
+            if (relock_pos < ep0) relock_pos = ep0;
+            u64 target = relock_pos + (u64)(32.0 * L);
+            if (relock_wait > target) target = relock_wait;
+            if (!bb_wait_for_wr(target, seen_epoch)) {
+                relock_pos = 0ULL;
+                continue;
+            }
+            u64 wr_now  = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
+            u64 max_len = (u64)(300.0 * L);
+            if (wr_now - relock_pos > max_len) relock_pos = wr_now - max_len; /* never search stale data */
+            u32 rl_len = (u32)(wr_now - relock_pos);
+            bb_ring_copy_out(relock_pos, g_slice_buf, rl_len);
+            double rv = 0.0, rnl = 0.0;
+            u32 resume = 0u;
+            int rr = fm_cvbs_find_field_origin_i8(&g_demod, (const s8 *)g_slice_buf, rl_len, &rv, &rnl, &resume);
+            if (rr == 1) {
+                stream_vsync_abs = (double)relock_pos + rv;
+                next_field_l     = rnl;
+                next_slice       = 0;
+                slice_locked     = 1;
+                relock_pos       = 0ULL;
+                s_relock_ok++;
+                continue;
+            }
+            if (rr == 0 && wr_now < relock_limit) {
+                relock_pos += (u64)resume;
+                relock_wait = wr_now + (u64)(16.0 * L);       /* search again once new samples are in */
+            } else {
+                relock_pos = 0ULL;                             /* -> full-field TBC below */
+                s_relock_fail++;
+            }
             continue;
         }
 
@@ -2954,7 +3021,8 @@ static void demod_worker_main(void)
                 const int active_h   = is_pal ? 288 : 240;
                 const int strip_h    = active_h / num_strips;
                 const double L       = g_demod.tbc_L_exact;
-                const double f_step  = (is_pal ? 312.5 : 262.5) * L;
+                const double frame_l = is_pal ? 625.0 : 525.0;
+                double next_l        = (g_demod.tbc_field_lines > 250.0) ? g_demod.tbc_field_lines : frame_l * 0.5;
                 double v_abs         = (double)win_start + g_demod.tbc_vsync_off;
                 u64 cur_wr           = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
 
@@ -2971,14 +3039,18 @@ static void demod_worker_main(void)
                 }
                 if (picked >= 0) {
                     stream_vsync_abs = v_abs;
+                    next_field_l = next_l;
                     next_slice = picked;
                     slice_locked = 1;
                 } else {
-                    v_abs += f_step;
+                    v_abs += next_l * L;
+                    next_l = frame_l - next_l;
                     while (v_abs + (double)(first_act + strip_h + 5) * L < (double)cur_wr - 4.0 * L) {
-                        v_abs += f_step;
+                        v_abs += next_l * L;
+                        next_l = frame_l - next_l;
                     }
                     stream_vsync_abs = v_abs;
+                    next_field_l = next_l;
                     next_slice = 0;
                     slice_locked = 1;
                 }
@@ -3022,6 +3094,11 @@ static void demod_worker_main(void)
             pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_rs_lap);
             pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_rs_behind);
             pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_rs_dec);
+            pp = buf_str(pp, " sf3..9=");
+            for (int c = 3; c < 10; c++) {
+                if (c > 3) *pp++ = '/';
+                pp = buf_u64(pp, (u64)s_sf[c]);
+            }
             pp = buf_str(pp, " ok="); pp = buf_u64(pp, (u64)tbc_ok);
             pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_ovr_total, __ATOMIC_RELAXED));
             pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_ovr_streams, __ATOMIC_RELAXED));
