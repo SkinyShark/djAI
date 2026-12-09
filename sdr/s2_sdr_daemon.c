@@ -561,10 +561,23 @@ static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
     return 0;
 }
 
+/* ---- 20 MHz analog RX: bw=5 + M7 lag-2 FM discriminator + LK-SRAM DMA ring (hook flags 16|32) ----
+ * Analog VTX signals are ~18 MHz wide; the 10 MHz filter (bw=4) cuts the FM chroma sidebands. */
+#define FM_FLAG_WIDE_LAG2 16u
+#define FM_FLAG_RING_LK   32u
+#define PATH_RXBW10       ODJI_DIR "/rxbw10"  /* exists -> user chose 10 MHz */
+static volatile int g_rx_bw20 = 1;  /* user wish: 1 = 20 MHz (default), 0 = 10 MHz */
+static int g_bw20_on = 0;           /* hook is at bw=5 and the live RXDFE pair is known */
+static u32 g_bw20_base = 0u;        /* asel of the live pair: 0 = RXDFE2/3, 2 = RXDFE0/1 */
+static u32 g_bw20_fail = 0u;        /* consecutive bring-up failures; >= 3 -> stay at 10 MHz */
+
 static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
                   struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+    /* Any retune / bandwidth change may move L1C to the other RXDFE pair: re-detect before streaming */
+    if (cmd == CMD_TUNE_5G || cmd == CMD_RESTORE_DIGITAL || (cmd == CMD_SET_BW && a0 != 5u))
+        g_bw20_on = 0;
     if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) return -1;
     if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) return -1;
     if (rsp->magic != ODJI_MAGIC || rsp->cmd != cmd) return -1;
@@ -1054,6 +1067,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         p = buf_str(p, g_aspect_16_9 ? " 16:9 " : " 4:3 ");
         if (cvbs_ok) {
             p = buf_str(p, g_demod.detected_std == CVBS_STD_PAL ? "PAL " : "NTSC ");
+            p = buf_str(p, g_bw20_on ? "20M " : "10M ");
             if (g_demod.video_mode == CVBS_VMODE_FAST_BW) {
                 p = buf_str(p, "FAST ");
             } else if (g_demod.video_mode == CVBS_VMODE_QUALITY) {
@@ -1264,6 +1278,9 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "armed=0\n");
     p = buf_str(p, "signal_db="); p = buf_s64(p, signal_db);           p = buf_str(p, "\n");
+    p = buf_str(p, "rx_bw_mhz="); p = buf_u64(p, g_bw20_on ? 20u : 10u); p = buf_str(p, "\n");
+    p = buf_str(p, "rx_bw20_pair="); p = buf_u64(p, g_bw20_on ? (g_bw20_base == 0u ? 23u : 1u) : 0u);
+    p = buf_str(p, "\n");
     p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
@@ -1310,6 +1327,43 @@ static u64 g_last_good_us  = 0;
 static s32 g_ant_scores[4] = { -1000, -1000, -1000, -1000 };
 static volatile u32 g_ant_probe_rem = 4u; /* Sweep all 4 G3 RX chains on fresh lock */
 static volatile u32 g_ant_probe_idx = 0u;
+
+static int rxdfe_ticks(int fd, u32 out[4])
+{
+    struct odji_rsp rsp;
+    for (u32 c = 0u; c < 4u; c++) {
+        u32 v = 0u;
+        if (s2_cmd(fd, CMD_R32, 0x520410b8u + (c << 12), 1u, 0, 0, &rsp, &v, 4u, 1000) != 0) return -1;
+        out[c] = v;
+    }
+    return 0;
+}
+
+/* Switch the hook to bw=5 and find the RXDFE pair L1C clocks at 20 MHz. It alternates between
+ * RXDFE0/1 and RXDFE2/3 across bring-ups, and only the ticking pair delivers DMA data. */
+static int bw20_apply(int fd)
+{
+    struct odji_rsp rsp;
+    u32 rb = 0u;
+    if (s2_cmd(fd, CMD_SET_BW, 5u, 0, 0, 0, &rsp, &rb, 4u, 3000) != 0 || rsp.status != 0u) return -1;
+    for (u32 t = 0u; t < 20u; t++) {
+        u32 a[4], b[4];
+        sleep_ms(100);
+        if (rxdfe_ticks(fd, a) != 0) return -1;
+        sleep_ms(5);
+        if (rxdfe_ticks(fd, b) != 0) return -1;
+        int live01 = (a[0] != b[0]) && (a[1] != b[1]);
+        int live23 = (a[2] != b[2]) && (a[3] != b[3]);
+        if (live01 || live23) {
+            g_bw20_base = live23 ? 0u : 2u;
+            for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
+            g_ant_probe_idx = 0u;
+            g_bw20_on = 1;
+            return 0;
+        }
+    }
+    return -1;
+}
 static int g_last_std_applied = -1;
 
 static s32 process_raw_iq_field_i8(const s8 *iq8, u32 nbytes, u32 pk_iq, u32 ant_mode,
@@ -1838,6 +1892,11 @@ static void revert_to_stock_digital(int *fdp)
 static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
 {
     static char buf[2048];
+    {
+        s64 bf = sys_open(PATH_RXBW10, O_RDONLY, 0);
+        g_rx_bw20 = (bf >= 0) ? 0 : 1;
+        if (bf >= 0) sys_close((int)bf);
+    }
     s64 fd = sys_open(PATH_ANALOG_CONF, O_RDONLY, 0);
     if (fd < 0) return;
     s64 n = sys_read((int)fd, buf, sizeof(buf) - 1);
@@ -3066,6 +3125,7 @@ int c_main(int argc, char **argv)
                         *nl = 0;
                         if (starts_with(line, "set-mode analog")) {
                             /* Parse "set-mode analog [band X ch N freq FFFF] [nf 0xXXXX]" */
+                            g_bw20_fail = 0u;
                             int had_freq = 0;
                             const char *fp = line;
                             while (*fp && !starts_with(fp, "freq ")) fp++;
@@ -3254,6 +3314,12 @@ int c_main(int argc, char **argv)
                             }
                         } else if (starts_with(line, "set-standard ")) {
                             g_std_override = parse_dec(line + 13);
+                        } else if (starts_with(line, "set-rxbw ")) {
+                            s32 v = parse_dec(line + 9);
+                            g_rx_bw20 = (v == 10) ? 0 : 1;
+                            g_bw20_fail = 0u;
+                            if (g_rx_bw20) sys_unlink(PATH_RXBW10);
+                            else write_file_atomic(ODJI_DIR "/rxbw10.tmp", PATH_RXBW10, "10\n", 3);
                         } else if (starts_with(line, "set-vmode ")) {
                             const char *vv = line + 10;
                             if (starts_with(vv, "fast") || starts_with(vv, "bw")) g_video_mode = 1;
@@ -3318,6 +3384,20 @@ int c_main(int argc, char **argv)
                 asel = g_auto_ant_idx & 3u;
             }
             int cur_vmode = g_video_mode;
+            {
+                /* 20 MHz needs the full 15.36 MSPS colour path (not FAST B/W) */
+                int want20 = g_rx_bw20 && cur_vmode != 1 && g_bw20_fail < 3u;
+                if (want20 && !g_bw20_on) {
+                    if (bw20_apply(fd) == 0) { g_bw20_fail = 0u; pipe_pending_reset = 1; }
+                    else g_bw20_fail++;
+                } else if (!want20 && g_bw20_on) {
+                    struct odji_rsp brsp;
+                    u32 brb = 0u;
+                    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &brsp, &brb, 4u, 3000);
+                    pipe_pending_reset = 1;
+                }
+                if (g_bw20_on) asel = g_bw20_base + (asel & 1u);
+            }
             u32 probe_bytes = g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B;
             u32 epoch_bytes = g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B;
             u32 fm_flags = is_probe ? 0u : (4u | 8u); /* v9.0 8 KiB async TX ring + warm DMA! */
@@ -3326,6 +3406,7 @@ int c_main(int argc, char **argv)
                 epoch_bytes = g_locked_ntsc ? 262144u : 311296u; /* exact 8192 B multiple @ 7.68M */
                 fm_flags |= 2u;   /* Sparrow2 M7 4-tap anti-aliased 2:1 decimator @ 7.68 MSPS */
             }
+            if (g_bw20_on && cur_vmode != 1) fm_flags |= FM_FLAG_WIDE_LAG2 | FM_FLAG_RING_LK;
             if (worker_ok && is_probe) {
                 /* Isolated 4-chain antenna diversity probe (never pollutes live g_bb_ring!) */
                 bb_pause_worker();
