@@ -63,6 +63,8 @@
 #define SV_SHM_PATH     "/tmp/odji-sdr-shm.bin"
 #define SV_POPUP_PATH   "/tmp/odji-rf-popup.txt"
 #define SV_ANALOG_ON    SV_DIR "/analog-on"
+#define SV_PLAYING      SV_DIR "/playing"       /* daemon: a recorded clip is playing */
+#define SV_OPEN_GALLERY SV_DIR "/open-gallery"  /* analog-menu: open on the recordings gallery */
 #define SV_ANALOG_CMD   SV_DIR "/analog.cmd"
 #define SV_DISABLE_FLAG SV_DIR "/sdr-view-off"
 #define SV_LOG_PATH     SV_DIR "/sdr-view.log"
@@ -1302,8 +1304,20 @@ static void sv_poll_buttons(int *fds, int nfds,
                     if (!*back_trig && !*back_in_menu && cooled_down &&
                         held > 20L && held < 800L &&
                         video_active && !popup_active && !menu_open && !sv_file_exists(SV_ANALOG_ON)) {
-                        sv_append_cmd("set-mode digital");
-                        sv_log("short-press BACK in live analog view -> set-mode digital (revert RF)");
+                        if (sv_file_exists(SV_PLAYING)) {
+                            /* A recording is playing: stop it and reopen the analog menu on its
+                             * recordings gallery instead of leaving Analog mode. */
+                            int gf = open(SV_OPEN_GALLERY, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                            if (gf >= 0) close(gf);
+                            sv_append_cmd("play-stop");
+                            unlink(SV_PLAYING);
+                            gf = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                            if (gf >= 0) close(gf);
+                            sv_log("short-press BACK during clip playback -> stop, back to the recordings gallery");
+                        } else {
+                            sv_append_cmd("set-mode digital");
+                            sv_log("short-press BACK in live analog view -> set-mode digital (revert RF)");
+                        }
                     }
                     *back_down_ms = 0;
                     *back_trig = 0;

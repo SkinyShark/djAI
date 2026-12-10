@@ -59,6 +59,9 @@ static void preview(int argc, char **argv)
     int sub_row            = argc > 6 ? atoi(argv[6]) : 1;
     int side               = argc > 7 ? atoi(argv[7]) : 0;
     int mode               = argc > 8 ? atoi(argv[8]) : 1;
+    const char *thumb_dir  = argc > 9 ? argv[9] : NULL;   /* render the recordings gallery */
+    int clip_sel           = argc > 10 ? atoi(argv[10]) : 0;
+    int clip_n             = argc > 11 ? atoi(argv[11]) : 20;
 
     populate_mock_catalogs();
 
@@ -139,6 +142,13 @@ static void preview(int argc, char **argv)
         }
     }
 
+    if (thumb_dir) {
+        g_thumb_dir = thumb_dir;
+        g_play_clip_n = am_clampi(clip_n, 1, 256);
+        for (int i = 0; i < g_play_clip_n; i++) g_play_clips[i] = i + 1;
+        g_play_sel_idx = clip_sel;
+        am_open_clip_gallery(&ui);
+    }
     am_draw(fb, AM_FRAME_W, &t, &s, &st, &ui, NULL, 1000);
 
     FILE *o = fopen(out, "wb");
@@ -534,6 +544,41 @@ int main(int argc, char **argv)
     rc = am_input(&ui, &s, &st, 28, 1500, g_theme_count); /* row 0: R_CLEAN_LOGS */
     CHECK(rc == AM_RES_CLEAN_LOGS, "OK on CLEAN INTERNAL LOGS queues cleanup");
 
+    /* ---- Recordings gallery: 4x3 thumbnail grid, arrows move, OK plays, BACK returns ---- */
+    {
+        am_ui_t gu;
+        init_ui(&gu);
+        g_play_clip_n = 14;                      /* 2 pages: 12 + 2 */
+        for (int i = 0; i < g_play_clip_n; i++) g_play_clips[i] = 101 + i;
+        g_play_sel_idx = 0;
+        g_thumb_dir = "/nonexistent-odji-thumbs";
+        am_open_clip_gallery(&gu);
+        CHECK(gu.clip_panel == 1 && gu.clip_sel == 0, "gallery opens on the remembered clip");
+        CHECK(g_thumbs_missing == 12, "a page without preview files shows 12 placeholders");
+        am_input(&gu, &s, &st, 105, 1000, g_theme_count);
+        CHECK(gu.clip_sel == 1, "RIGHT moves one clip");
+        am_input(&gu, &s, &st, 103, 1000, g_theme_count);
+        CHECK(gu.clip_sel == 5, "DOWN moves one row");
+        am_input(&gu, &s, &st, 108, 1000, g_theme_count);
+        am_input(&gu, &s, &st, 108, 1000, g_theme_count);
+        CHECK(gu.clip_sel == 1, "UP stops at the first row");
+        am_input(&gu, &s, &st, 106, 1000, g_theme_count);
+        am_input(&gu, &s, &st, 106, 1000, g_theme_count);
+        CHECK(gu.clip_sel == 13, "LEFT wraps from the first to the last clip");
+        CHECK(g_thumbs[0].clip == 113 && g_thumbs[2].clip == 0, "second page holds the 2 remaining clips");
+        gu.clip_sel = 9;
+        am_input(&gu, &s, &st, 103, 1000, g_theme_count);
+        CHECK(gu.clip_sel == 13, "DOWN into a short last row lands on the last clip");
+        int grc = am_input(&gu, &s, &st, 28, 1000, g_theme_count);
+        CHECK(grc == AM_RES_APPLY_CLOSE && !strcmp(gu.action, "play 114") && gu.clip_panel == 0,
+              "OK plays the selected clip and closes the menu");
+        am_open_clip_gallery(&gu);
+        CHECK(gu.clip_sel == 13, "gallery reopens on the clip played last");
+        grc = am_input(&gu, &s, &st, 158, 1000, g_theme_count);
+        CHECK(grc == AM_RES_NONE && gu.clip_panel == 0, "BACK leaves the gallery, menu stays open");
+        g_thumb_dir = AM_DIR "/thumbs";
+    }
+
     /* ---- Capability-gated OLED REFRESH row: HIDDEN on N3, SHOWN & selectable on G3 ---- */
     {
         int cnt_n3 = 0, cnt_g3 = 0;
@@ -542,7 +587,7 @@ int main(int argc, char **argv)
         int has_row_n3 = 0;
         for (int i = 0; i < cnt_n3; i++)
             if (rows_n3[i] == R_OLED_HZ) has_row_n3 = 1;
-        CHECK(has_row_n3 == 0 && cnt_n3 == 15, "N3 hides OLED REFRESH row");
+        CHECK(has_row_n3 == 0 && cnt_n3 == 17, "N3 hides OLED REFRESH row");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
@@ -553,9 +598,9 @@ int main(int argc, char **argv)
             if (rows_g3[i] == R_TOP_BAR) bar_pos = i;
             if (rows_g3[i] == R_ANT_HUD) hud_pos = i;
         }
-        CHECK(deint_pos == 5, "DEINTERLACE row exposed at index 5");
-        CHECK(oled_pos == 7 && cnt_g3 == 16, "G3 exposes OLED REFRESH row at index 7");
-        CHECK(bar_pos == 9 && hud_pos == 10, "TOP INFO BAR and 4:3 ANTENNA HUD exposed after ANTENNA");
+        CHECK(deint_pos == 7, "DEINTERLACE row exposed at index 7");
+        CHECK(oled_pos == 9 && cnt_g3 == 18, "G3 exposes OLED REFRESH row at index 9");
+        CHECK(bar_pos == 11 && hud_pos == 12, "TOP INFO BAR and 4:3 ANTENNA HUD exposed after ANTENNA");
 
         /* Test TOP INFO BAR toggle and 4:3 ANTENNA HUD picker + conf persistence */
         am_settings_defaults(&s);
