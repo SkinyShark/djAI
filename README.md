@@ -77,7 +77,7 @@ AnalG3N already records your analog FPV to the SD card as MJPEG-in-AVI (`/sdcard
 - **24 KiB USB3 TX requests** and a reworked streaming **epoch** with strip slack.
 - **Fast vertical re-lock** and strip diagnostics for quicker recovery after a signal drop.
 
-> Everything in this fork is RAM-only and reversible exactly like upstream — reboot the goggles and you are back to 100% stock DJI.
+> Run this fork **RAM-only** and it is reversible exactly like upstream — reboot the goggles and you are back to 100% stock DJI. The permanent installer (Option A) writes to `/vendor`; undo it any time with `installer/uninstall.sh`.
 
 ---
 
@@ -122,7 +122,7 @@ This project stands entirely on the work of others. Please credit them, not this
 
 ## Quick Start
 
-> **Note:** `installer/payload/` holds this fork's build. Exactly these binaries have been run from RAM on a DJI Goggles 3 with firmware `01.00.1600`. The one-click permanent install (Option A) with this payload, and the Goggles N3 hook, have **not** been tested yet. Option B deploys binaries you built yourself (`sdr/build.sh`, `make -C mods`); `installer/build_payload.sh` rebuilds the payload.
+> **Note:** `installer/payload/` holds this fork's build (md5-identical to what runs on the device). These binaries have been run from RAM **and** permanently installed (Option A) on a DJI Goggles 3 on firmware `01.00.1600` — installed, power-cycled, and analog came back up on its own. **Do this at your own risk:** the Goggles 3 has **no recovery partition**, so keep a DJI Assistant 2 reflash path ready and check the stock backup the installer saves under `installer/backups/` before you flash. The Goggles N3 hook is still untested. Option B deploys binaries you built yourself (`sdr/build.sh`, `make -C mods`); `installer/build_payload.sh` rebuilds the payload.
 
 ### Option A — One-Click Permanent Install (DJI Goggles 3)
 
