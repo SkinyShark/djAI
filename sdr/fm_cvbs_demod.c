@@ -2775,10 +2775,27 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
         /* Reject unlocked or wildly DC-glitched lines (e.g. SPI edge / pause boundary) so we
          * NEVER overwrite crisp live video with a black horizontal bar! */
         if (!line_locked[m]) continue;
+        {
+            /* Interference burst (a few to a few hundred samples of FM clicks at full scale, several per
+             * field on this receiver): the click blanker only removes single samples, so the line would
+             * show as a dashed row. Keep the previous field's row instead. */
+            const int p0 = (int)(t0 + (double)m * L_exact);
+            const int p1 = p0 + (int)L_exact;
+            if (p0 >= 0 && p1 <= (int)count) {
+                int ext = 0;
+                for (int p = p0; p < p1; p++) {
+                    const int v = bb[p];
+                    ext += (v > 109) | (v < -109);
+                }
+                if (ext >= 3) continue;
+            }
+        }
         if (d->hole_e > d->hole_s) {
             /* no RF data here: keep the previous field's row */
             const double ls = t0 + (double)m * L_exact;
-            if (ls + 1.05 * L_exact > (double)d->hole_s && ls - 0.10 * L_exact < (double)d->hole_e) continue;
+            /* also drop the last line before the hole: the 2D comb reads the line below it, which is
+             * fill, so the subcarrier would stay in its luma as a dashed line */
+            if (ls + 2.05 * L_exact > (double)d->hole_s && ls - 0.10 * L_exact < (double)d->hole_e) continue;
         }
         float b_err = blank_avg[m] - frame_blank;
         if (b_err < 0.0f) b_err = -b_err;
