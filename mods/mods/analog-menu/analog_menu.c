@@ -73,7 +73,7 @@
 #define AM_BG_DIR       AM_DIR "/bg"
 #define AM_THEME_DIR    AM_DIR "/themes"
 #define AM_DEFAULT_THEME "dji-dark"
-#define AM_DEFAULT_BG   "analg3n_topo.jpg"
+#define AM_DEFAULT_BG   "djai_sharkskin.jpg"
 #define AM_VERSION      "9.1"
 
 /* Cascade geometry on 1920x1080 OLED */
