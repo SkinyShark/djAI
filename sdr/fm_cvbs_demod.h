@@ -133,6 +133,9 @@ typedef struct {
     double   tbc_L_exact;
     int      blit_yoff_q8;        /* blit: vertical source offset in 1/256 line (interlace: -/+ 1/4 line per field) */
     int      hole_s, hole_e;      /* strip decode: sample range without RF data (hole_e <= hole_s: none) */
+    double   tbc_pred_field_lines; /* strip 0, NTSC: field length the caller predicts (262/263) for a field
+                                    * whose V-sync a hole hides; 0 = no prediction, the strip fails instead */
+    int      strip_pred;          /* out: strip 0 took the predicted origin instead of measuring the V-sync */
     double   tbc_vsync_off;
     float    tbc_sync_thr;
     float    tbc_span;

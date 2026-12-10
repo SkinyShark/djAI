@@ -4101,7 +4101,19 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 
         const int32_t thr4 = (int32_t)(sync_thr * 4.0f);
         const int dstep = (fs < 10000000.0f) ? 8 : 16;
-        if (!is_pal) {
+        /* A DMA gap over the V-sync or the blanking lines after it: the origin cannot be measured, and
+         * a gap that cuts the broad pulses short would move it by up to a line. The caller's flywheel
+         * prediction is good to a few samples, so decode the lines outside the gap with it instead of
+         * dropping the whole strip (which held the old top band in a third of all fields). */
+        int vs_hidden = 0;
+        d->strip_pred = 0;
+        if (!is_pal && d->hole_e > d->hole_s && d->tbc_pred_field_lines > 250.0 &&
+            (double)d->hole_e > v_rel - 6.0 * L_exact && (double)d->hole_s < v_rel + 20.0 * L_exact)
+            vs_hidden = 1;
+        if (vs_hidden) {
+            d->tbc_field_lines = d->tbc_pred_field_lines;
+            d->strip_pred = 1;
+        } else if (!is_pal) {
             /* NTSC: find the first broad V-sync pulse on a half-line grid (a prediction that is half a line
              * off still lands on half-line boundaries), then tell field A from B by the H-sync phase in the
              * blanking lines after it. See tbc_ntsc_next_lines. */

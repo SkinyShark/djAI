@@ -2477,6 +2477,15 @@ static void bb_hole_record(u64 s, u64 e)
     __atomic_store_n(&g_bb_hole_n, n + 1u, __ATOMIC_RELEASE);
     g_bb_hole_total++;
 }
+/* DMA gaps of the receiver since the last perf line */
+static u32 perf_gaps(void)
+{
+    static u32 s_last;
+    const u32 n = __atomic_load_n(&g_bb_hole_n, __ATOMIC_ACQUIRE);
+    const u32 d = n - s_last;
+    s_last = n;
+    return d;
+}
 static void bb_ring_fill(u64 pos, u32 n, u8 v)
 {
     for (u32 k = 0u; k < n; k++) g_bb_ring[(u32)((pos + k) & (u64)BB_RING_MASK)] = v;
@@ -2849,6 +2858,7 @@ static void dec_nice_update(int locked)
  * change goes out with the next queued request, so the header after it still shows the old gain:
  * skip that one decision (settle) instead of stepping twice. */
 static u32 g_agc_settle;
+static volatile u32 g_hdr_pk;   /* mean |IQ| of the last stream header */
 static void agc_on_header(u32 cur_pk_iq)
 {
     if (g_rf_gain_mode != 0) return;
@@ -2910,7 +2920,8 @@ static int stream_read_one(int fd, u32 cmd, struct odji_rsp *rsp, u32 tmo, const
         g_bb_ovr_streams += 1u;
     }
     if (next) {
-        agc_on_header((rsp->status >> 16) & 0xffffu);
+        g_hdr_pk = (rsp->status >> 16) & 0xffffu;
+        agc_on_header(g_hdr_pk);
         struct odji_req nr = *next;
         nr.a2 = (nr.a2 & 0xffu) | ((g_rf_gain_mode == 0) ? (0x80000000u | ((u32)g_rf_gain_idx << 16)) : 0u);
         if (g_prereq_on && !g_usb_2k_framing && prereq_submit(fd, &nr) != 0) prereq_reset();
@@ -3139,6 +3150,7 @@ static void demod_worker_main(void)
     u32    s_resync_cnt      = 0u;
     u32    s_rs_win = 0u, s_rs_lap = 0u, s_rs_behind = 0u, s_rs_dec = 0u; /* DIAG: strip resync reasons */
     u32    s_s0_miss = 0u;                                                 /* fields in a row whose strip 0 found no V-sync */
+    u32    s_s0_pred = 0u, s_pred_cnt = 0u;                                /* strip 0 on the predicted origin: run length, total */
     u32    s_fw_run = 0u, s_fw_skip = 0u;                                  /* flywheel: run length, skips */
     static u32 s_sf[10];        /* DIAG: strip decode failures by fm_cvbs strip_fail code */
     u64    s_sum_dec_us      = 0ULL;
@@ -3299,9 +3311,19 @@ static void demod_worker_main(void)
                 }
             }
             double v_rel = stream_vsync_abs - (double)win_start;
+            /* strip 0 may run on the predicted origin when a gap hides the V-sync, but not for more
+             * than 6 fields in a row without a measurement */
+            g_demod.tbc_pred_field_lines = (next_slice == 0 && g_gapfill && !is_pal && s_s0_pred < 6u &&
+                                            next_field_l > 250.0) ? next_field_l : 0.0;
+            g_demod.strip_pred = 0;
             int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
                                                     next_slice, num_strips, &v_rel);
             g_demod.hole_s = 0; g_demod.hole_e = 0;   /* the full-field paths must not see a stale range */
+            const int sl_pred = (sl_ok && next_slice == 0 && g_demod.strip_pred) ? 1 : 0;
+            if (next_slice == 0) {
+                if (sl_pred) { s_s0_pred++; s_pred_cnt++; }
+                else if (sl_ok) s_s0_pred = 0u;
+            }
             u64 t_dec1 = now_us();
 
             /* A wrong field origin (false V-relock) fails strip 0 in every field while the other strips
@@ -3309,7 +3331,7 @@ static void demod_worker_main(void)
              * band, until the next stream seam (~0.5 s). Strips with a DMA gap do not count: the gap
              * may just hide the V-sync. */
             if (next_slice == 0) {
-                if (sl_ok) s_s0_miss = 0u;
+                if (sl_ok) { if (!sl_pred) s_s0_miss = 0u; }   /* a predicted strip proves nothing about the origin */
                 else if (!win_hole) s_s0_miss++;
             }
             if (!sl_ok && g_gapfill && !is_pal && s_fw_run < (u32)num_strips &&
@@ -3343,6 +3365,7 @@ static void demod_worker_main(void)
                  * else 1-field full TBC recovery */
                 slice_locked = 0;
                 s_s0_miss = 0u;
+                s_s0_pred = 0u;
                 s_resync_cnt++;
                 s_rs_dec++;
                 if (!is_pal) {
@@ -3460,6 +3483,10 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " sf4/8/9="); pp = buf_u64(pp, (u64)s_sf[4]);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_sf[8]);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)s_sf[9]);
+                pp = buf_str(pp, " pred="); pp = buf_u64(pp, (u64)s_pred_cnt);
+                pp = buf_str(pp, " gaps="); pp = buf_u64(pp, (u64)perf_gaps());
+                pp = buf_str(pp, " pk="); pp = buf_u64(pp, (u64)g_hdr_pk);
+                pp = buf_str(pp, " gi="); pp = buf_u64(pp, (u64)(u32)g_rf_gain_idx);
                 pp = buf_str(pp, " dec_max="); pp = buf_u64(pp, s_max_dec_us);
                 s_max_dec_us = 0ULL;
                 {   /* arrival jitter: longest gap inside a stream / at a stream boundary (us), gaps > 4 / > 8 ms */
@@ -3671,6 +3698,9 @@ static void demod_worker_main(void)
         if ((++s_perf_cnt & 63u) == 0u) {
             char pb[260], *pp = pb;
             pp = buf_str(pp, "[perf] mode=TBC vm="); pp = buf_u64(pp, (u64)cur_vmode);
+            pp = buf_str(pp, " gaps="); pp = buf_u64(pp, (u64)perf_gaps());
+            pp = buf_str(pp, " pk="); pp = buf_u64(pp, (u64)g_hdr_pk);
+            pp = buf_str(pp, " gi="); pp = buf_u64(pp, (u64)(u32)g_rf_gain_idx);
             pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
             pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, dec_us);
             pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, ren_us);
