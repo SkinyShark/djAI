@@ -44,6 +44,18 @@ A real-time **20 MHz-wide** analog receive path (`feat(hook/daemon): real-time 2
 
 Reworked on top of the v9.1 pipeline to hold a **constant 60 fps NTSC**, which the base did not do reliably on the maintainer's setup:
 
+**What delivers the ~60 fps — the measured setup**
+
+| | |
+|---|---|
+| Goggles | DJI Goggles 3, firmware `01.00.1600`, started from RAM |
+| Source | NTSC camera + 5.8 GHz analog VTX, strong signal (around `-30 dBm` on the OSD) |
+| Receive bandwidth | **10 MHz** — `adb shell 'echo "set-rxbw 10" >> /data/local/tmp/odji/analog.cmd'` (the setting is remembered) |
+| Picture settings | defaults: colour (QUALITY) mode, automatic gain, automatic antenna |
+| Result | the OSD reads **56–60 fps**; on a weak signal it drops to about 48–57 |
+
+The fork starts in **20 MHz** by default. That path is newer and has no frame-rate measurement yet, so switch to 10 MHz as shown above if you want the setup these numbers come from (`set-rxbw 20` switches back).
+
 - **Constant 60 fps** via **gap-fill + flywheel + a real-time decoder** path, so a brief RF dropout no longer stalls or tears the picture.
 - **~2.4× faster MJPEG DVR encoder** (bit-identical NEON) plus raised DVR / decoder / stream thread priorities.
 - **Live antenna switch diversity** — the v9.1 base only probed the four RX chains once on a fresh lock and picked one. This fork adds real **switch diversity during reception** in the hook and the daemon (`set-div`), **auto antenna select by signal level**, an on-screen **antenna HUD**, and a hideable top bar.
