@@ -17,6 +17,9 @@
  *       * Long-press BACK (>1.2 s): open/close ODJI Analog Source menu (analog-on)
  *       * Short-press BACK while watching live Analog video: cancel out & revert
  *         to stock DJI O4 digital RF ("set-mode digital" -> revert popup)
+ *       * Short-press BACK while a recording is playing: stop & reopen the gallery
+ *   - 5D stick controls while a recording is playing (SV_PLAYING present):
+ *       * OK (Center): pause / resume   * UP: previous clip   * DOWN: next clip
  *
  * License: MIT. Original code for OpenDJI.
  */
@@ -1285,23 +1288,40 @@ static void sv_poll_buttons(int *fds, int nfds,
             /* Short-press 5D Center (KEY_ENTER = 28) while watching unobstructed live
              * Analog video immediately opens the Analog Quick HUD (zero delay!). */
             if (ev.code == 28u && ev.value == 1) {
-                int cooled_down = (menu_closed_ms == 0L) || ((now - menu_closed_ms) >= 350L);
-                if (video_active && !popup_active && !menu_open && cooled_down &&
-                    !sv_file_exists(SV_ANALOG_ON)) {
-                    int fd = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-                    if (fd >= 0) close(fd);
-                    sv_log("5D OK press in live analog view -> opened analog-on");
+                if (sv_file_exists(SV_PLAYING)) {
+                    /* During clip playback the 5D Center toggles pause / resume. */
+                    sv_append_cmd("play-pause");
+                    sv_log("5D OK during clip playback -> play-pause");
+                } else {
+                    int cooled_down = (menu_closed_ms == 0L) || ((now - menu_closed_ms) >= 350L);
+                    if (video_active && !popup_active && !menu_open && cooled_down &&
+                        !sv_file_exists(SV_ANALOG_ON)) {
+                        int fd = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                        if (fd >= 0) close(fd);
+                        sv_log("5D OK press in live analog view -> opened analog-on");
+                    }
                 }
             }
             /* Verified on Goggles 3 hardware: physical 5D stick UP emits Linux code 108 */
             if (ev.code == 108u) {
                 if (ev.value == 1) {
-                    *up_down_ms = now;
-                    *up_trig = 0;
+                    if (sv_file_exists(SV_PLAYING)) {
+                        /* During playback, UP jumps to the previous clip (no menu-hold). */
+                        sv_append_cmd("play-prev");
+                        sv_log("5D UP during clip playback -> play-prev");
+                    } else {
+                        *up_down_ms = now;
+                        *up_trig = 0;
+                    }
                 } else if (ev.value == 0) {
                     *up_down_ms = 0;
                     *up_trig = 0;
                 }
+            }
+            /* During clip playback, physical 5D stick DOWN (code 103) jumps to the next clip. */
+            if (ev.code == 103u && ev.value == 1 && sv_file_exists(SV_PLAYING)) {
+                sv_append_cmd("play-next");
+                sv_log("5D DOWN during clip playback -> play-next");
             }
             /* Goggles 3 / N3 BACK button reports KEY_ESC (1) or KEY_BACK (158) */
             if (ev.code == 1u || ev.code == 158u) {
