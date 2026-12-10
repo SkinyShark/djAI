@@ -2890,9 +2890,11 @@ static void am_refresh_clips(void)
         }
         usleep(5000);
     }
+    /* Newest first: higher AnalG3N_NNNN numbers are more recent, so sort
+     * descending -> the latest recordings sit at the top of the gallery. */
     for (int a = 0; a < nn - 1; a++)
         for (int b = a + 1; b < nn; b++)
-            if (g_play_clips[b] < g_play_clips[a]) {
+            if (g_play_clips[b] > g_play_clips[a]) {
                 int t = g_play_clips[a]; g_play_clips[a] = g_play_clips[b]; g_play_clips[b] = t;
             }
     g_play_clip_n = nn;

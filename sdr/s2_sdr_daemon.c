@@ -1064,6 +1064,31 @@ static void px_text_buf(u32 *dst, u32 x, u32 y, const char *s, u32 col)
     }
 }
 
+/* On-screen transport bar drawn onto a decoded playback frame (640x360 ARGB8888):
+ * two visible buttons so clip playback has real controls, not hidden shortcuts.
+ * OK toggles play/pause, BACK stops and returns to the gallery. Switching clips
+ * is done from the gallery, not from inside a playing video. */
+static void play_draw_transport(u32 *buf)
+{
+    const u32 col_box = 0xff0b1420u;   /* dark button body   */
+    const u32 col_rim = 0xff2f4a62u;   /* button border      */
+    const u32 col_txt = 0xffffffffu;   /* white label        */
+    const u32 by = CANVAS_H - 28u, bh = 20u;
+    struct { u32 x, w; const char *s; } btn[2] = {
+        { 226u, 100u, "OK  PLAY/PAUSE" },
+        { 338u,  76u, "BACK  STOP"     },
+    };
+    for (int k = 0; k < 2; k++) {
+        u32 x = btn[k].x, w = btn[k].w;
+        px_fill_buf(buf, x, by, w, bh, col_box);
+        px_fill_buf(buf, x, by, w, 1u, col_rim);
+        px_fill_buf(buf, x, by + bh - 1u, w, 1u, col_rim);
+        px_fill_buf(buf, x, by, 1u, bh, col_rim);
+        px_fill_buf(buf, x + w - 1u, by, 1u, bh, col_rim);
+        px_text_buf(buf, x + 8u, by + 7u, btn[k].s, col_txt);
+    }
+}
+
 static void px_fill(u32 x, u32 y, u32 w, u32 h, u32 col)
 {
     px_fill_buf(g_canvas.pixels, x, y, w, h, col);
@@ -4290,6 +4315,7 @@ static void play_worker_main(void)
                     if (__atomic_load_n(&g_play_want, __ATOMIC_SEQ_CST)) {
                         u32 slot; u32 *buf = shm_acquire_draw_buf(&slot);
                         if (mjd_decode(g_play_jpg, sz, buf, CANVAS_W, CANVAS_H) == 0) {
+                            play_draw_transport(buf);
                             g_play_committing = 1;
                             shm_commit_draw_buf_band(slot, 1u, 0u, 0, 0u, 0u,
                                                      ++g_shm_seq_counter, 0u, CANVAS_H, 0u);
