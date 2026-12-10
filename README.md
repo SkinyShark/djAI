@@ -28,7 +28,7 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
 >
 > **Essentially all of the heavy lifting below is upstream work.** The internal 5.8 GHz analog VRX, the Sparrow2 Cortex-M7 hook and die research, the freestanding ARM64 SDR daemon, the beam-raced demod pipeline, the OLED genlock, the cascade UI, the USB screen mirror and the whole QoL suite were built by **`yi5`** (AnalG3N) on top of the root/DUML tooling and `odji-mods` loader architecture by **`LAP87`** (OpenDJI). Full credit to them — see [Credits & Attribution](#credits--attribution).
 >
-> djAI adds its own work **on top** of that base: a **20 MHz wide analog RX path**, a rework to hold a **constant 60 fps NTSC**, a faster DVR encoder, live antenna switch diversity, gain/AGC refinements, several demod & colour fixes, and an **in-goggles player** to watch your recordings with no PC. See [What's New in This Fork](#whats-new-in-this-fork).
+> djAI adds its own work **on top** of that base: a **20 MHz wide analog RX path**, a rework that holds **~60 fps NTSC on a good signal** (the OSD reads 56–60), a faster DVR encoder, live antenna switch diversity, gain/AGC refinements, several demod & colour fixes, and an **in-goggles player** to watch your recordings with no PC. See [What's New in This Fork](#whats-new-in-this-fork).
 
 ---
 
@@ -40,9 +40,9 @@ Built on top of **`yi5`'s AnalG3N v9.1**. The fork's focus is a **wider, smoothe
 
 A real-time **20 MHz-wide** analog receive path (`feat(hook/daemon): real-time 20 MHz analog RX by default`) using a **lag-2 FM demodulator** and a dedicated **LK-SRAM DMA ring** on the Sparrow2 Cortex-M7. It is the default receive mode of this fork. *(Added in this fork — not part of the v9.1 base.)* There is no frame-rate measurement for it yet: the clips and the ~60 fps figures below were taken at **10 MHz**. `set-rxbw 10` / `set-rxbw 20` (appended to `/data/local/tmp/odji/analog.cmd`) switches, and the choice is remembered.
 
-### 🎞️ Steady 60 fps NTSC, faster DVR & a cleaner picture
+### 🎞️ ~60 fps NTSC on a good signal, faster DVR & a cleaner picture
 
-Reworked on top of the v9.1 pipeline to hold a **constant 60 fps NTSC**, which the base did not do reliably on the maintainer's setup:
+Reworked on top of the v9.1 pipeline to hold **~60 fps NTSC on a good signal** (the OSD reads 56–60; a weak signal drops to about 48–57), which the base did not do reliably on the maintainer's setup:
 
 **What delivers the ~60 fps — the measured setup**
 
@@ -56,7 +56,7 @@ Reworked on top of the v9.1 pipeline to hold a **constant 60 fps NTSC**, which t
 
 The fork starts in **20 MHz** by default. That path is newer and has no frame-rate measurement yet, so switch to 10 MHz as shown above if you want the setup these numbers come from (`set-rxbw 20` switches back).
 
-- **Constant 60 fps** via **gap-fill + flywheel + a real-time decoder** path, so a brief RF dropout no longer stalls or tears the picture.
+- **~60 fps on a good signal** via **gap-fill + flywheel + a real-time decoder** path, so a brief RF dropout no longer stalls or tears the picture.
 - **~2.4× faster MJPEG DVR encoder** (bit-identical NEON) plus raised DVR / decoder / stream thread priorities.
 - **Live antenna switch diversity** — the v9.1 base only probed the four RX chains once on a fresh lock and picked one. This fork adds real **switch diversity during reception** in the hook and the daemon (`set-div`), **auto antenna select by signal level**, an on-screen **antenna HUD**, and a hideable top bar.
 - **18-step RX gain table + in-stream AGC** that holds the level higher on weak signals.
@@ -89,7 +89,7 @@ This project stands entirely on the work of others. Please credit them, not this
 |---|---|---|
 | **[OpenDJI](https://github.com/LAP87/OpenDJI)** | **[`LAP87`](https://github.com/LAP87/OpenDJI)** | Original Sparrow2 die research, DUML/root tooling, and the `odji-mods` `LD_PRELOAD` loader architecture. `Copyright (c) 2026 LAP87`, MIT. |
 | **[AnalG3N](https://codeberg.org/yi5/AnalG3N)** | **[`yi5`](https://codeberg.org/yi5/AnalG3N)** ([GitHub mirror](https://github.com/0x796935/AnalG3N)) | The internal 5.8 GHz analog VRX, SD-card DVR, v9.1 4-strip beam-raced pipeline, OLED VSync genlock, native cascade UI, USB screen mirror, and the full QoL suite. MIT at the forked v9.1 (upstream is now GPL-3.0-or-later). |
-| **djAI** (this fork) | `SkinyShark` | 20 MHz wide analog RX path; constant-60 fps NTSC rework (gap-fill + flywheel + RT decoder); ~2.4× faster MJPEG DVR encoder; live antenna switch diversity + auto-select + HUD; 18-step gain table + in-stream AGC; NTSC colour/parity/DC-tracker demod fixes; recordings to the real SD card; and the in-goggles MJPEG recordings player (decoder + playback engine + menu). |
+| **djAI** (this fork) | `SkinyShark` | 20 MHz wide analog RX path; ~60 fps (good-signal) NTSC rework (gap-fill + flywheel + RT decoder); ~2.4× faster MJPEG DVR encoder; live antenna switch diversity + auto-select + HUD; 18-step gain table + in-stream AGC; NTSC colour/parity/DC-tracker demod fixes; recordings to the real SD card; and the in-goggles MJPEG recordings player (decoder + playback engine + menu). |
 | **[stb_image](https://github.com/nothings/stb)** | Sean Barrett | The integer IDCT in the recordings decoder (`sdr/dvr_mjdec.h`) follows stb_image's (public domain / MIT). |
 
 "DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. This is an independent open-source project for personally owned hardware and is **not affiliated with or endorsed by DJI**.
