@@ -1713,10 +1713,10 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
      * of a separate CMD_SET_RX_GAIN keeps the stream request pipelined (no extra USB round trip at an
      * epoch boundary). The DMA ring keeps running meanwhile; only a real change touches the RFIC. */
     if (bw_code & 0x80000000u) {
-        uint32_t gi = (bw_code >> 16) & 0xffu;
-        if (gi <= 13u && g_gain_idx_applied != gi + 1u) {
+        uint32_t gi = (bw_code >> 16) & 0xffu;   /* table idx 0..13, or 0x80 | r25 */
+        if ((gi <= 13u || (gi & 0x80u)) && g_gain_idx_applied != gi + 1u) {
             uint32_t c0 = DWT_CYCCNT_REG;
-            (void)g3_set_rx_gain(gi, 0u, NULL);
+            (void)g3_set_rx_gain((gi & 0x80u) ? (0x80000000u | (0x7cu << 8) | (gi & 0x7fu)) : gi, 0u, NULL);
             g_gain_idx_applied = gi + 1u;
             g_gain_set_us = (DWT_CYCCNT_REG - c0) / 576u;
         }

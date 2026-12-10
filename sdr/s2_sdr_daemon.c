@@ -1649,19 +1649,44 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
 /* ---- Process raw auto-shifted int8 I/Q field 100% on E3T Cortex-A55 (ZERO M7 FM math!) ---- */
 static u32 g_nolock_streak = 0;
 static u32 g_poor_streak   = 0;
-static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX, 100..113=exact idx */
-static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
+/* RFIC RX gain steps (register r25, r21 stays 0x7c), lowest gain first. The hook's own 14-step table
+ * jumps from 0x08 to 0x0e (12..20 dB, measured on air); 0x09..0x0c fill that hole in 2..3.5 dB steps
+ * (0x0d is the same gain as 0x0c). The steps go to the hook as raw values (0x80 | r25).
+ * g_gain_db: attenuation against the stock search gain 0x16, measured below 0x0e, 2 dB per step above. */
+#define GAIN_N     18
+#define GAIN_STOCK 16
+static const u8 g_gain_r25[GAIN_N] = {
+    0x00u, 0x02u, 0x04u, 0x06u, 0x08u, 0x09u, 0x0au, 0x0bu, 0x0cu,
+    0x0eu, 0x0fu, 0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x16u, 0x17u
+};
+static const s8 g_gain_db[GAIN_N] = {
+    39, 36, 33, 30, 26, 24, 22, 20, 17,
+    14, 12, 10, 8, 6, 4, 2, 0, -2
+};
+static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX, 100..117=exact idx */
+static volatile s32 g_rf_gain_idx  = GAIN_STOCK; /* index into g_gain_r25 */
 static u32          g_agc_hi_streak  = 0u;
 static u32          g_agc_low_streak = 0u;
 
+static volatile int   g_bb_active;   /* (defined below) stream worker running: the gain goes out with its requests */
 static void apply_rf_gain_idx(int fd, s32 idx)
 {
     if (idx < 0) idx = 0;
-    if (idx > 13) idx = 13;
+    if (idx > GAIN_N - 1) idx = GAIN_N - 1;
+    if (__atomic_load_n(&g_bb_active, __ATOMIC_ACQUIRE)) {
+        /* A command between two pipelined stream requests gets its answer mixed into the stream
+         * data ("stream FAILED at hdrbad", no picture until the next mode switch). */
+        g_rf_gain_idx = idx;
+        char lbuf[80], *lp = lbuf;
+        lp = buf_str(lp, "[sdr] HW RFIC gain -> idx="); lp = buf_u64(lp, (u64)idx);
+        lp = buf_str(lp, " (in-stream, fixed)\n");
+        sys_write(1, lbuf, (size_t)(lp - lbuf));
+        return;
+    }
     if (fd >= 0) {
         struct odji_rsp rsp;
         u32 res[4] = {0};
-        if (s2_cmd(fd, CMD_SET_RX_GAIN, (u32)idx, 0u, 0u, 0u,
+        if (s2_cmd(fd, CMD_SET_RX_GAIN, 0x80000000u | (0x7cu << 8) | (u32)g_gain_r25[idx], 0u, 0u, 0u,
                    &rsp, res, sizeof(res), 1000) == 0) {
             g_rf_gain_idx = idx;
             char lbuf[128], *lp = lbuf;
@@ -2864,22 +2889,26 @@ static void agc_on_header(u32 cur_pk_iq)
     if (g_rf_gain_mode != 0) return;
     if (g_agc_settle) { g_agc_settle--; return; }
     s32 old_idx = g_rf_gain_idx, idx = old_idx;
-    u32 up_thr = (idx == 4) ? 85u : ((idx < 4) ? 115u : 175u);
-    u32 up_cnt = (idx == 4) ? 12u : 7u;
+    /* Hold mean |IQ| between 350 and 700. The receiver pauses its DMA for 6 ms at random while a
+     * signal is on air, and the more often the lower the gain setting: 20..40 pauses per second at
+     * the low steps against 3..6 just below clipping (which starts near 1000). The old window
+     * (85..680, across the 0x08 -> 0x0e hole) parked a weak signal at the bottom of it. */
+    u32 up_cnt = 7u;
     u32 hi_cnt = 2u;
     /* streak counts are per 2-field epoch: keep the same reaction time for longer epochs */
     if (g_epoch_mul > 1u) {
         up_cnt = (up_cnt + g_epoch_mul - 1u) / g_epoch_mul;
         hi_cnt = 1u;
     }
-    if (cur_pk_iq >= 950u && idx >= 7) {
+    if (cur_pk_iq >= 950u && idx >= 3) {
+        /* at or near clipping the reading no longer tells by how much: three steps (6..9 dB) */
         g_agc_hi_streak = 0u;
         g_agc_low_streak = 0u;
-        idx -= 2;
-    } else if (cur_pk_iq >= 680u && idx > 0) {
+        idx -= 3;
+    } else if (cur_pk_iq >= 700u && idx > 0) {
         g_agc_low_streak = 0u;
         if (++g_agc_hi_streak >= hi_cnt) { g_agc_hi_streak = 0u; idx -= 1; }
-    } else if (cur_pk_iq < up_thr && idx < 12) {
+    } else if (cur_pk_iq < 350u && idx < GAIN_STOCK) {
         g_agc_hi_streak = 0u;
         if (++g_agc_low_streak >= up_cnt) { g_agc_low_streak = 0u; idx += 1; }
     } else {
@@ -2888,7 +2917,7 @@ static void agc_on_header(u32 cur_pk_iq)
     }
     if (idx != old_idx) {
         if (idx < 0) idx = 0;
-        if (idx > 13) idx = 13;
+        if (idx > GAIN_N - 1) idx = GAIN_N - 1;
         g_rf_gain_idx = idx;
         g_agc_settle = 1u;
         char lbuf[80], *lp = lbuf;
@@ -2923,7 +2952,7 @@ static int stream_read_one(int fd, u32 cmd, struct odji_rsp *rsp, u32 tmo, const
         g_hdr_pk = (rsp->status >> 16) & 0xffffu;
         agc_on_header(g_hdr_pk);
         struct odji_req nr = *next;
-        nr.a2 = (nr.a2 & 0xffu) | ((g_rf_gain_mode == 0) ? (0x80000000u | ((u32)g_rf_gain_idx << 16)) : 0u);
+        nr.a2 = (nr.a2 & 0xffu) | (0x80000000u | ((0x80u | (u32)g_gain_r25[g_rf_gain_idx]) << 16));
         if (g_prereq_on && !g_usb_2k_framing && prereq_submit(fd, &nr) != 0) prereq_reset();
     }
     g_stream_fail_rc = 0; g_stream_fail_got = 0u;
@@ -2951,7 +2980,7 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
                                  struct odji_rsp *rsp, u32 tmo)
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
-    req.a2 = (a2 & 0xffu) | ((g_rf_gain_mode == 0) ? (0x80000000u | ((u32)g_rf_gain_idx << 16)) : 0u);
+    req.a2 = (a2 & 0xffu) | (0x80000000u | ((0x80u | (u32)g_gain_r25[g_rf_gain_idx]) << 16));
     if (g_prereq_stream && stream_req_same(&g_prereq, &req)) {
         g_prereq_stream = 0;              /* already on its way: just read it */
     } else {
@@ -3124,7 +3153,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 
 static s32 compute_rssi_dbm(u32 pk_iq)
 {
-    s32 gain_atten_db = (12 - g_rf_gain_idx) * 2;
+    s32 gain_atten_db = g_gain_db[g_rf_gain_idx];
     s32 dbm = -112 + approx_20log10(pk_iq * 6u + 1u) - 10 + gain_atten_db;
     if (dbm < -115) dbm = -115;
     if (dbm > -20)  dbm = -20;
@@ -4294,7 +4323,7 @@ int c_main(int argc, char **argv)
                             pipe_drain();
                             g_demod_inited = 0;
                             g_nf_override = 0u;
-                            g_rf_gain_idx = 12;
+                            g_rf_gain_idx = GAIN_STOCK;
                             g_agc_hi_streak = 0u;
                             g_agc_low_streak = 0u;
                             if (was_active) {
@@ -4306,8 +4335,8 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "search ")) {
                             if (ensure_analog_rf(&fd) == 0) {
                                 pipe_drain();
-                                if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
-                                    apply_rf_gain_idx(fd, 12); /* full sensitivity during band scan */
+                                if (g_rf_gain_mode == 0 && g_rf_gain_idx != GAIN_STOCK) {
+                                    apply_rf_gain_idx(fd, GAIN_STOCK); /* full sensitivity during band scan */
                                 }
                                 sys_unlink(PATH_ANALOG_ON);
                                 int do_all = starts_with(line + 7, "all");
@@ -4363,16 +4392,16 @@ int c_main(int argc, char **argv)
                                 apply_rf_gain_idx(fd, 4); /* r25=0x08 (-25 dB, ultra-clean!) */
                             } else if (starts_with(gv, "med")) {
                                 g_rf_gain_mode = 2;
-                                apply_rf_gain_idx(fd, 6); /* r25=0x0f (-10 dB, 1 m sweet spot!) */
+                                apply_rf_gain_idx(fd, 10); /* r25=0x0f (-10 dB, 1 m sweet spot!) */
                             } else if (starts_with(gv, "high")) {
                                 g_rf_gain_mode = 3;
-                                apply_rf_gain_idx(fd, 12); /* stock 0 dB */
+                                apply_rf_gain_idx(fd, GAIN_STOCK); /* stock 0 dB */
                             } else if (starts_with(gv, "max") || starts_with(gv, "boost")) {
                                 g_rf_gain_mode = 4;
-                                apply_rf_gain_idx(fd, 13); /* +4.9 dB boost */
+                                apply_rf_gain_idx(fd, GAIN_N - 1); /* +4.9 dB boost */
                             } else {
                                 s32 idx = parse_dec(gv);
-                                if (idx >= 0 && idx <= 13) {
+                                if (idx >= 0 && idx <= GAIN_N - 1) {
                                     g_rf_gain_mode = 100 + idx;
                                     apply_rf_gain_idx(fd, idx);
                                 }
