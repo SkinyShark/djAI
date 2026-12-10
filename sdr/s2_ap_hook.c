@@ -998,48 +998,276 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_loop4_lag2_asm(
     );
 }
 
-/* Shared 8-sample DC + envelope mean_abs update helper (compact -Os, runs once per chunk). */
-static __attribute__((noinline)) uint32_t fm_update_dc_pack(
-    const uint32_t *src, uint32_t stride,
-    int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+/* DCF-BEGIN */
+/* Complex DC (LO leakage) tracker by circle fit.
+ *
+ * The receiver's DC offset is not constant: the radio firmware re-programs its DC compensation at every
+ * 1 ms subframe (4 ms cycle), each time stepping the offset by up to a few hundred LSB, followed by
+ * ~0.2 ms of settling. A mean of the samples cannot follow that (an FM carrier's mean is not the DC
+ * unless the phase is spread evenly), and every residual acts as a carrier at the RX centre: a weave
+ * pattern in the picture all the time and a dashed line plus a wavy band after each step.
+ *
+ * An FM carrier is a circle around the DC point, so the centre is fitted instead. For two samples on the
+ * same circle 2*(z1 - z2).c = |z1|^2 - |z2|^2, which is linear in the centre c: probes every ~32
+ * samples of the chunk about to be demodulated feed the 2x2 normal equations (27 / 37 samples in turn,
+ * so that no carrier frequency puts all probes on one phase). Probes whose distance from the running
+ * DC is off the tracked radius are left out: the channel filter turns fast video edges into amplitude
+ * dips that would pull the fit. Several probes off, or the last ones of a chunk, mean the DC has
+ * stepped: the chunk is cut at the first probe that left the old circle, so the samples before it
+ * keep the old DC, and the chunk behind it starts with an ungated fit and a new radius. */
+#define DCF_BLOCK  10u   /* chords needed for a fit */
+#define DCF_JUMP   20    /* |dI| + |dQ| between a fit and the running DC that is taken over at once */
+#define DCF_STEPD  30    /* same, for an ungated fit to count as a step */
+#define DCF_HOT    6u    /* fits after a step that are taken over directly (settling) */
+#define DCF_TAKE   512u  /* chunk length: one fit per half line */
+/* Tracker state. It lives on the stream function's stack (zero-wait DTCM): as statics in the hook's
+ * RAM the ~50 loads and stores per chunk would cost more than the fit itself. */
+typedef struct {
+    int64_t  l[5];               /* chord sums: dx*dx, dx*dy, dy*dy, dx*dp, dy*dp */
+    int32_t  px, py, sx, sy;     /* last probe; sums of the probes in the fit */
+    uint32_t pp, have, n, nbad, carry, es, en, sp, ng;
+    uint32_t r2;                 /* tracked radius^2, 0 = unknown */
+    uint32_t hot, raw;           /* fits left that follow directly / chunks left with the gate open */
+} dcf_t;
+
+static void dcf_reset(dcf_t *st)
 {
-    int32_t dc_i = *io_dc_i_q10;
-    int32_t dc_q = *io_dc_q_q10;
-    if (stride > 0u) {
-        int32_t si = 0, sq = 0;
-        int32_t dci_cur = dc_i >> 10, dcq_cur = dc_q >> 10;
-        uint32_t es = 0u;
-        for (uint32_t j = 0u; j < 8u; j++) {
-            uint32_t w = src[j * stride];
-            int32_t vi = (int16_t)(w & 0xffffu);
-            int32_t vq = (int16_t)(w >> 16);
-            si += vi;
-            sq += vq;
-            int32_t di = vi - dci_cur; if (di < 0) di = -di;
-            int32_t dq = vq - dcq_cur; if (dq < 0) dq = -dq;
-            es += (uint32_t)(di + dq);
-        }
-        dc_i += ((si >> 3) << 6) - (dc_i >> 4);
-        dc_q += ((sq >> 3) << 6) - (dc_q >> 4);
-        *io_dc_i_q10 = dc_i;
-        *io_dc_q_q10 = dc_q;
-        if (io_mean_abs) {
-            uint32_t ma = es >> 4;
-            uint32_t cur = *io_mean_abs;
-            *io_mean_abs = cur ? ((cur * 7u + ma) >> 3) : ma;
-        }
-    }
-    return ((uint32_t)(uint16_t)(int16_t)(dc_i >> 10)) |
-           ((uint32_t)(uint16_t)(int16_t)(dc_q >> 10) << 16);
+    volatile uint32_t *z = (volatile uint32_t *)(void *)st;
+    for (uint32_t i = 0u; i < sizeof(*st) / 4u; i++) z[i] = 0u;
 }
 
-/* Direct AXI INCR8 burst SIMD FM-S8 packer with chunk-rate complex DC & envelope tracker. */
-static __attribute__((noinline)) void burst_pack_fm_i8_dc(
-    const uint32_t *src, uint32_t *dst32, uint32_t n_groups4,
-    uint32_t *io_prev_s, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+/* 64-bit helpers on 32-bit halves: no libgcc shift calls in the hook */
+static uint32_t dcf_bits(int64_t v)
 {
-    uint32_t stride = (n_groups4 >= 64u) ? ((n_groups4 >> 3) << 3) : 0u;
-    uint32_t dc_pack = fm_update_dc_pack(src, stride, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
+    uint32_t hi = (uint32_t)((uint64_t)v >> 32), lo = (uint32_t)v;
+    if (hi) return 64u - (uint32_t)__builtin_clz(hi);
+    return lo ? 32u - (uint32_t)__builtin_clz(lo) : 0u;
+}
+
+static int64_t dcf_asr(int64_t v, uint32_t s)
+{
+    uint32_t lo = (uint32_t)v;
+    int32_t  hi = (int32_t)((uint64_t)v >> 32);
+    if (s == 0u) return v;
+    if (s >= 32u) {
+        s -= 32u;
+        lo = (uint32_t)(hi >> (s > 31u ? 31u : s));
+        hi >>= 31;
+    } else {
+        lo = (lo >> s) | ((uint32_t)hi << (32u - s));
+        hi >>= s;
+    }
+    return (int64_t)(((uint64_t)(uint32_t)hi << 32) | lo);
+}
+
+static int32_t dcf_div(int64_t n, int64_t det, int32_t e, uint32_t *ok)
+{
+    /* n * 2^e / det with 32-bit division: shift both down until they fit */
+    uint32_t nb = dcf_bits(n < 0 ? -n : n);
+    int32_t rn = (nb > 30u) ? (int32_t)(nb - 30u) : 0;
+    if (rn < -e) rn = -e;
+    int32_t rd = rn + e;
+    uint32_t db = dcf_bits(det);
+    if ((int32_t)db - rd > 30) { int32_t x = (int32_t)db - rd - 30; rn += x; rd += x; }
+    int32_t N = (int32_t)dcf_asr(n, (uint32_t)rn);
+    int32_t D = (int32_t)dcf_asr(det, (uint32_t)rd);
+    if (D < 256) { *ok = 0u; return 0; }
+    int32_t q = (N + (N < 0 ? -(D >> 1) : (D >> 1))) / D;
+    if (q > 16383 || q < -16383) *ok = 0u;
+    return q;
+}
+
+/* Centre of the circle from the chord sums; 0 = not solvable (too little arc or no signal) */
+static __attribute__((noinline)) uint32_t dcf_solve(const int64_t *s, int32_t *ocx, int32_t *ocy)
+{
+    int64_t m = s[0] > s[2] ? s[0] : s[2];
+    uint32_t sh = dcf_bits(m);
+    sh = (sh > 30u) ? sh - 30u : 0u;
+    int32_t a = (int32_t)dcf_asr(s[0], sh), b = (int32_t)dcf_asr(s[1], sh), c = (int32_t)dcf_asr(s[2], sh);
+    int64_t ac  = (int64_t)a * c;
+    int64_t det = ac - (int64_t)b * b;
+    if (det <= 0 || det < (int64_t)((uint64_t)ac >> 3)) return 0u;
+    int64_t mb = s[3] < 0 ? -s[3] : s[3];
+    int64_t t  = s[4] < 0 ? -s[4] : s[4];
+    if (t > mb) mb = t;
+    uint32_t shb = dcf_bits(mb);
+    shb = (shb > 30u) ? shb - 30u : 0u;
+    int32_t u = (int32_t)dcf_asr(s[3], shb), v = (int32_t)dcf_asr(s[4], shb);
+    /* c = N / det / 2, with |z|^2 kept >> 4 and the sums scaled by sh / shb */
+    int32_t e = (int32_t)shb - (int32_t)sh + 3;
+    uint32_t ok = 1u;
+    *ocx = dcf_div((int64_t)u * c - (int64_t)v * b, det, e, &ok);
+    *ocy = dcf_div((int64_t)a * v - (int64_t)b * u, det, e, &ok);
+    return ok;
+}
+
+/* 1 = the sample is not on the circle (cx, cy, r2) */
+static uint32_t dcf_off(uint32_t w, int32_t cx, int32_t cy, uint32_t r2)
+{
+    int32_t di = (int16_t)(w & 0xffffu) - cx;
+    int32_t dq = (int16_t)(w >> 16) - cy;
+    uint32_t d2 = (uint32_t)(di * di) + (uint32_t)(dq * dq);
+    uint32_t e = (d2 > r2) ? d2 - r2 : r2 - d2;
+    return (e > (r2 >> 3) + 64u) ? 1u : 0u;
+}
+
+/* First sample of the chunk that is no longer on the circle (cx, cy, r2): the first probe off the
+ * circle with three of the next four off as well. n_samps = none. */
+static __attribute__((noinline)) uint32_t dcf_find_step(const uint32_t *src, uint32_t n_samps,
+                                                        int32_t cx, int32_t cy, uint32_t r2)
+{
+    for (uint32_t k = 0u; k < n_samps; k += 16u) {
+        if (!dcf_off(src[k << 1], cx, cy, r2)) continue;
+        uint32_t more = 0u, seen = 0u;
+        for (uint32_t j = k + 16u; j < n_samps && seen < 4u; j += 16u, seen++)
+            more += dcf_off(src[j << 1], cx, cy, r2);
+        if (more >= 3u || (seen < 4u && more == seen)) return (k >= 8u) ? k - 8u : 0u;
+    }
+    return n_samps;
+}
+
+/* Chord sums over all probes of a chunk, no radius gate (after a step or without a known radius) */
+static __attribute__((noinline)) uint32_t dcf_fit_raw(const uint32_t *src, uint32_t n_samps,
+                                                      int32_t *ocx, int32_t *ocy)
+{
+    int64_t l[5] = { 0, 0, 0, 0, 0 };
+    int32_t px = 0, py = 0;
+    uint32_t pp = 0u, n = 0u;
+    for (uint32_t k = 0u; k < n_samps; k += (k & 1u) ? 37u : 27u) {
+        uint32_t w = src[k << 1];
+        int32_t x = (int16_t)(w & 0xffffu), y = (int16_t)(w >> 16);
+        uint32_t p = ((uint32_t)(x * x) + (uint32_t)(y * y)) >> 4;
+        if (k) {
+            int32_t dx = x - px, dy = y - py, dp = (int32_t)(p - pp);
+            l[0] += (int64_t)dx * dx; l[1] += (int64_t)dx * dy; l[2] += (int64_t)dy * dy;
+            l[3] += (int64_t)dx * dp; l[4] += (int64_t)dy * dp;
+            n++;
+        }
+        px = x; py = y; pp = p;
+    }
+    return (n >= DCF_BLOCK) ? dcf_solve(l, ocx, ocy) : 0u;
+}
+
+/* Probes the chunk about to be demodulated (n_samps samples of 2 words each), updates the DC estimate
+ * and the envelope mean_abs, returns the DC as packed int16 I | Q << 16 for the FM loop.
+ * *o_cut (optional): != 0 -> demodulate only this many samples with the returned DC, a DC step follows. */
+static __attribute__((noinline)) uint32_t fm_update_dc_pack(
+    const uint32_t *src, uint32_t n_samps, dcf_t *st,
+    int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs, uint32_t *o_cut)
+{
+    int32_t dci = *io_dc_i_q10 >> 10, dcq = *io_dc_q_q10 >> 10;
+    uint32_t k = st->carry, n = st->n, nbad = st->nbad, have = st->have, pp = st->pp;
+    int32_t px = st->px, py = st->py, sx = st->sx, sy = st->sy;
+    uint32_t es = st->es, en = st->en, sp = st->sp, ng = st->ng;
+    uint32_t hot = st->hot, raw = st->raw, r2 = st->r2, tail = 0u;
+    /* radius gate: 6 % (12 % while the offset settles), open without a known radius */
+    const uint32_t gate = (raw == 0u && r2 != 0u) ? (r2 >> (hot ? 2 : 3)) + 64u : 0xffffffffu;
+    int64_t l0 = st->l[0], l1 = st->l[1], l2 = st->l[2], l3 = st->l[3], l4 = st->l[4];
+    for (; k < n_samps; k += (k & 1u) ? 37u : 27u) {
+        uint32_t w = src[k << 1];
+        int32_t x = (int16_t)(w & 0xffffu);
+        int32_t y = (int16_t)(w >> 16);
+        int32_t di = x - dci, dq = y - dcq;
+        uint32_t d2 = (uint32_t)(di * di) + (uint32_t)(dq * dq);
+        if (((d2 > r2) ? d2 - r2 : r2 - d2) <= gate) {
+            uint32_t p = ((uint32_t)(x * x) + (uint32_t)(y * y)) >> 4;
+            if (have) {
+                int32_t dx = x - px, dy = y - py, dp = (int32_t)(p - pp);
+                l0 += (int64_t)dx * dx;
+                l1 += (int64_t)dx * dy;
+                l2 += (int64_t)dy * dy;
+                l3 += (int64_t)dx * dp;
+                l4 += (int64_t)dy * dp;
+                n++;
+            }
+            have = 1u; px = x; py = y; pp = p;
+            sx += x; sy += y; sp += p >> 4; ng++;
+            tail = 0u;
+        } else {
+            nbad++;
+            tail++;
+        }
+        if (io_mean_abs) {
+            if (di < 0) di = -di;
+            if (dq < 0) dq = -dq;
+            es += (uint32_t)(di + dq);
+            if (++en >= 8u) {
+                uint32_t ma = es >> 4;
+                uint32_t cur = *io_mean_abs;
+                *io_mean_abs = cur ? ((cur * 7u + ma) >> 3) : ma;
+                es = 0u; en = 0u;
+            }
+        }
+    }
+    uint32_t carry = k - n_samps, cut = 0u;
+    if (n + nbad >= DCF_BLOCK) {
+        int32_t lx = 0, ly = 0;
+        uint32_t fitted = 0u, stepped = 0u;
+        if (nbad >= 4u || tail >= 2u) {
+            /* probes off the circle: the DC stepped (or the level changed, or there is no carrier) */
+            uint32_t c = (o_cut && n_samps >= 128u) ? (dcf_find_step(src, n_samps, dci, dcq, r2) & ~7u) : 0u;
+            if (c >= 64u && c < n_samps) {
+                cut = c;                                  /* old DC up to the step, restart behind it */
+                carry = 0u; have = 0u;
+                stepped = 1u;
+            } else if (dcf_fit_raw(src, n_samps, &lx, &ly)) {
+                int32_t jx = lx - dci; if (jx < 0) jx = -jx;
+                int32_t jy = ly - dcq; if (jy < 0) jy = -jy;
+                if (jx + jy > DCF_STEPD) {
+                    *io_dc_i_q10 = lx << 10;
+                    *io_dc_q_q10 = ly << 10;
+                    stepped = 1u;
+                }
+            }
+        }
+        if (stepped) {
+            /* a second step right behind one: no clean carrier, leave the gate open for a while */
+            if (hot >= DCF_HOT - 1u) raw = 32u;
+            hot = DCF_HOT;
+            r2 = 0u;                                      /* next chunk: ungated fit, then its radius */
+        } else {
+            if (n >= DCF_BLOCK) {
+                int64_t l[5];
+                l[0] = l0; l[1] = l1; l[2] = l2; l[3] = l3; l[4] = l4;
+                if (dcf_solve(l, &lx, &ly)) {
+                    int32_t jx = lx - dci; if (jx < 0) jx = -jx;
+                    int32_t jy = ly - dcq; if (jy < 0) jy = -jy;
+                    uint32_t sh = 2u;
+                    if (hot) { hot--; sh = 0u; }
+                    else if (jx + jy > DCF_JUMP) { sh = 0u; }
+                    *io_dc_i_q10 += ((lx << 10) - *io_dc_i_q10) >> sh;
+                    *io_dc_q_q10 += ((ly << 10) - *io_dc_q_q10) >> sh;
+                    fitted = 1u;
+                }
+            }
+            if (raw) raw--;
+        }
+        if (!cut) { dci = *io_dc_i_q10 >> 10; dcq = *io_dc_q_q10 >> 10; }
+        if (fitted && ng) {
+            /* mean |z - c|^2 of the fitted probes around the DC in use */
+            int32_t mx = sx / (int32_t)ng, my = sy / (int32_t)ng;
+            int32_t rr = (int32_t)((sp / ng) << 8) - 2 * (dci * mx + dcq * my) + dci * dci + dcq * dcq;
+            if (rr > 0) r2 = (r2 && !hot) ? r2 - (r2 >> 2) + ((uint32_t)rr >> 2) : (uint32_t)rr;
+        }
+        l0 = l1 = l2 = l3 = l4 = 0;
+        n = 0u; nbad = 0u;
+        sx = 0; sy = 0; sp = 0u; ng = 0u;
+    }
+    if (o_cut) *o_cut = cut;
+    st->l[0] = l0; st->l[1] = l1; st->l[2] = l2; st->l[3] = l3; st->l[4] = l4;
+    st->carry = carry; st->n = n; st->nbad = nbad; st->have = have;
+    st->px = px; st->py = py; st->pp = pp;
+    st->sx = sx; st->sy = sy; st->sp = sp; st->ng = ng;
+    st->es = es; st->en = en; st->r2 = r2;
+    st->hot = hot; st->raw = raw;
+    return ((uint32_t)(uint16_t)(int16_t)dci) | ((uint32_t)(uint16_t)(int16_t)dcq << 16);
+}
+/* DCF-END */
+
+/* Direct AXI INCR8 burst SIMD FM-S8 packer; dc_pack = DC of this chunk from fm_update_dc_pack(). */
+static __attribute__((noinline)) void burst_pack_fm_i8_dc(
+    const uint32_t *src, uint32_t *dst32, uint32_t n_groups4, uint32_t *io_prev_s, uint32_t dc_pack)
+{
     *io_prev_s = m7_fm_loop4_asm(src, dst32, n_groups4, *io_prev_s, dc_pack, g_atan2_6x6);
 }
 
@@ -1049,13 +1277,10 @@ static __attribute__((noinline)) void burst_pack_fm_i8_dc(
  * exact null @ 3.84 MHz Nyquist). */
 static __attribute__((noinline)) void burst_pack_fm_i8_decim2_aa(
     const uint32_t *src, uint32_t *dst32, uint32_t n_groups8,
-    uint32_t *io_prev_s, int32_t *io_prev_sum, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
-    uint32_t *io_mean_abs)
+    uint32_t *io_prev_s, int32_t *io_prev_sum, uint32_t dc_pack)
 {
     uint32_t ps       = *io_prev_s;
     int32_t  prev_sum = *io_prev_sum;
-    uint32_t stride   = (n_groups8 >= 8u) ? ((n_groups8 >> 3) << 4) : 0u;
-    uint32_t dc_pack  = fm_update_dc_pack(src, stride, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
     uint32_t tile[16]; /* 64 FM samples (8 groups of 8) in 0-wait-state DTCM stack */
     while (n_groups8 > 0u) {
         uint32_t blk = (n_groups8 > 8u) ? 8u : n_groups8;
@@ -1082,14 +1307,10 @@ static __attribute__((noinline)) void burst_pack_fm_i8_decim2_aa(
 }
 
 /* 20 MHz lag-2 FM-S8 packer: n_groups4 output words = 4 bytes each, consuming 8 ring samples
- * (16 words) per word. Shares the chunk-rate complex DC + envelope tracker with the other packers. */
+ * (16 words) per word. */
 static __attribute__((noinline)) void burst_pack_fm_i8_lag2(
-    const uint32_t *src, uint32_t *dst32, uint32_t n_groups4,
-    uint32_t *io_prev_s, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+    const uint32_t *src, uint32_t *dst32, uint32_t n_groups4, uint32_t *io_prev_s, uint32_t dc_pack)
 {
-    /* 8 DC probes spread over the 16*n_groups4-word span; stride stays even (sample words only) */
-    uint32_t stride = (n_groups4 >= 8u) ? (n_groups4 << 1) : 0u;
-    uint32_t dc_pack = fm_update_dc_pack(src, stride, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
     *io_prev_s = m7_fm_loop4_lag2_asm(src, dst32, n_groups4, *io_prev_s, dc_pack, g_atan2_6x6);
 }
 
@@ -1218,6 +1439,8 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
      * auto-shift / DC-blocker are locked from sample 0 and hdr.status carries init_pk! */
     int32_t init_pk = 0;
     int32_t fm_dc_i_q10 = 0, fm_dc_q_q10 = 0;
+    dcf_t dcf;
+    dcf_reset(&dcf);
     {
         for (uint32_t w = 0u; w < 20u; w++) {
             uint32_t cur = REG32(base + 0x5cu);
@@ -1363,9 +1586,9 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
                 if (take > contig_samps) take = contig_samps;
                 take &= ~3u;
                 if (take == 0u) { rd_off = 0u; continue; }
-                burst_pack_fm_i8_dc((const uint32_t *)(uintptr_t)(ring_base + rd_off),
-                                    dst32 + (done >> 2), take >> 2,
-                                    &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10, NULL);
+                const uint32_t *csrc = (const uint32_t *)(uintptr_t)(ring_base + rd_off);
+                burst_pack_fm_i8_dc(csrc, dst32 + (done >> 2), take >> 2, &fm_prev_s,
+                                    fm_update_dc_pack(csrc, take, &dcf, &fm_dc_i_q10, &fm_dc_q_q10, NULL, NULL));
                 rd_off += take << 3;
                 if (rd_off >= ring_len) rd_off -= ring_len;
                 done += take;
@@ -1564,6 +1787,8 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     uint32_t fm_prev_s   = 0x00000001u;
     int32_t  fm_prev_sum = 0;
     int32_t  fm_dc_i_q10 = 0, fm_dc_q_q10 = 0;
+    dcf_t dcf;
+    dcf_reset(&dcf);
     int      dc_seeded   = 0;
     int      warm_ok     = 0;
 
@@ -1896,7 +2121,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         stalls = 0u;
         take = avail_samps;
         if (take > rem_samps) take = rem_samps;
-        if (take > 4096u) take = 4096u;
+        if (take > DCF_TAKE) take = DCF_TAKE;   /* one DC fit per chunk */
         if (use_async_tx) {
             uint32_t slot_rem_out = tx_target - tx_fill;
             uint32_t slot_rem_in  = decim2_bw ? (slot_rem_out << 1) : slot_rem_out;
@@ -1959,25 +2184,27 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
 
         uint32_t n_out;
         const uint32_t st_p0 = DWT_CYCCNT_REG;
+        uint32_t dc_pack = 0u;
+        if (!fill_n) {
+            /* DC of this chunk; at a DC step only the samples before it are taken now */
+            uint32_t cut = 0u;
+            dc_pack = fm_update_dc_pack(chunk_src, take, &dcf, &fm_dc_i_q10, &fm_dc_q_q10,
+                                        use_async_tx ? &live_mean_abs : NULL, &cut);
+            if (cut) take = cut;
+        }
         if (fill_n) {
             for (uint32_t k = 0u; k < (fill_n >> 2); k++) out_ptr32[k] = fill_word;
             n_out = fill_n;
             fill_pending -= fill_n;
         } else if (wide_lag2) {
             n_out = take >> 1;
-            burst_pack_fm_i8_lag2(chunk_src, out_ptr32, take >> 3,
-                                  &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10,
-                                  use_async_tx ? &live_mean_abs : NULL);
+            burst_pack_fm_i8_lag2(chunk_src, out_ptr32, take >> 3, &fm_prev_s, dc_pack);
         } else if (decim2_bw) {
             n_out = take >> 1;
-            burst_pack_fm_i8_decim2_aa(chunk_src, out_ptr32, take >> 3,
-                                       &fm_prev_s, &fm_prev_sum, &fm_dc_i_q10, &fm_dc_q_q10,
-                                       use_async_tx ? &live_mean_abs : NULL);
+            burst_pack_fm_i8_decim2_aa(chunk_src, out_ptr32, take >> 3, &fm_prev_s, &fm_prev_sum, dc_pack);
         } else {
             n_out = take;
-            burst_pack_fm_i8_dc(chunk_src, out_ptr32, take >> 2,
-                                &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10,
-                                use_async_tx ? &live_mean_abs : NULL);
+            burst_pack_fm_i8_dc(chunk_src, out_ptr32, take >> 2, &fm_prev_s, dc_pack);
         }
         st_pack += DWT_CYCCNT_REG - st_p0;
         if (div_on && use_async_tx && !fill_n && live_mean_abs != 0u) {

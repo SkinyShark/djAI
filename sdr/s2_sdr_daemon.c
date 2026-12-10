@@ -3138,6 +3138,7 @@ static void demod_worker_main(void)
     u32    s_slice_ok_cnt    = 0u;
     u32    s_resync_cnt      = 0u;
     u32    s_rs_win = 0u, s_rs_lap = 0u, s_rs_behind = 0u, s_rs_dec = 0u; /* DIAG: strip resync reasons */
+    u32    s_s0_miss = 0u;                                                 /* fields in a row whose strip 0 found no V-sync */
     u32    s_fw_run = 0u, s_fw_skip = 0u;                                  /* flywheel: run length, skips */
     static u32 s_sf[10];        /* DIAG: strip decode failures by fm_cvbs strip_fail code */
     u64    s_sum_dec_us      = 0ULL;
@@ -3276,6 +3277,7 @@ static void demod_worker_main(void)
 
             u32 h_before = g_demod.hsync_count;
             u32 c_before = g_demod.color_lines_count;
+            int win_hole = 0;
             {   /* holes inside this window (sample index in g_slice_buf) */
                 u64 hs = ~0ULL, he = 0ULL;
                 const u32 hn = __atomic_load_n(&g_bb_hole_n, __ATOMIC_ACQUIRE);
@@ -3289,6 +3291,7 @@ static void demod_worker_main(void)
                 const u64 op = __atomic_load_n(&g_bb_hole_open, __ATOMIC_ACQUIRE);
                 if (op && op - 1ULL < win_end) { if (op - 1ULL < hs) hs = op - 1ULL; he = win_end; }
                 if (he > hs) {
+                    win_hole = 1;
                     g_demod.hole_s = (hs > win_start) ? (int)(hs - win_start) : 0;
                     g_demod.hole_e = (he < win_end) ? (int)(he - win_start) : (int)win_len;
                 } else {
@@ -3301,7 +3304,16 @@ static void demod_worker_main(void)
             g_demod.hole_s = 0; g_demod.hole_e = 0;   /* the full-field paths must not see a stale range */
             u64 t_dec1 = now_us();
 
-            if (!sl_ok && g_gapfill && !is_pal && s_fw_run < (u32)num_strips) {
+            /* A wrong field origin (false V-relock) fails strip 0 in every field while the other strips
+             * decode fine and keep the flywheel alive: the picture stayed rolled, with a frozen top
+             * band, until the next stream seam (~0.5 s). Strips with a DMA gap do not count: the gap
+             * may just hide the V-sync. */
+            if (next_slice == 0) {
+                if (sl_ok) s_s0_miss = 0u;
+                else if (!win_hole) s_s0_miss++;
+            }
+            if (!sl_ok && g_gapfill && !is_pal && s_fw_run < (u32)num_strips &&
+                !(next_slice == 0 && s_s0_miss >= 3u)) {
                 /* Flywheel: the hook keeps the sample timeline across its DMA gaps, so the next strip
                  * is where the prediction says. Keep the old picture in this band and go on; strip 0
                  * re-measures the V-sync once it decodes again. A real signal loss runs out of the
@@ -3330,6 +3342,7 @@ static void demod_worker_main(void)
                 /* Sample gap (stream boundary) or signal fade: relock on the next field's V-sync (NTSC),
                  * else 1-field full TBC recovery */
                 slice_locked = 0;
+                s_s0_miss = 0u;
                 s_resync_cnt++;
                 s_rs_dec++;
                 if (!is_pal) {
@@ -4598,10 +4611,16 @@ int c_main(int argc, char **argv)
                     u32 hg = g_probe_demod.hsync_count - h0;
                     u32 vg = g_probe_demod.vsync_count - v0;
                     u32 cg = g_probe_demod.color_lines_count - c0;
+                    /* With a strong signal every chain decodes the probe field cleanly and the picture
+                     * score alone picked one of them at random, often a weak one with no fade margin:
+                     * the level decides between chains of equal picture quality (93 points at most,
+                     * about 23 lines of H-sync). */
+                    static u32 s_probe_pk[4];
                     s32 qscore = (s32)hg * 4 + (s32)vg * 180 + (s32)cg * 2
                                  - (s32)(g_probe_demod.click_rate * 500.0f)
-                                 - ((p_pk >= 850u && hg < 200u) ? 200 : 0);
-                    if (asel < 4u) g_ant_scores[asel] = qscore;
+                                 - ((p_pk >= 850u && hg < 200u) ? 200 : 0)
+                                 + (s32)((p_pk > 750u ? 750u : p_pk) >> 3);
+                    if (asel < 4u) { g_ant_scores[asel] = qscore; s_probe_pk[asel] = p_pk; }
                     if (g_ant_probe_rem > 0u) {
                         u32 rem = g_ant_probe_rem - 1u;
                         g_ant_probe_rem = rem;
@@ -4613,6 +4632,20 @@ int c_main(int argc, char **argv)
                             }
                             g_auto_ant_idx = best_i;
                             g_poor_streak = 0u;
+                            {
+                                static const char *const an[4] = { "ANT2", "ANT3", "RX0", "RX1" };
+                                char ab[200], *ap = ab;
+                                ap = buf_str(ap, "[ant] auto sweep score/pk");
+                                for (u32 i = 0u; i < 4u; i++) {
+                                    *ap++ = ' '; ap = buf_str(ap, an[i]); *ap++ = '=';
+                                    if (g_ant_scores[i] < 0) { *ap++ = '-'; ap = buf_u64(ap, (u64)(u32)(-g_ant_scores[i])); }
+                                    else ap = buf_u64(ap, (u64)(u32)g_ant_scores[i]);
+                                    *ap++ = '/'; ap = buf_u64(ap, (u64)s_probe_pk[i]);
+                                }
+                                ap = buf_str(ap, " -> "); ap = buf_str(ap, an[best_i]);
+                                *ap++ = '\n';
+                                sys_write(1, ab, (size_t)(ap - ab));
+                            }
                         }
                     }
                     (void)ok;
