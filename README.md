@@ -38,7 +38,7 @@ Built on top of **`yi5`'s AnalG3N v9.1**. The fork's focus is a **wider, smoothe
 
 ### 🛰️ 20 MHz Analog RX — the namesake (`bw20`)
 
-A real-time **20 MHz-wide** analog receive path (`feat(hook/daemon): real-time 20 MHz analog RX by default`) using a **lag-2 FM demodulator** and a dedicated **LK-SRAM DMA ring** on the Sparrow2 Cortex-M7. It is the default receive mode of this fork. *(Added in this fork — not part of the v9.1 base.)*
+A real-time **20 MHz-wide** analog receive path (`feat(hook/daemon): real-time 20 MHz analog RX by default`) using a **lag-2 FM demodulator** and a dedicated **LK-SRAM DMA ring** on the Sparrow2 Cortex-M7. It is the default receive mode of this fork. *(Added in this fork — not part of the v9.1 base.)* There is no frame-rate measurement for it yet: the clips and the ~60 fps figures below were taken at **10 MHz**. `set-rxbw 10` / `set-rxbw 20` (appended to `/data/local/tmp/odji/analog.cmd`) switches, and the choice is remembered.
 
 ### 🎞️ Steady 60 fps NTSC, faster DVR & a cleaner picture
 

@@ -3885,6 +3885,20 @@ static int live_open(void)
     return fd;
 }
 
+/* DVR thread priority while it encodes (analog.cmd: set-rt-dvr N, 0 = CFS nice only).
+ * One picture costs ~9 ms of JPEG encoding on a free core, but as a CFS thread the encoder loses
+ * the CPU to the live pipeline and drops pictures (measured: 40 fps recorded of 52 fps live at
+ * nice -10, 51 fps at SCHED_FIFO 5). FIFO below the decoder threads (prio 10) keeps the live
+ * picture first; cpu0 is left to the USB stream thread (pinned there, the recorder cost live fps). */
+static volatile s32 g_rt_dvr = 5;
+static s64 dvr_thread_prio(int on)
+{
+    int param = (on && g_rt_dvr > 0) ? (int)g_rt_dvr : 0;
+    sc6(SYS_sched_setscheduler, 0u, (u64)(param > 0 ? 1 : 0), (u64)&param, 0, 0, 0);
+    set_thread_affinity(0, (on && param > 0) ? (CPU_MASK_ALL & ~1ull) : CPU_MASK_ALL);
+    return set_thread_nice(0, on ? g_nice_dvr : 0);
+}
+
 static void dvr_worker_main(void)
 {
     /* A reader that goes away must end the live output, not the daemon */
@@ -3913,7 +3927,7 @@ static void dvr_worker_main(void)
                 g_dvr_frames = 0u;
                 __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
-                log_nice("dvr thread", g_nice_dvr, set_thread_nice(0, g_nice_dvr));
+                log_nice("dvr thread", g_nice_dvr, dvr_thread_prio(1));
                 char m[180], *mp = m;
                 mp = buf_str(mp, "[dvr] recording started: ");
                 mp = buf_str(mp, clip_path); *mp++ = '\n';
@@ -3925,7 +3939,7 @@ static void dvr_worker_main(void)
             }
         } else if (!want && dfd >= 0) {
             __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            set_thread_nice(0, 0);
+            dvr_thread_prio(0);
             dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
             sys_close(dfd);
             dfd = -1;
@@ -3942,7 +3956,7 @@ static void dvr_worker_main(void)
             if (lfd >= 0) {
                 if (dfd < 0) {
                     __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                    set_thread_nice(0, g_nice_dvr);
+                    dvr_thread_prio(1);
                 }
                 __atomic_store_n(&g_live_on, 1, __ATOMIC_RELEASE);
                 err_str("[dvr] live output: reader connected\n");
@@ -3951,7 +3965,7 @@ static void dvr_worker_main(void)
             __atomic_store_n(&g_live_on, 0, __ATOMIC_RELEASE);
             sys_close(lfd);
             lfd = -1;
-            if (dfd < 0) set_thread_nice(0, 0);
+            if (dfd < 0) dvr_thread_prio(0);
         }
 
         if (dfd < 0 && lfd < 0) {
@@ -3980,7 +3994,7 @@ static void dvr_worker_main(void)
                 __atomic_store_n(&g_live_on, 0, __ATOMIC_RELEASE);
                 sys_close(lfd);
                 lfd = -1;
-                if (dfd < 0) set_thread_nice(0, 0);
+                if (dfd < 0) dvr_thread_prio(0);
                 err_str("[dvr] live output: reader gone\n");
             }
         }
@@ -4009,7 +4023,7 @@ static void dvr_worker_main(void)
                     /* Storage reserve reached: close the clip cleanly and stop recording */
                     __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-                    set_thread_nice(0, 0);
+                    dvr_thread_prio(0);
                     dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
                     sys_close(dfd);
                     dfd = -1;
@@ -4813,6 +4827,9 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-parspin ")) {
                             s32 v = parse_dec(line + 12);
                             g_par_spin_us = (v < 0) ? 0u : (v > 5000 ? 5000u : (u32)v);
+                        } else if (starts_with(line, "set-rt-dvr ")) {
+                            s32 v = parse_dec(line + 11);
+                            g_rt_dvr = (v < 0) ? 0 : (v > 9 ? 9 : v);   /* next recording; stays below the decoders */
                         } else if (starts_with(line, "set-nice-dvr ")) {
                             g_nice_dvr = clamp_nice(parse_dec(line + 13));   /* next recording */
                         } else if (starts_with(line, "set-nice-usb ")) {
