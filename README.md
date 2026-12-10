@@ -110,7 +110,7 @@ This project stands entirely on the work of others. Please credit them, not this
 
 ## Quick Start
 
-> **Note:** the prebuilt binaries in `installer/payload/` are still the upstream AnalG3N v9.1 build and do **not** contain this fork's changes yet. To run the fork, build it from source (`sdr/build.sh` and `make -C mods mods`) and use Option B, which deploys what you built — or refresh the payload first with `installer/build_payload.sh`.
+> **Note:** `installer/payload/` holds this fork's build. Exactly these binaries have been run from RAM on a DJI Goggles 3 with firmware `01.00.1600`. The one-click permanent install (Option A) with this payload, and the Goggles N3 hook, have **not** been tested yet. Option B deploys binaries you built yourself (`sdr/build.sh`, `make -C mods`); `installer/build_payload.sh` rebuilds the payload.
 
 ### Option A — One-Click Permanent Install (DJI Goggles 3)
 

@@ -580,10 +580,12 @@ def verify_local_payload() -> dict[str, str]:
         if not p.is_file():
             raise SystemExit(f"ERROR: Missing payload file: {p}")
         hashes[rel] = file_md5(p)
+    # 24 KiB is the size of the hook's ITCM region (sdr/s2_ap_hook.ld) and the limit the
+    # on-device loader enforces (sdr/s2_rf_switch.sh).
     hook_sz = (PAYLOAD_DIR / "s2_ap_hook_g3.bin").stat().st_size
-    if hook_sz > 16384:
-        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 16 KiB limit ({hook_sz} > 16384 B)")
-    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 16384 B).")
+    if hook_sz > 24576:
+        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 24 KiB limit ({hook_sz} > 24576 B)")
+    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 24576 B).")
     return hashes
 
 
