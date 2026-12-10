@@ -555,7 +555,8 @@ static volatile int g_fb_direct_live = 0;  /* 1 = live video active in menu-clos
 static volatile int g_popup_front = 0;
 static volatile int g_popup_ready = 0;
 static volatile unsigned long g_stock_push_gen = 0;
-static const sv_shm_buf_t *g_shm = NULL;
+static const sv_shm_buf_t *g_shm = NULL;   /* mapped and unmapped by the worker thread only */
+static int g_shm_readers;                  /* compositor thread is inside its SHM blit */
 static long g_shm_last_stat_ms = 0;
 
 static void sv_log(const char *fmt, ...);
@@ -923,13 +924,24 @@ static void sv_pre_push(void)
     }
 
     /* Case 2: Live Analog video in menu-closed fast path -> direct L1-row SHM full blit */
-    if (direct_live && g_shm && g_shm->magic == SV_SHM_MAGIC &&
-        (g_shm->mode == 1u || g_shm->mode == 2u)) {
-        int dummy = 0;
-        uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, g_shm->flags, &dummy);
-        if (act) g_last_blit_surf = act;
-        return;
+    if (direct_live) {
+        /* This runs on the compositor thread while the worker may unmap the SHM (the daemon
+         * drops it when Analog mode ends). Announce the read first, then take the pointer:
+         * sv_unmap_shm() clears the pointer and waits for readers before it unmaps. */
+        int blitted = 0;
+        __atomic_add_fetch(&g_shm_readers, 1, __ATOMIC_SEQ_CST);
+        const sv_shm_buf_t *shm = __atomic_load_n(&g_shm, __ATOMIC_SEQ_CST);
+        if (shm && shm->magic == SV_SHM_MAGIC && (shm->mode == 1u || shm->mode == 2u)) {
+            int dummy = 0;
+            uint32_t idx = __atomic_load_n(&shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
+            sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, shm->pixels[idx], 0, (int)SV_CANVAS_H, shm->flags, &dummy);
+            blitted = 1;
+        }
+        __atomic_sub_fetch(&g_shm_readers, 1, __ATOMIC_SEQ_CST);
+        if (blitted) {
+            if (act) g_last_blit_surf = act;
+            return;
+        }
     }
 
     /* Case 3: Modal RF setup / revert status popup */
@@ -972,10 +984,13 @@ static struct {
 
 static void sv_unmap_shm(void)
 {
-    if (g_shm) {
-        munmap((void *)g_shm, sizeof(sv_shm_buf_t));
-        g_shm = NULL;
-    }
+    const sv_shm_buf_t *old = g_shm;
+    if (!old) return;
+    __atomic_store_n(&g_shm, (const sv_shm_buf_t *)NULL, __ATOMIC_SEQ_CST);
+    /* sv_pre_push() may still be blitting from the mapping on the compositor thread. */
+    for (int w = 0; w < 200 && __atomic_load_n(&g_shm_readers, __ATOMIC_SEQ_CST); w++) usleep(1000);
+    if (__atomic_load_n(&g_shm_readers, __ATOMIC_SEQ_CST) == 0)
+        munmap((void *)old, sizeof(sv_shm_buf_t));
 }
 
 static long sv_now_ms(void);
@@ -1001,7 +1016,7 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
             if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sv_shm_buf_t)) {
                 void *m = mmap(NULL, sizeof(sv_shm_buf_t), PROT_READ, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
-                    g_shm = (const sv_shm_buf_t *)m;
+                    __atomic_store_n(&g_shm, (const sv_shm_buf_t *)m, __ATOMIC_SEQ_CST);
                     g_shm_last_stat_ms = now;
                     sv_log("mapped zero-copy SHM %s (%zu B)", SV_SHM_PATH, sizeof(sv_shm_buf_t));
                 }
