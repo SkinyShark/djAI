@@ -28,7 +28,7 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
 >
 > **Essentially all of the heavy lifting below is upstream work.** The internal 5.8 GHz analog VRX, the Sparrow2 Cortex-M7 hook and die research, the freestanding ARM64 SDR daemon, the beam-raced demod pipeline, the OLED genlock, the cascade UI, the USB screen mirror and the whole QoL suite were built by **`yi5`** (AnalG3N) on top of the root/DUML tooling and `odji-mods` loader architecture by **`LAP87`** (OpenDJI). Full credit to them — see [Credits & Attribution](#credits--attribution).
 >
-> djAI adds its own work **on top** of that base: a **20 MHz wide analog RX path**, a rework to hold a **constant 60 fps NTSC**, a faster DVR encoder, antenna-diversity and gain/AGC refinements, several demod & colour fixes, and an **in-goggles player** to watch your recordings with no PC. See [What's New in This Fork](#whats-new-in-this-fork).
+> djAI adds its own work **on top** of that base: a **20 MHz wide analog RX path**, a rework to hold a **constant 60 fps NTSC**, a faster DVR encoder, live antenna switch diversity, gain/AGC refinements, several demod & colour fixes, and an **in-goggles player** to watch your recordings with no PC. See [What's New in This Fork](#whats-new-in-this-fork).
 
 ---
 
@@ -38,15 +38,15 @@ Built on top of **`yi5`'s AnalG3N v9.1**. The fork's focus is a **wider, smoothe
 
 ### 🛰️ 20 MHz Analog RX — the namesake (`bw20`)
 
-A real-time **20 MHz-wide** analog receive path (`feat(hook/daemon): real-time 20 MHz analog RX by default`) using a **lag-2 FM demodulator** and a dedicated **LK-SRAM DMA ring** on the Sparrow2 Cortex-M7. This roughly **doubles the upstream receive bandwidth** for a sharper, wider CVBS picture. *(Not present upstream — fork-only.)*
+A real-time **20 MHz-wide** analog receive path (`feat(hook/daemon): real-time 20 MHz analog RX by default`) using a **lag-2 FM demodulator** and a dedicated **LK-SRAM DMA ring** on the Sparrow2 Cortex-M7. It is the default receive mode of this fork. *(Added in this fork — not part of the v9.1 base.)*
 
 ### 🎞️ Steady 60 fps NTSC, faster DVR & a cleaner picture
 
-Reworked on top of the v9.1 pipeline to hold a **constant 60 fps NTSC** where the base stack dropped frames:
+Reworked on top of the v9.1 pipeline to hold a **constant 60 fps NTSC**, which the base did not do reliably on the maintainer's setup:
 
 - **Constant 60 fps** via **gap-fill + flywheel + a real-time decoder** path, so a brief RF dropout no longer stalls or tears the picture.
 - **~2.4× faster MJPEG DVR encoder** (bit-identical NEON) plus raised DVR / decoder / stream thread priorities.
-- **Antenna-diversity extras** on top of upstream diversity: **auto antenna select by signal level**, an on-screen **antenna HUD**, and a hideable top bar.
+- **Live antenna switch diversity** — the v9.1 base only probed the four RX chains once on a fresh lock and picked one. This fork adds real **switch diversity during reception** in the hook and the daemon (`set-div`), **auto antenna select by signal level**, an on-screen **antenna HUD**, and a hideable top bar.
 - **18-step RX gain table + in-stream AGC** that holds the level higher on weak signals.
 - **Demod & colour fixes:** corrected NTSC colour V-axis (yellow was green, red was pink), field parity, interlace bob, a circle-fit **DC-offset tracker** (fixes a rolling picture), and clean gap-edge handling.
 
@@ -54,15 +54,15 @@ Reworked on top of the v9.1 pipeline to hold a **constant 60 fps NTSC** where th
 
 AnalG3N already records your analog FPV to the SD card as MJPEG-in-AVI (`/sdcard/DCIM/AnalG3N/AnalG3N_XXXX.avi`). Until now, watching those clips meant pulling the card or mirroring to a PC — and the goggles' own stock DJI gallery can't see them. This fork lets you **play them back on the goggles themselves**:
 
-- **Freestanding baseline-JPEG decoder (`sdr/dvr_mjdec.h`)** — a dependency-free, `-nostdlib`-friendly MJPEG decoder written as the exact inverse of AnalG3N's DVR encoder (`dvr_mjpeg.h`): Huffman, zig-zag dequant, integer IDCT, 4:2:0 chroma, YCbCr→RGB. Verified against `ffmpeg` (mean diff `0.46/255`). It decodes straight into the same `640×360` ARGB display buffer the live path uses.
+- **Freestanding baseline-JPEG decoder (`sdr/dvr_mjdec.h`)** — a dependency-free, `-nostdlib`-friendly MJPEG decoder written as the exact inverse of AnalG3N's DVR encoder (`dvr_mjpeg.h`): Huffman, zig-zag dequant, integer IDCT, 4:2:0 chroma, YCbCr→RGB. Checked against `ffmpeg` on recorded clips (mean difference about `0.5/255`). It decodes straight into the same `640×360` ARGB display buffer the live path uses.
 - **Playback engine in the SDR daemon (`sdr/s2_sdr_daemon.c`)** — walks the AVI `movi` chunks, honours the recorded frame rate, decodes each frame into the display SHM and loops the clip. It runs on its **own thread and needs no RF signal at all** — playback is completely independent of the live receive path.
 - **Transport controls via `analog.cmd`** — `play N` (open clip number `N`), `play /path`, `play-pause`, `play-next` / `play-prev`, `play-seek`, `play-list`, `play-stop` (back to live). A commit-choke keeps the live view coherent so switching between live and playback is seamless.
-- **Menu integration (`mods/mods/analog-menu/analog_menu.c`)** — a **PLAY RECORDING** entry in the Analog category browses the clips on the card and starts playback with `OK`; **STOP PLAYBACK** returns to live. A DJI-style **thumbnail gallery** (one decoded preview frame per clip in a grid) is in progress on top of this.
-- **Recordings land on the real SD card** — the DVR now writes clips to the actual removable card (`/mnt/media_rw/sdcard0/DCIM/AnalG3N/`) and keeps a storage reserve so a full card can't wedge the goggles.
+- **Thumbnail gallery in the menu (`mods/mods/analog-menu/analog_menu.c`, `sdr/dvr_thumb.h`)** — **PLAY RECORDING** in the Analog category opens a gallery: 4×3 preview pictures per page, each with clip number and duration. The arrows move the selection, `OK` plays the clip, `BACK` leaves the gallery. The daemon builds the previews itself (one decoded frame per clip, scaled to 240×135, cached under `/data/local/tmp/odji/thumbs/`), so they also appear for clips recorded earlier. A short `BACK` press during playback stops the clip and returns to the gallery; **STOP PLAYBACK** returns to live.
+- **Recordings land on the real SD card** — the DVR now writes clips to the actual removable card (`/mnt/media_rw/sdcard0/DCIM/AnalG3N/`) and keeps a storage reserve.
 
 ### 🔧 Throughput & plumbing
 
-- **24 KiB USB3 TX requests** and a reworked streaming **epoch** with strip slack, to carry the wider 20 MHz baseband without stalls.
+- **24 KiB USB3 TX requests** and a reworked streaming **epoch** with strip slack.
 - **Fast vertical re-lock** and strip diagnostics for quicker recovery after a signal drop.
 
 > Everything in this fork is RAM-only and reversible exactly like upstream — reboot the goggles and you are back to 100% stock DJI.
@@ -76,8 +76,9 @@ This project stands entirely on the work of others. Please credit them, not this
 | Project | Author | Role |
 |---|---|---|
 | **[OpenDJI](https://github.com/LAP87/OpenDJI)** | **[`LAP87`](https://github.com/LAP87/OpenDJI)** | Original Sparrow2 die research, DUML/root tooling, and the `odji-mods` `LD_PRELOAD` loader architecture. `Copyright (c) 2026 LAP87`, MIT. |
-| **[AnalG3N](https://codeberg.org/yi5/AnalG3N)** | **[`yi5`](https://codeberg.org/yi5/AnalG3N)** ([GitHub mirror](https://github.com/0x796935/AnalG3N)) | The internal 5.8 GHz analog VRX, SD-card DVR, v9.1 4-strip beam-raced pipeline, OLED VSync genlock, native cascade UI, USB screen mirror, and the full QoL suite. MIT. |
-| **djAI** (this fork) | `SkinyShark` | 20 MHz wide analog RX path; constant-60 fps NTSC rework (gap-fill + flywheel + RT decoder); ~2.4× faster MJPEG DVR encoder; antenna-diversity auto-select + HUD; 18-step gain table + in-stream AGC; NTSC colour/parity/DC-tracker demod fixes; recordings to the real SD card; and the in-goggles MJPEG recordings player (decoder + playback engine + menu). |
+| **[AnalG3N](https://codeberg.org/yi5/AnalG3N)** | **[`yi5`](https://codeberg.org/yi5/AnalG3N)** ([GitHub mirror](https://github.com/0x796935/AnalG3N)) | The internal 5.8 GHz analog VRX, SD-card DVR, v9.1 4-strip beam-raced pipeline, OLED VSync genlock, native cascade UI, USB screen mirror, and the full QoL suite. MIT at the forked v9.1 (upstream is now GPL-3.0-or-later). |
+| **djAI** (this fork) | `SkinyShark` | 20 MHz wide analog RX path; constant-60 fps NTSC rework (gap-fill + flywheel + RT decoder); ~2.4× faster MJPEG DVR encoder; live antenna switch diversity + auto-select + HUD; 18-step gain table + in-stream AGC; NTSC colour/parity/DC-tracker demod fixes; recordings to the real SD card; and the in-goggles MJPEG recordings player (decoder + playback engine + menu). |
+| **[stb_image](https://github.com/nothings/stb)** | Sean Barrett | The integer IDCT in the recordings decoder (`sdr/dvr_mjdec.h`) follows stb_image's (public domain / MIT). |
 
 "DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. This is an independent open-source project for personally owned hardware and is **not affiliated with or endorsed by DJI**.
 
@@ -108,6 +109,8 @@ This project stands entirely on the work of others. Please credit them, not this
 ---
 
 ## Quick Start
+
+> **Note:** the prebuilt binaries in `installer/payload/` are still the upstream AnalG3N v9.1 build and do **not** contain this fork's changes yet. To run the fork, build it from source (`sdr/build.sh` and `make -C mods mods`) and use Option B, which deploys what you built — or refresh the payload first with `installer/build_payload.sh`.
 
 ### Option A — One-Click Permanent Install (DJI Goggles 3)
 
@@ -158,7 +161,7 @@ No PC or phone needed after install — everything runs natively on the goggles:
 
 ## Attribution
 
-djAI is **open source under the MIT License**, the same terms as its upstream — see [`LICENSE`](./LICENSE) and [`mods/NOTICE`](./mods/NOTICE). The original MIT copyright notice is preserved there.
+djAI is **open source under the MIT License** — see [`LICENSE`](./LICENSE) and [`mods/NOTICE`](./mods/NOTICE). It is based on the **MIT-licensed AnalG3N v9.1** snapshot; the original MIT copyright notice is preserved there. Note that upstream AnalG3N has since been **relicensed to GPL-3.0-or-later** for its newer versions, which are not part of this fork.
 
 - djAI is an independent fork of **[AnalG3N](https://codeberg.org/yi5/AnalG3N)** by **`yi5`**,
 - which is derived from **[OpenDJI](https://github.com/LAP87/OpenDJI)** by **`LAP87`** (`Copyright (c) 2026 LAP87`, MIT).
