@@ -37,6 +37,7 @@ jobs:
           pip install pyinstaller pyusb pillow certifi libusb-package
 
       - name: Stage WinUSB driver helper (wdi-simple, pinned + verified)
+        shell: bash
         run: |
           pip install "capablerobot-usbregister==1.3.1.2"
           python - << 'EOF'
