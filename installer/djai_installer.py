@@ -85,8 +85,9 @@ C_ACTION  = "#f0c040"   # the "do this now" highlight
 # A card: title, body lines, highlight colour, and the buttons it offers.
 # Buttons are (label, action-key); the GUI knows how to run each action-key.
 # ----------------------------------------------------------------------------
-def card(title, body, color=C_ACTION, buttons=(("Try again", "retry"),)):
-    return {"title": title, "body": body, "color": color, "buttons": list(buttons)}
+def card(title, body, color=C_ACTION, buttons=(("Try again", "retry"),), icon=None):
+    return {"title": title, "body": body, "color": color,
+            "buttons": list(buttons), "icon": icon}
 
 # Patterns matched (case-insensitive substring) against a finished step's
 # combined stdout+stderr, in order. First hit wins. These encode every failure
@@ -114,13 +115,11 @@ ERROR_PATTERNS = [
          "",
          "Replug the USB-C cable once, then try again."],
         buttons=(("Cable replugged → try again", "retry"),))),
-    ("waiting for dji", card(
-        "Goggles not in data mode",
-        ["The goggles aren't coming through over USB (DUML/ADB).",
-         "",
-         "Typical after a permissive poke: the USB \"sticks\".",
-         "→ Unplug and replug the goggles' USB cable once, then try again."],
-        color=C_WARN, buttons=(("Cable replugged → try again", "retry"),))),
+    # NOTE: no "waiting for dji" pattern here on purpose. That line
+    # ("Waiting for DJI Goggles 3 over USB-C ...") is printed at the START of
+    # every connect, including successful ones, so matching it flagged a good
+    # connection as a failure. A genuine stuck wait is handled by the watchdog
+    # timeout / Cancel instead, which never reaches classify().
 
     # --- DUML / first-time ADB enable -------------------------------------
     ("winusb", card(
@@ -303,10 +302,10 @@ STEPS = {
         "cmd":   [USB_PY, str(INSTALLER_PY), "--status", "--yes"],
         "success": ["status", "firmware", "rf-state", "stock", "installed"],
         "on_success": card(
-            "Connected",
-            ["Status updated above. Continue with \"Test analog\" (no risk)",
+            "Goggles connected",
+            ["ADB root is active. Continue with \"Test analog\" (no risk)",
              "or \"Install djAI\" (permanent)."],
-            color=C_OK, buttons=(("OK", "dismiss"),)),
+            color=C_OK, buttons=(("OK", "dismiss"),), icon="✓"),
     },
     "ramtest": {
         "label": "2  Test analog  (RAM, no reboot)",
@@ -596,6 +595,7 @@ def build_gui():
     f_mono = tkfont.Font(family=MONO_F, size=12)
     f_card = tkfont.Font(family=UI_F, size=13)
     f_cardt= tkfont.Font(family=UI_F, size=16, weight="bold")
+    f_icon = tkfont.Font(family=UI_F, size=58, weight="bold")
     f_chip = tkfont.Font(family=UI_F, size=12, weight="bold")
     f_sect = tkfont.Font(family=UI_F, size=11, weight="bold")
     f_glyph= tkfont.Font(family=UI_F, size=17, weight="bold")
@@ -742,6 +742,8 @@ def build_gui():
     card_bar.pack(side="left", fill="y")
     card_in = tk.Frame(card_fr, bg=C_PANEL)
     card_in.pack(side="left", fill="both", expand=True)
+    card_icon = tk.Label(card_in, font=f_icon, bg=C_PANEL, anchor="center",
+                         justify="center")
     card_title = tk.Label(card_in, font=f_cardt, bg=C_PANEL, anchor="w",
                            justify="left")
     card_body = tk.Label(card_in, font=f_card, bg=C_PANEL, fg=C_TEXT,
@@ -767,6 +769,12 @@ def build_gui():
                 pass
         card_fr.config(highlightbackground=c["color"], highlightcolor=c["color"])
         card_bar.config(bg=c["color"])
+        icon = c.get("icon")
+        if icon:
+            card_icon.config(text=icon, fg=c["color"])
+            card_icon.pack(fill="x", padx=18, pady=(16, 0), before=card_title)
+        else:
+            card_icon.pack_forget()
         card_title.config(text=c["title"], fg=c["color"])
         card_body.config(text="\n".join(c["body"]))
         for w in card_btns.winfo_children():
