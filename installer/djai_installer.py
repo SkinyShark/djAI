@@ -300,32 +300,32 @@ STEPS = {
     },
     "video_pull": {
         "label": "Aufnahmen holen   (Brille → PC)",
-        "desc":  "DVR-Clips holen — legt automatisch »djAI/<Datum>« im gewählten Ordner an.",
+        "desc":  "DVR-Clips holen — direkt als djAI_*.avi in einen »djAI_<Datum>«-Ordner.",
         "pick": "dir",
-        # Auto-create a dated djAI folder: <gewählter Ordner>/djAI_JJJJ-MM-TT/ , with
-        # the clips flat inside (no nested AnalG3N/djAI subfolder) and EVERY clip
-        # renamed to djAI_NNNN.avi -- so even legacy clips still named AnalG3N_ on
-        # the card arrive on the PC as djAI. Pulls both the current djAI DVR dir
-        # and any old AnalG3N dir.
+        # Pull each clip INDIVIDUALLY straight to its final djAI_NNNN.avi name. We do
+        # NOT 'adb pull <dir>' because that first creates a DCIM-named subfolder
+        # (AnalG3N/) on the PC and fills it over ~hundreds of MB before any rename
+        # could run -- so the user would see an AnalG3N folder appear mid-download.
+        # Listing + per-file pull means no intermediate subfolder ever exists, not
+        # for a second. Legacy AnalG3N_ clips get the djAI_ name on the way in.
         "shell": 'DST="{PICK}/djAI_$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
                  'echo "[i] Ziel-Ordner: $DST" && GOT=0; '
-                 'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /sdcard/DCIM/djAI '
-                 '/mnt/media_rw/sdcard0/DCIM/AnalG3N /sdcard/DCIM/AnalG3N; do '
-                 'adb pull "$SRC" "$DST" 2>/dev/null && GOT=1; done; '
-                 # Flatten every .avi (from any pulled subdir) into $DST and rename
-                 # AnalG3N_* -> djAI_*, then hard-remove the leftover subfolders so
-                 # no AnalG3N (or djAI) subdir and no thumbnail/playlist junk remain.
-                 'find "$DST" -type f -name "*.avi" | while IFS= read -r f; do '
-                 'nn=$(basename "$f" | sed "s/^AnalG3N_/djAI_/"); '
-                 '[ "$f" = "$DST/$nn" ] || mv -f "$f" "$DST/$nn" 2>/dev/null; done; '
-                 'rm -rf "$DST/djAI" "$DST/AnalG3N" 2>/dev/null; '
+                 'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /mnt/media_rw/sdcard0/DCIM/AnalG3N '
+                 '/sdcard/DCIM/djAI /sdcard/DCIM/AnalG3N; do '
+                 'for name in $(adb shell ls "$SRC" 2>/dev/null | tr -d "\\r"); do '
+                 'case "$name" in *.avi) '
+                 'out=$(printf "%s" "$name" | sed "s/^AnalG3N_/djAI_/"); '
+                 'adb pull "$SRC/$name" "$DST/$out" >/dev/null 2>&1 && { '
+                 'GOT=1; echo "[i]   $name -> $out"; } ;; esac; '
+                 'done; done; '
                  'n=$(ls "$DST"/*.avi 2>/dev/null | wc -l | tr -d " "); '
-                 '[ "$GOT" = 1 ] && echo "[ok] $n Clips in $DST (als djAI_*.avi)" '
+                 '[ "$GOT" = 1 ] && echo "[ok] $n Clips direkt als djAI_*.avi in $DST" '
                  '|| echo "[i] keine Aufnahmen auf der Brille gefunden"',
-        "success": ["[ok] Aufnahmen", "keine Aufnahmen", "pulled"],
+        "success": ["[ok]", "keine Aufnahmen"],
         "on_success": card(
             "Aufnahmen geholt",
-            ["Die Clips liegen flach im Ordner »djAI_<Datum>« im gewählten Ordner."],
+            ["Die Clips liegen als djAI_*.avi direkt im Ordner »djAI_<Datum>«.",
+             "Kein AnalG3N-Unterordner — zu keinem Zeitpunkt."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_screen": {
