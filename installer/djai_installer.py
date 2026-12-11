@@ -1249,6 +1249,23 @@ def build_gui():
                     buf.append(ln); q.put(("line", ln))
                 q.put(("done", 0))
                 return
+            # Auto-provision helper binaries this step needs but that aren't
+            # present yet (adb/ffmpeg/ffplay/toolya). One-time download +
+            # SHA-256 verify into the per-user bin dir (already on run_env PATH).
+            # Only installable components are fetched; a hard-missing one still
+            # falls to the guidance card from run_step's pre-flight check.
+            if _deps is not None:
+                _want = list(step.get("needs", []))
+                # toolya: only if the app hasn't already resolved one (bundled /
+                # local / PATH) -- avoids re-downloading what we ship.
+                if step.get("needs_toolya") and not toolya_path:
+                    _want.append("toolya")
+                for _bin in _want:
+                    if not _deps.have(_bin) and _deps.can_install(_bin):
+                        q.put(("line", f"[i] getting {_bin} (one-time download)…"))
+                        if not _deps.install_for(
+                                _bin, log=lambda l: q.put(("line", l))):
+                            q.put(("line", f"[!] could not install {_bin}"))
             # Optional cleanup first: turn off this feature's own leftovers from
             # an earlier run (a stale mirror/cast/ffplay that would clash). Always
             # runs, result ignored.
@@ -1346,7 +1363,8 @@ def build_gui():
                                [f"Expected: {RAM_SCRIPT}"],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
-            if step.get("needs_toolya") and not toolya_path:
+            if step.get("needs_toolya") and not toolya_path \
+                    and not (_deps and _deps.can_install("toolya")):
                 show_card(card(
                     "toolya not found",
                     ["SELinux permissive needs \"toolya\".",
@@ -1356,7 +1374,9 @@ def build_gui():
                     color=C_WARN, buttons=(("OK", "dismiss"),)))
                 return
             for binname in step.get("needs", []):
-                if shutil.which(binname) is None:
+                have = bool(_deps.have(binname)) if _deps \
+                    else (shutil.which(binname) is not None)
+                if not have and not (_deps and _deps.can_install(binname)):
                     show_card(card(
                         f"{binname} missing",
                         ["Live view / video import needs ffmpeg",
@@ -1393,7 +1413,10 @@ def build_gui():
             if fmt is None:
                 return  # cancelled
             running["fmt"] = fmt
-            if fmt == "mp4" and shutil.which("ffmpeg") is None:
+            _have_ff = bool(_deps.have("ffmpeg")) if _deps \
+                else (shutil.which("ffmpeg") is not None)
+            if fmt == "mp4" and not _have_ff \
+                    and not (_deps and _deps.can_install("ffmpeg")):
                 show_card(card(
                     "ffmpeg missing",
                     ["MP4 download re-encodes with ffmpeg (H.264), which isn't",

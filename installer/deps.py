@@ -134,6 +134,31 @@ def missing(required: list[str] | None = None) -> list[str]:
     return [n for n in req if n in st and not st[n]["present"]]
 
 
+# ---- lookups by provided binary (what the GUI's `needs` lists use) ---------
+def provider_of(binary: str) -> str:
+    """Name of the catalog component that provides `binary` (e.g. 'ffmpeg'->'ffmpeg',
+    'ffplay'->'ffplay'); '' if none on this platform."""
+    for name, spec in _catalog().items():
+        if binary in spec["provides"]:
+            return name
+    return ""
+
+
+def can_install(binary: str) -> bool:
+    """True if we can auto-download a component that provides `binary`."""
+    name = provider_of(binary)
+    if not name:
+        return False
+    spec = _catalog()[name]
+    return bool(spec.get("url") and spec.get("sha256"))
+
+
+def install_for(binary: str, log=print) -> bool:
+    """Download+install the component that provides `binary`."""
+    name = provider_of(binary)
+    return install_one(name, log) if name else False
+
+
 # ---- download + verify + extract -------------------------------------------
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
