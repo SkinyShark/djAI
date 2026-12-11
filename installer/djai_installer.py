@@ -535,6 +535,9 @@ STEPS = {
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
         "stoppable": True,
+        # Stay in the djAI.app session so macOS names the screen-recording
+        # permission "djAI" (not a detached "python3.12"). Stopped by pattern.
+        "no_setsid": True,
         "end_is_success": True,
         "success": [],
         "on_success": card(
@@ -1125,14 +1128,16 @@ def build_gui():
         run_env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(
             _dyld + ([prev] if prev else []))
 
-    def _run_one(spec, is_shell, buf):
+    def _run_one(spec, is_shell, buf, new_session=True):
         """Run one command (list or shell string), stream it, return rc.
-        Starts a new session so a long step (screen cast) can be stopped by
-        killing the whole process group."""
+        Starts a new session (default) so a step can be stopped by killing the
+        whole process group. The screen cast runs with new_session=False so it
+        stays in the djAI.app session -- macOS then attributes screen recording
+        to "djAI", not a detached "python3.12"; it's stopped by pattern instead."""
         proc = subprocess.Popen(
             spec, shell=is_shell, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO),
-            env=run_env, start_new_session=True)
+            env=run_env, start_new_session=new_session)
         running["proc"] = proc
         try:
             for ln in proc.stdout:
@@ -1181,7 +1186,8 @@ def build_gui():
                     if rc != 0:
                         break
             elif step.get("shell"):
-                rc = _run_one(_subst(step["shell"]), True, buf)
+                rc = _run_one(_subst(step["shell"]), True, buf,
+                              new_session=not step.get("no_setsid"))
             else:
                 rc = _run_one(step["cmd"], False, buf)
             # Optional cleanup (e.g. append live-stop) — always runs.
@@ -1322,6 +1328,7 @@ def build_gui():
         running["buf"] = []
         running["stopped"] = False
         running["timed_out"] = False
+        running["no_setsid"] = bool(STEPS[step_key].get("no_setsid"))
         # A fresh user-initiated step clears any pending "resume after activate".
         # The activation steps keep it so the feature can continue afterwards.
         if step_key not in ("auto_connect", "auto_deploy"):
@@ -1480,6 +1487,25 @@ def build_gui():
         running["stopped"] = True
         proc = running.get("proc")
         if not proc:
+            return
+        # The screen cast runs IN the app's own session (so macOS names the
+        # permission "djAI"), so we must NOT kill its process group -- that is the
+        # GUI's group. Kill the cast tree by pattern instead: ep_send's TERM
+        # handler stops ffmpeg, and eyepiece_start.sh's trap restores the goggles.
+        if running.get("no_setsid"):
+            def _sweep(sig):
+                subprocess.run(
+                    'pkill -%s -f "eyepiece_start.sh"; '
+                    'pkill -%s -f "ep_send.py"; '
+                    'pkill -%s -f "ffmpeg -hide_banner -loglevel error -f avfoundation"'
+                    % (sig, sig, sig),
+                    shell=True, env=run_env, timeout=5,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                _sweep("TERM")
+            except Exception:
+                pass
+            root.after(2500, lambda: _sweep("KILL"))  # harmless if already gone
             return
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)

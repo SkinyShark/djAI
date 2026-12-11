@@ -48,10 +48,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 # Launcher: cd into the repo and run the GUI with this machine's python.
+# NOTE: do NOT 'exec' python here. If we exec, this bundle executable is replaced
+# by the python binary and macOS loses the djAI.app identity -- screen-recording
+# then shows up as a bare "python3.12" (with a "?" icon) instead of "djAI". By
+# staying alive as the bundle's main process, macOS attributes the app (and the
+# screen cast's child processes) to djAI.
 cat > "$APP/Contents/MacOS/djAI" <<LAUNCH
 #!/bin/bash
 cd "$REPO"
-exec "$PY" "installer/djai_installer.py"
+"$PY" "installer/djai_installer.py"
 LAUNCH
 chmod +x "$APP/Contents/MacOS/djAI"
 
