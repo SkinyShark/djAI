@@ -40,6 +40,10 @@ datas = collect("tools", "tools") + collect("installer/assets", "installer/asset
 datas += [(str(REPO / "installer" / "installer.py"), "installer")]
 datas += collect("installer/payload", "installer/payload")
 datas += collect("sdr", "sdr")
+# UI mods: compiled mods/build/*.so (gitignored) + themes/wallpapers. Shipped so
+# the overlay can supply the .so the GitHub tarball lacks, and so a test build
+# (DJAI_REPO_ONLY) can deploy everything straight from the app.
+datas += collect("mods", "mods")
 
 # libusb backend dylib (resolve the Homebrew symlink to the real file).
 _libusb = os.path.realpath("/opt/homebrew/lib/libusb-1.0.0.dylib")
@@ -52,6 +56,12 @@ _toolya = str(REPO / "tools" / "bin" / "toolya")
 if os.environ.get("DJAI_BUNDLE_TOOLYA") == "1" and os.path.exists(_toolya):
     binaries.append((_toolya, "tools/bin"))  # _MEIPASS/tools/bin/toolya (resolve_toolya)
     print("djai.spec: TEST build -- bundling toolya (do NOT distribute)")
+    # Marker: run the bundled goggles code directly (don't download main), so the
+    # test build exercises local changes. Never present in a distributed build.
+    import tempfile as _tf
+    _mk = os.path.join(_tf.mkdtemp(), ".use_bundle")
+    open(_mk, "w").write("test build: run goggles code from the bundle\n")
+    datas.append((_mk, "installer"))         # -> _MEIPASS/installer/.use_bundle
 
 a = Analysis(
     ["djai_app.py"],

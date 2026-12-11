@@ -370,7 +370,14 @@ ENSURE_READY = (
 # checkout of that ref. {PY} is substituted to the libusb python at runtime.
 def STAGE_FROM_MAIN(run_cmd):
     return (
-        'set -e; STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; OK=0; '
+        'set -e; '
+        # Test build (installer/.use_bundle present -> DJAI_REPO_ONLY=1): run the
+        # goggles code shipped in the app, so a local build tests local changes
+        # without going through main. Production builds skip this and fetch main.
+        'if [ "$DJAI_REPO_ONLY" = 1 ] && [ -f "$DJAI_REPO/installer/installer.py" ]; then '
+        'echo "[i] TEST build: using the goggles code bundled in the app"; '
+        'cd "$DJAI_REPO"; ' + run_cmd + '; exit $?; fi; '
+        'STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; OK=0; '
         # Developer / source checkout: use git (fast, offline-capable, any ref).
         'if git rev-parse --git-dir >/dev/null 2>&1; then '
         'REF="${DJAI_REF:-origin/main}"; '
@@ -388,13 +395,14 @@ def STAGE_FROM_MAIN(run_cmd):
         # Use the fetched copy; else fall back to the code shipped in the app
         # (DJAI_REPO) so install still works offline / if GitHub is unreachable.
         'if [ "$OK" = 1 ]; then cd "$STAGE"; '
-        # The GitHub tarball carries source + scripts but NOT the compiled SDR
-        # artifacts (s2_ap_hook*.bin, s2_usb3_ctl, s2_sdr_daemon, libodji_boot.so,
-        # ...), which are gitignored build outputs. Overlay the matching binaries
-        # the app ships (DJAI_REPO/sdr) for any that the download didn't provide.
-        'if [ -n "$DJAI_REPO" ] && [ -d "$DJAI_REPO/sdr" ]; then '
-        'for f in "$DJAI_REPO"/sdr/*; do [ -f "$f" ] || continue; '
-        'b="sdr/$(basename "$f")"; [ -e "$b" ] || cp "$f" "$b"; done; fi; '
+        # The GitHub tarball carries source + scripts but NOT the compiled build
+        # outputs (gitignored): SDR binaries (sdr/s2_*, libodji_boot.so) and the
+        # UI mods (mods/build/*.so). Overlay the matching artifacts the app ships
+        # for any that the download didn't provide.
+        'if [ -n "$DJAI_REPO" ]; then for d in sdr mods/build; do '
+        '[ -d "$DJAI_REPO/$d" ] || continue; mkdir -p "$d"; '
+        'for f in "$DJAI_REPO/$d"/*; do [ -f "$f" ] || continue; '
+        'b="$d/$(basename "$f")"; [ -e "$b" ] || cp "$f" "$b"; done; done; fi; '
         'elif [ -n "$DJAI_REPO" ] && [ -f "$DJAI_REPO/installer/installer.py" ]; then '
         'echo "[i] GitHub unreachable - using the goggles code bundled in the app."; '
         'cd "$DJAI_REPO"; '
@@ -1218,6 +1226,10 @@ def build_gui():
     # The goggles code shipped inside the app (bundle) / repo (dev): STAGE_FROM_MAIN
     # falls back to it when GitHub can't be reached.
     run_env["DJAI_REPO"] = str(REPO)
+    # Test builds carry installer/.use_bundle -> run the bundled goggles code
+    # directly instead of downloading main (tests local changes before they ship).
+    if (HERE / ".use_bundle").exists():
+        run_env["DJAI_REPO_ONLY"] = "1"
     if toolya_path:
         run_env["ODJI_TOOLYA"] = toolya_path
     # Extra safety for libusb discovery (used if USB_PY falls back to the

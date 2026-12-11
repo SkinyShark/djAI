@@ -60,5 +60,8 @@ while [ "$i" -lt 10 ]; do
     is_live && { echo "ensure-live: OK (link=1 signal=$(sv signal_db)dBm fps=$(sv live_fps))"; exit 0; }
 done
 
-echo "ensure-live: FAILED — analog set and hook up, but no lock (signal=$(sv signal_db)dBm). Check the VTX is powered and in range; pick its band/channel in the djAI menu, then try again."
-exit 1
+# No carrier yet is the normal starting state, not a failure: analog is set up
+# and the djAI menu is live. Land the user in the menu to pick a band/channel
+# themselves (or power the VTX) -- don't force-lock a feed or error out.
+echo "ensure-live: ready — analog is set up and the djAI menu is live (no signal locked yet, signal=$(sv signal_db)dBm). Open the djAI menu on the goggles (hold the stick UP ~0.7s) and pick your band/channel, or power your VTX."
+exit 0
