@@ -204,6 +204,8 @@ typedef struct {
     int channel_panel;    /* 1 = full 11x8 Channel Grid overlay */
     int clip_panel;       /* 1 = recordings gallery overlay (thumbnail grid) */
     int clip_sel;         /* gallery cursor: index into g_play_clips[] */
+    int clip_menu;        /* 1 = per-clip dropdown (Open/Delete/Cancel) open over the gallery */
+    int clip_menu_sel;    /* dropdown cursor: 0=Open 1=Delete 2=Cancel */
     int stats;            /* 1 = Live Telemetry & Pipeline Stats overlay */
     int chan_band, chan_ch;
 
@@ -1658,6 +1660,7 @@ static void am_open_clip_gallery(am_ui_t *ui)
     for (int i = 0; i < AM_CLIP_PAGE; i++) g_thumbs[i].clip = 0;   /* reload from disk */
     ui->clip_sel = am_clampi(g_play_sel_idx, 0, g_play_clip_n > 0 ? g_play_clip_n - 1 : 0);
     ui->clip_panel = 1;
+    ui->clip_menu = 0;             /* always open the gallery without a stale dropdown */
     am_thumbs_sync(ui->clip_sel);
 }
 
@@ -1669,7 +1672,7 @@ static void am_draw_clip_gallery(uint32_t *fb, int stride, const am_theme_t *t,
     am_draw_glass_box(fb, stride, r, t, alpha, t->border, 58);
 
     am_text(fb, stride, r.x + 24, r.y + 22, "RECORDINGS", 2, t->text);
-    const char *hint = "ARROWS MOVE   OK PLAY   BACK RETURN";
+    const char *hint = "ARROWS MOVE   OK OPTIONS   BACK RETURN";
     am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
 
     int n = g_play_clip_n;
@@ -1727,6 +1730,27 @@ static void am_draw_clip_gallery(uint32_t *fb, int stride, const am_theme_t *t,
              n > 0 ? g_play_clips[sel] : 0, n > 0 ? sel + 1 : 0, n,
              sel / AM_CLIP_PAGE + 1, pages > 0 ? pages : 1);
     am_text(fb, stride, r.x + 26, r.y + r.h - 36, foot, 2, t->data);
+
+    if (ui->clip_menu) {
+        int bw = 280, bh2 = 172;
+        int bx = r.x + (r.w - bw) / 2;
+        int by2 = r.y + (r.h - bh2) / 2;
+        am_rect_t mb = { .x = bx, .y = by2, .w = bw, .h = bh2 };
+        am_draw_glass_box(fb, stride, mb, t, am_clampi(t->bg_alpha + 50, 190, 255), t->accent, 64);
+        char ttl[24];
+        snprintf(ttl, sizeof ttl, "CLIP %04d", n > 0 ? g_play_clips[sel] : 0);
+        am_text(fb, stride, bx + 22, by2 + 20, ttl, 2, t->text);
+        static const char *opt[3] = { "OPEN", "DELETE", "CANCEL" };
+        for (int o = 0; o < 3; o++) {
+            int oy = by2 + 56 + o * 34;
+            int on = (o == ui->clip_menu_sel);
+            if (on) am_round_blend_rect(fb, stride, bx + 14, oy - 6, bw - 28, 30, 6, t->accent, 96);
+            am_text(fb, stride, bx + 30, oy, opt[o], 2,
+                    on ? t->text : (o == 1 ? t->data : t->quiet));
+        }
+        const char *mh = "UP/DOWN   OK SELECT   BACK CANCEL";
+        am_text(fb, stride, bx + (bw - am_text_w(mh, 1)) / 2, by2 + bh2 - 22, mh, 1, t->quiet);
+    }
 }
 
 static void am_draw_channel_grid(uint32_t *fb, int stride, const am_theme_t *t,
@@ -2282,6 +2306,7 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             return AM_RES_NONE;
         }
         if (ui->clip_panel) {
+            if (ui->clip_menu) { ui->clip_menu = 0; return AM_RES_NONE; }
             ui->clip_panel = 0;
             return AM_RES_NONE;
         }
@@ -2311,8 +2336,38 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
     /* ---- Recordings gallery overlay (4x3 thumbnails per page) ---- */
     if (ui->clip_panel) {
         int n = g_play_clip_n;
-        if (n <= 0) { ui->clip_panel = 0; return AM_RES_NONE; }
+        if (n <= 0) { ui->clip_panel = 0; ui->clip_menu = 0; return AM_RES_NONE; }
         int sel = am_clampi(ui->clip_sel, 0, n - 1);
+        if (ui->clip_menu) {
+            /* Per-clip dropdown: 0=Open 1=Delete 2=Cancel. OK on Open = "second click plays". */
+            if (key == 108)      { ui->clip_menu_sel = (ui->clip_menu_sel + 2) % 3; ui->tick_kind = 1; }
+            else if (key == 103) { ui->clip_menu_sel = (ui->clip_menu_sel + 1) % 3; ui->tick_kind = 1; }
+            else if (key == 28) {
+                if (ui->clip_menu_sel == 0) {            /* Open / Play */
+                    g_play_sel_idx = sel; ui->clip_sel = sel;
+                    ui->clip_panel = 0; ui->clip_menu = 0; ui->tick_kind = 2;
+                    snprintf(ui->action, sizeof ui->action, "play %d", g_play_clips[sel]);
+                    am_toast(ui, "PLAYING RECORDING...");
+                    return AM_RES_APPLY_CLOSE;
+                } else if (ui->clip_menu_sel == 1) {     /* Delete */
+                    snprintf(ui->action, sizeof ui->action, "play-del %d", g_play_clips[sel]);
+                    for (int k = sel; k < n - 1; k++) g_play_clips[k] = g_play_clips[k + 1];
+                    g_play_clip_n = n - 1;
+                    ui->clip_menu = 0; ui->tick_kind = 2;
+                    am_toast(ui, "RECORDING DELETED");
+                    if (g_play_clip_n <= 0) { ui->clip_panel = 0; g_play_sel_idx = 0; ui->clip_sel = 0; }
+                    else {
+                        if (sel >= g_play_clip_n) sel = g_play_clip_n - 1;
+                        ui->clip_sel = sel; g_play_sel_idx = sel; am_thumbs_sync(sel);
+                    }
+                    return AM_RES_APPLY;                 /* send play-del, keep gallery open */
+                } else {                                 /* Cancel */
+                    ui->clip_menu = 0; ui->tick_kind = 3;
+                }
+            }
+            ui->clip_sel = sel;
+            return AM_RES_NONE;
+        }
         if (key == 106)      { sel = (sel + n - 1) % n; ui->tick_kind = 1; }
         else if (key == 105) { sel = (sel + 1) % n;     ui->tick_kind = 1; }
         else if (key == 108) { if (sel >= AM_CLIP_COLS) sel -= AM_CLIP_COLS; ui->tick_kind = 1; }
@@ -2323,11 +2378,9 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         } else if (key == 28) {
             g_play_sel_idx = sel;
             ui->clip_sel = sel;
-            ui->clip_panel = 0;
+            ui->clip_menu = 1; ui->clip_menu_sel = 0;    /* OK opens the per-clip dropdown */
             ui->tick_kind = 2;
-            snprintf(ui->action, sizeof ui->action, "play %d", g_play_clips[sel]);
-            am_toast(ui, "PLAYING RECORDING...");
-            return AM_RES_APPLY_CLOSE;
+            return AM_RES_NONE;
         }
         ui->clip_sel = sel;
         am_thumbs_sync(sel);

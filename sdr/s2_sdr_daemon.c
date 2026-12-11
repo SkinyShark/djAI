@@ -1064,29 +1064,67 @@ static void px_text_buf(u32 *dst, u32 x, u32 y, const char *s, u32 col)
     }
 }
 
-/* On-screen transport bar drawn onto a decoded playback frame (640x360 ARGB8888):
- * two visible buttons so clip playback has real controls, not hidden shortcuts.
- * OK toggles play/pause, BACK stops and returns to the gallery. Switching clips
- * is done from the gallery, not from inside a playing video. */
+/* Playback position & state globals (used by the transport bar and the play worker). */
+static volatile int g_play_paused;
+static volatile s32 g_play_seek_f = -1;
+static volatile u32 g_play_nframes;
+static volatile u32 g_play_uspf = 33333u;
+static volatile u32 g_play_num  = 1u;
+static volatile u32 g_play_cur_f;        /* current frame index, for the timeline + relative seek */
+
+/* M:SS formatter for the transport bar's time readout. Returns the end pointer. */
+static char *fmt_mmss(char *p, u32 sec)
+{
+    u32 m = sec / 60u, s = sec % 60u;
+    if (m >= 10u) *p++ = (char)('0' + (m / 10u) % 10u);
+    *p++ = (char)('0' + m % 10u);
+    *p++ = ':';
+    *p++ = (char)('0' + (s / 10u) % 10u);
+    *p++ = (char)('0' + s % 10u);
+    return p;
+}
+
+/* On-screen player transport drawn onto a decoded playback frame (640x360 ARGB8888):
+ * a timeline/progress bar with play|pause + stop icons and an elapsed/total readout.
+ * OK = play/pause, LEFT/RIGHT = seek -/+ 5 s, BACK = stop & back to the gallery. */
 static void play_draw_transport(u32 *buf)
 {
-    const u32 col_box = 0xff0b1420u;   /* dark button body   */
-    const u32 col_rim = 0xff2f4a62u;   /* button border      */
-    const u32 col_txt = 0xffffffffu;   /* white label        */
-    const u32 by = CANVAS_H - 28u, bh = 20u;
-    struct { u32 x, w; const char *s; } btn[2] = {
-        { 226u, 100u, "OK  PLAY/PAUSE" },
-        { 338u,  76u, "BACK  STOP"     },
-    };
-    for (int k = 0; k < 2; k++) {
-        u32 x = btn[k].x, w = btn[k].w;
-        px_fill_buf(buf, x, by, w, bh, col_box);
-        px_fill_buf(buf, x, by, w, 1u, col_rim);
-        px_fill_buf(buf, x, by + bh - 1u, w, 1u, col_rim);
-        px_fill_buf(buf, x, by, 1u, bh, col_rim);
-        px_fill_buf(buf, x + w - 1u, by, 1u, bh, col_rim);
-        px_text_buf(buf, x + 8u, by + 7u, btn[k].s, col_txt);
+    const u32 col_bar   = 0xff0a1119u;   /* control bar background */
+    const u32 col_track = 0xff203842u;   /* timeline track         */
+    const u32 col_fill  = 0xff53b9cfu;   /* elapsed fill (cyan)    */
+    const u32 col_knob  = 0xffd8f0f4u;   /* playhead knob          */
+    const u32 col_ico   = 0xffe6f4f6u;   /* play/pause/stop icons  */
+    const u32 col_txt   = 0xffbfe0e6u;   /* time readout           */
+    const u32 y0 = CANVAS_H - 40u, bh = 40u;
+    px_fill_buf(buf, 0u, y0, CANVAS_W, bh, col_bar);
+
+    const u32 icy = y0 + 12u;            /* icon block: 16 px tall */
+    if (g_play_paused) {                 /* play triangle (points right) */
+        for (u32 r = 0u; r < 16u; r++) {
+            u32 dd = (r < 8u) ? r : (15u - r);
+            px_fill_buf(buf, 22u, icy + r, (dd * 14u) / 8u + 1u, 1u, col_ico);
+        }
+    } else {                             /* pause: two vertical bars */
+        px_fill_buf(buf, 22u, icy, 5u, 16u, col_ico);
+        px_fill_buf(buf, 31u, icy, 5u, 16u, col_ico);
     }
+    px_fill_buf(buf, 50u, icy + 1u, 14u, 14u, col_ico);   /* stop square */
+
+    const u32 tx = 84u, ty = y0 + 18u, th = 4u;
+    const u32 tw = CANVAS_W - tx - 120u;                  /* room for the time readout */
+    px_fill_buf(buf, tx, ty, tw, th, col_track);
+    u32 den = g_play_nframes ? g_play_nframes : 1u;
+    u32 num = g_play_cur_f > den ? den : g_play_cur_f;
+    u32 fw  = (u32)(((u64)tw * num) / den);
+    px_fill_buf(buf, tx, ty, fw, th, col_fill);
+    px_fill_buf(buf, tx + (fw > 3u ? fw - 3u : 0u), ty - 3u, 6u, th + 6u, col_knob);
+
+    u32 uspf = g_play_uspf ? g_play_uspf : 33333u;
+    u32 cs = (u32)(((u64)g_play_cur_f * uspf) / 1000000u);
+    u32 ts = (u32)(((u64)den * uspf) / 1000000u);
+    char tb[20];
+    char *bp = fmt_mmss(tb, cs); *bp++ = '/'; bp = fmt_mmss(bp, ts); *bp = 0;
+    px_text_buf(buf, CANVAS_W - 108u, y0 + 14u, tb, col_txt);
 }
 
 static void px_fill(u32 x, u32 y, u32 w, u32 h, u32 col)
@@ -4084,11 +4122,8 @@ static u32     g_play_siz[DVR_MAX_FRAMES];
 static u8      g_play_stack[131072] __attribute__((aligned(16)));
 static char    g_play_path[160];
 static volatile u32 g_play_gen;
-static volatile int g_play_paused;
-static volatile s32 g_play_seek_f = -1;
-static volatile u32 g_play_nframes;
-static volatile u32 g_play_uspf = 33333u;
-static volatile u32 g_play_num  = 1u;
+/* g_play_paused / g_play_seek_f / g_play_nframes / g_play_uspf / g_play_num / g_play_cur_f
+ * are declared above play_draw_transport so the transport bar can read them. */
 
 static const char *play_dir(void)
 {
@@ -4301,6 +4336,7 @@ static void play_worker_main(void)
                 sleep_ms(150); next_us = now_us(); continue;
             }
             if (i >= g_play_nframes) i = 0u;              /* loop the clip */
+            g_play_cur_f = i;                             /* timeline position for the transport bar */
             if (sys_lseek((int)fd, (s64)g_play_off[i], SEEK_SET) >= 0) {
                 u32 sz = g_play_siz[i], got = 0u;
                 while (got < sz) {
@@ -4925,6 +4961,27 @@ int c_main(int argc, char **argv)
                             s32 sec = parse_dec(line + 10);
                             u32 fps = (g_play_uspf ? 1000000u / g_play_uspf : 30u);
                             g_play_seek_f = (s32)((u32)(sec < 0 ? 0 : sec) * (fps ? fps : 30u));
+                        } else if (starts_with(line, "play-seek-rel ")) {
+                            s32 ds = parse_dec(line + 14);
+                            u32 fps = (g_play_uspf ? 1000000u / g_play_uspf : 30u);
+                            if (!fps) fps = 30u;
+                            s64 tgt = (s64)g_play_cur_f + (s64)ds * (s64)fps;
+                            if (tgt < 0) tgt = 0;
+                            if (g_play_nframes && tgt >= (s64)g_play_nframes) tgt = (s64)g_play_nframes - 1;
+                            g_play_seek_f = (s32)tgt;
+                        } else if (starts_with(line, "play-del ")) {
+                            u32 dn = (u32)parse_dec(line + 9);
+                            if (dn > 0u) {
+                                __atomic_store_n(&g_play_want, 0, __ATOMIC_RELEASE);
+                                sys_unlink(PATH_PLAYING);
+                                char dp[160]; play_build_path(dp, dn); sys_unlink(dp);
+                                char tp[96]; char *tq = buf_str(tp, ODJI_DIR "/thumbs/");
+                                *tq++ = (char)('0' + (dn / 1000u) % 10u); *tq++ = (char)('0' + (dn / 100u) % 10u);
+                                *tq++ = (char)('0' + (dn / 10u) % 10u);   *tq++ = (char)('0' + dn % 10u);
+                                tq = buf_str(tq, ".thm"); *tq = 0; sys_unlink(tp);
+                                play_write_list();
+                                __atomic_store_n(&g_thumb_req, 1, __ATOMIC_SEQ_CST);
+                            }
                         } else if (starts_with(line, "play-list")) {
                             play_write_list();
                             __atomic_store_n(&g_thumb_req, 1, __ATOMIC_SEQ_CST);

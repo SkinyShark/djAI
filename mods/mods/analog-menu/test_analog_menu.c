@@ -387,21 +387,21 @@ int main(int argc, char **argv)
           "OK flips DJI MENU BEEPS immediately");
     ui.qol_dirty = 0;
 
-    /* Verify QoL defaults (O4 cam cal defaults to AUTO 15S + AnalG3N Topo default home wallpaper!) */
+    /* Verify QoL defaults (O4 cam cal defaults to AUTO 15S + djAI Sharkskin default home wallpaper!) */
     am_settings_defaults(&s);
     CHECK(s.hide_cam_cal == 1 && s.sound_vol == 100 && s.sound_pack == 0 && s.night_stock_ui == 0,
           "default O4 cal auto-hide 15s + 100% vol");
-    CHECK(!strcmp(s.home_bg, "analg3n_topo.jpg") && !strcmp(s.idle_bg, "stock") && s.bg_rev == 1,
-          "default home wallpaper is analg3n_topo.jpg");
+    CHECK(!strcmp(s.home_bg, "djai_sharkskin.jpg") && !strcmp(s.idle_bg, "stock") && s.bg_rev == 1,
+          "default home wallpaper is djai_sharkskin.jpg");
     /* Verify true mixed-case 5x7 glyphs so AnalG3N never uppercases 'nal' on OLED */
     CHECK(memcmp(am_glyph('a'), am_glyph('A'), 7) != 0 &&
           memcmp(am_glyph('n'), am_glyph('N'), 7) != 0 &&
           memcmp(am_glyph('l'), am_glyph('L'), 7) != 0,
           "5x7 font renders true lowercase glyphs for AnalG3N");
-    /* Legacy pre-wallpaper conf migrates stock -> analg3n_topo.jpg, explicit bg_rev=1 stock stays stock */
+    /* Legacy pre-wallpaper conf migrates stock -> djai_sharkskin.jpg, explicit bg_rev=1 stock stays stock */
     am_settings_parse("home_bg=stock\n", &s2);
-    CHECK(!strcmp(s2.home_bg, "analg3n_topo.jpg") && s2.bg_rev == 1,
-          "legacy pre-wallpaper conf migrates to analg3n_topo.jpg");
+    CHECK(!strcmp(s2.home_bg, "djai_sharkskin.jpg") && s2.bg_rev == 1,
+          "legacy pre-wallpaper conf migrates to djai_sharkskin.jpg");
     am_settings_parse("home_bg=stock\nbg_rev=1\n", &s2);
     CHECK(!strcmp(s2.home_bg, "stock") && s2.bg_rev == 1,
           "explicit stock selection preserved with bg_rev=1");
@@ -570,12 +570,28 @@ int main(int argc, char **argv)
         am_input(&gu, &s, &st, 103, 1000, g_theme_count);
         CHECK(gu.clip_sel == 13, "DOWN into a short last row lands on the last clip");
         int grc = am_input(&gu, &s, &st, 28, 1000, g_theme_count);
-        CHECK(grc == AM_RES_APPLY_CLOSE && !strcmp(gu.action, "play 114") && gu.clip_panel == 0,
-              "OK plays the selected clip and closes the menu");
+        CHECK(grc == AM_RES_NONE && gu.clip_menu == 1 && gu.clip_menu_sel == 0 && gu.clip_panel == 1,
+              "OK opens the per-clip dropdown on Open");
+        grc = am_input(&gu, &s, &st, 28, 1000, g_theme_count);
+        CHECK(grc == AM_RES_APPLY_CLOSE && !strcmp(gu.action, "play 114") &&
+              gu.clip_panel == 0 && gu.clip_menu == 0,
+              "OK on Open plays the selected clip and closes the menu");
         am_open_clip_gallery(&gu);
         CHECK(gu.clip_sel == 13, "gallery reopens on the clip played last");
         grc = am_input(&gu, &s, &st, 158, 1000, g_theme_count);
         CHECK(grc == AM_RES_NONE && gu.clip_panel == 0, "BACK leaves the gallery, menu stays open");
+
+        /* Dropdown -> DELETE removes the clip locally and queues play-del */
+        am_open_clip_gallery(&gu);
+        gu.clip_sel = 0; g_play_sel_idx = 0;
+        int before = g_play_clip_n;
+        am_input(&gu, &s, &st, 28, 1000, g_theme_count);      /* open dropdown */
+        am_input(&gu, &s, &st, 103, 1000, g_theme_count);     /* DOWN -> Delete */
+        grc = am_input(&gu, &s, &st, 28, 1000, g_theme_count);/* OK -> delete */
+        CHECK(grc == AM_RES_APPLY && !strcmp(gu.action, "play-del 101") &&
+              g_play_clip_n == before - 1 && g_play_clips[0] == 102 &&
+              gu.clip_menu == 0 && gu.clip_panel == 1,
+              "dropdown DELETE removes the clip and keeps the gallery open");
         g_thumb_dir = AM_DIR "/thumbs";
     }
 

@@ -1303,6 +1303,13 @@ static void sv_poll_buttons(int *fds, int nfds,
                     }
                 }
             }
+            /* LEFT (106) / RIGHT (105) on the 5D stick while a clip plays: seek -/+ 5 s. */
+            if ((ev.code == 105u || ev.code == 106u) && ev.value == 1) {
+                if (sv_file_exists(SV_PLAYING)) {
+                    sv_append_cmd(ev.code == 105u ? "play-seek-rel 5" : "play-seek-rel -5");
+                    sv_log("5D %s during clip playback -> seek", ev.code == 105u ? "RIGHT" : "LEFT");
+                }
+            }
             /* Verified on Goggles 3 hardware: physical 5D stick UP emits Linux code 108 */
             if (ev.code == 108u) {
                 if (ev.value == 1) {
