@@ -32,6 +32,16 @@ import shutil
 import time
 from pathlib import Path
 
+# Dependency provisioning (adb/ffmpeg/ffplay/libusb/toolya download). Optional:
+# the app still runs for a user who already has everything on PATH.
+try:
+    import deps as _deps
+except Exception:
+    try:
+        from installer import deps as _deps  # when imported as a package
+    except Exception:
+        _deps = None
+
 # ----------------------------------------------------------------------------
 # Paths — the GUI lives in <repo>/installer/, scripts are siblings / one up.
 # ----------------------------------------------------------------------------
@@ -1185,6 +1195,8 @@ def build_gui():
     # PATH. Looks in the frozen app bundle (PyInstaller _MEIPASS/bin) and in the
     # repo's bin dirs; harmless (skipped) when those don't exist, e.g. in dev.
     _bin_dirs = []
+    if _deps is not None:
+        _bin_dirs.append(str(_deps.bin_dir()))   # per-user downloaded components
     if getattr(sys, "frozen", False):
         _bin_dirs.append(os.path.join(getattr(sys, "_MEIPASS", ""), "bin"))
     _bin_dirs += [str(REPO / "bin"), str(REPO / "tools" / "bin")]
