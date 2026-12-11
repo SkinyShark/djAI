@@ -1161,6 +1161,13 @@ static const char *ant_chain_name(u32 idx)
 static u32 g_live_fps = 0u;
 static u64 g_fps_win_us = 0ULL;
 static u32 g_fps_win_cnt = 0u;
+/* ---- Latency instrumentation: freshest-sample arrival (wake_ts) -> field publish.
+ * Measures OUR software pipeline (USB-in/demod/TBC/blit), NOT camera/VTX or the DJI
+ * panel. g_cap_wake_us is stamped at the window grab (loop ~3388); the per-field delta
+ * is accumulated over a 1 s window and published to analog status as lat_ms_avg/max. */
+static volatile u64 g_cap_wake_us = 0ULL;
+static u32 g_lat_ms_sum = 0u, g_lat_ms_n = 0u, g_lat_ms_max = 0u;
+static volatile u32 g_lat_ms_avg_pub = 0u, g_lat_ms_max_pub = 0u;
 static u32 g_auto_ant_idx = 3u; /* Start on RX1 (0x02), probe all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 
@@ -1386,6 +1393,15 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
 
     u64 tnow = now_us();
     if (is_last) {
+        /* per-field software latency: freshest sample in hand -> publish */
+        u64 cw = g_cap_wake_us;
+        if (cw && tnow > cw) {
+            u32 ms = (u32)((tnow - cw) / 1000ULL);
+            if (ms < 2000u) {          /* ignore absurd outliers (startup / relock) */
+                g_lat_ms_sum += ms; g_lat_ms_n++;
+                if (ms > g_lat_ms_max) g_lat_ms_max = ms;
+            }
+        }
         if (g_fps_win_us == 0ULL) {
             g_fps_win_us = tnow;
             g_fps_win_cnt = 1u;
@@ -1394,6 +1410,9 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
             u64 dt = tnow - g_fps_win_us;
             if (dt >= 1000000ULL) {
                 g_live_fps = (u32)((g_fps_win_cnt * 1000000ULL + (dt >> 1)) / dt);
+                g_lat_ms_avg_pub = g_lat_ms_n ? (g_lat_ms_sum / g_lat_ms_n) : 0u;
+                g_lat_ms_max_pub = g_lat_ms_max;
+                g_lat_ms_sum = 0u; g_lat_ms_n = 0u; g_lat_ms_max = 0u;
                 g_fps_win_us = tnow;
                 g_fps_win_cnt = 0u;
             }
@@ -1713,6 +1732,9 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "\n");
     p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
+    p = buf_str(p, "live_fps=");  p = buf_u64(p, g_live_fps);          p = buf_str(p, "\n");
+    p = buf_str(p, "lat_ms_avg="); p = buf_u64(p, g_lat_ms_avg_pub);   p = buf_str(p, "\n");
+    p = buf_str(p, "lat_ms_max="); p = buf_u64(p, g_lat_ms_max_pub);   p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "recording="); p = buf_u64(p, (u64)(__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "die=");       p = buf_str(p, g_rf_hooked ? "Sparrow2-Analog-RX\n" : "Stock-O4-Digital\n");
@@ -2480,6 +2502,7 @@ static volatile u64   g_bb_wr             = 0ULL;
 static volatile u64   g_bb_epoch_start_wr = 0ULL;
 static volatile u64   g_bb_wake_target    = ~0ULL;
 static volatile u64   g_bb_wake_ts_us     = 0ULL;
+static volatile u64   g_bb_last_write_us  = 0ULL; /* unconditional: time of the most recent ring write (latency cap ref) */
 static volatile u32   g_bb_wake_seq       = 0u;
 static volatile u32   g_bb_epoch          = 0u;
 static volatile u32   g_bb_pk_iq          = 0u;
@@ -2667,6 +2690,7 @@ static void bb_ring_push(const u8 *src, u32 n)
         if (hpb[h] > hpa[h]) bb_ring_fill(wr + hpa[h], hpb[h] - hpa[h], (u8)(g_fill_byte & 0xffu));
     u64 nwr = wr + (u64)n;
     __atomic_store_n(&g_bb_wr, nwr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_last_write_us, now_us(), __ATOMIC_RELAXED); /* latency cap ref */
     u64 tgt = __atomic_load_n(&g_bb_wake_target, __ATOMIC_RELAXED);
     if (nwr >= tgt) {
         __atomic_store_n(&g_bb_wake_ts_us, now_us(), __ATOMIC_RELAXED);
@@ -3386,6 +3410,14 @@ static void demod_worker_main(void)
             }
 
             u64 wake_ts = __atomic_load_n(&g_bb_wake_ts_us, __ATOMIC_RELAXED);
+            {   /* latency cap: write-time of the freshest shown sample (win_end).
+                 * g_bb_last_write_us is the live-edge (g_bb_wr) write time; subtract the
+                 * small edge->win_end gap (samples @ 15.36 MSPS) to land on win_end. */
+                u64 lw  = __atomic_load_n(&g_bb_last_write_us, __ATOMIC_RELAXED);
+                u64 wrn = __atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED);
+                u64 lag_us = (wrn > win_end) ? ((wrn - win_end) * 1000ULL / 15360ULL) : 0ULL;
+                g_cap_wake_us = (lw > lag_us) ? (lw - lag_us) : lw;
+            }
             u64 t_dec0 = now_us();
             /* Pre-wake the parfor helpers: they slept while this thread waited for the strip's samples
              * and now spin (g_par_spin_us) through the serial head of the strip, so the render parfor
