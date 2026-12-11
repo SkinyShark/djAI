@@ -1418,8 +1418,74 @@ def build_gui():
             "standard paths; if a step fails, install adb "
             "(Android platform-tools).", "warn")
 
+    # ---- live USB/ADB connection watch -----------------------------------
+    # So the app notices on its own when the goggles are unplugged or plugged
+    # back in -- without the user running anything. Three states:
+    #   device  = on ADB (connected)
+    #   present = physically on USB but ADB not enabled (e.g. just replugged,
+    #             still in DUML mode)
+    #   absent  = not on USB at all
+    conn_state = {"v": None}
+
+    def _conn_poll():
+        if DEMO or running["flag"]:          # a running step owns the link
+            root.after(2500, _conn_poll); return
+
+        def _apply(now):
+            prev = conn_state["v"]
+            if now == prev:
+                return
+            conn_state["v"] = now
+            if now == "device":
+                set_chip("adb", "ADB: connected", C_OK)
+                if prev in ("present", "absent"):
+                    log("✓ goggles connected", "ok")
+            elif now == "present":
+                set_chip("adb", "ADB: detected (not enabled)", C_WARN)
+                if prev == "device":
+                    log("⚠ goggles link dropped (back in DUML mode)", "warn")
+                elif prev == "absent":
+                    log("• goggles plugged in — start a step and the app "
+                        "connects by itself", "info")
+                    show_card(card(
+                        "Goggles detected",
+                        ["Plugged in again (not on ADB yet). Click what you",
+                         "want — the app enables ADB itself."],
+                        color=C_ACTION, buttons=(("OK", "dismiss"),), icon="🔌"))
+            else:  # absent
+                set_chip("adb", "ADB: disconnected", C_ERR)
+                if prev is not None:
+                    log("⚠ goggles unplugged", "warn")
+                    show_card(card(
+                        "Goggles disconnected",
+                        ["The goggles were unplugged / lost over USB.",
+                         "Plug the USB-C cable back in — the app will notice."],
+                        color=C_WARN, buttons=(("OK", "dismiss"),), icon="⚠"))
+
+        def _check():
+            try:
+                r = subprocess.run(["adb", "get-state"], capture_output=True,
+                                   text=True, timeout=4, env=run_env)
+                adb_state = (r.stdout or "").strip()
+            except Exception:
+                adb_state = ""
+            if adb_state == "device":
+                now = "device"
+            else:
+                try:
+                    g = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
+                                       capture_output=True, text=True, timeout=4)
+                    now = "present" if "Goggles3" in (g.stdout or "") else "absent"
+                except Exception:
+                    now = "absent"
+            root.after(0, lambda: _apply(now))
+
+        threading.Thread(target=_check, daemon=True).start()
+        root.after(2500, _conn_poll)
+
     root.after(120, pump)
     bar_tick()
+    root.after(1500, _conn_poll)
     return root
 
 
