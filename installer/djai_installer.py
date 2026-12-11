@@ -515,7 +515,18 @@ def build_gui():
     # shared run state
     q = queue.Queue()
     running = {"flag": False, "step": None, "buf": [], "proc": None,
-               "stopped": False}
+               "stopped": False, "timed_out": False}
+
+    def _step_timeout(step_key):
+        """Seconds after which a step is auto-stopped so nothing hangs forever
+        (e.g. goggles asleep / powered off / USB pulled). None = run until the
+        user stops it (the live video tools)."""
+        s = STEPS.get(step_key, {})
+        if s.get("stoppable") or step_key == "video_live":
+            return None           # user-ended live streams
+        if step_key == "video_pull":
+            return 900            # large clip pulls can be slow
+        return 150                # connect / install / test: generous but bounded
 
     # Colour-filled clickable (tk.Button ignores bg on macOS Aqua -> use Label).
     def clickable(parent, text, fg, bg, bg_hover, cmd, font=None,
@@ -912,6 +923,7 @@ def build_gui():
         running["step"] = step_key
         running["buf"] = []
         running["stopped"] = False
+        running["timed_out"] = False
         set_buttons_enabled(False)
         log("", None)
         log(f"▶ {STEPS[step_key]['label'].strip()}", "info")
@@ -925,6 +937,33 @@ def build_gui():
                  "USB — any of these restores the normal goggles view."],
                 color=C_ACTION,
                 buttons=(("Stop screen cast", "stop_cast"),)))
+        else:
+            # If a step is still running after a moment (typically "waiting for
+            # the goggles"), offer a Cancel so the search can never trap the user.
+            def _offer_cancel(k=step_key):
+                if running["flag"] and running["step"] == k and not running["stopped"]:
+                    show_card(card(
+                        "Still working… (waiting for the goggles)",
+                        ["If this seems stuck — goggles asleep, or the USB needs a",
+                         "replug — cancel and try again.",
+                         "",
+                         "Tip: wake the goggles (display ON), replug the USB-C cable,",
+                         "then start again."],
+                        color=C_ACTION, buttons=(("Cancel", "stop_cast"),)))
+            root.after(2500, _offer_cancel)
+
+        # Watchdog: whatever happens (goggles asleep / powered off / USB pulled /
+        # no response), auto-stop the step after its deadline so the app can never
+        # hang -- it always returns to the neutral, ready state with a clear card.
+        to = _step_timeout(step_key)
+        if to and not DEMO:
+            def _watchdog(k=step_key):
+                if running["flag"] and running["step"] == k and not running["stopped"]:
+                    running["timed_out"] = True
+                    log("… no response in time — stopping so nothing stays stuck",
+                        "warn")
+                    _stop_running()
+            root.after(int(to * 1000), _watchdog)
 
     def pump():
         try:
@@ -948,11 +987,34 @@ def build_gui():
         update_chips_from(output)
         ok, c = classify(step_key, output, returncode)
         step = STEPS.get(step_key, {})
+        if running.get("stopped") and not step.get("end_is_success"):
+            # Stopped (watchdog timeout or user Cancel) -> back to neutral/ready,
+            # never a hang. Buttons were already re-enabled above.
+            if running.get("timed_out"):
+                log("• timed out — back to ready", "warn")
+                show_card(card(
+                    "No response from the goggles",
+                    ["The goggles didn't answer in time, so the step was stopped —",
+                     "nothing is left hanging; the app is ready again.",
+                     "",
+                     "Make sure the goggles are ON (display awake), replug the",
+                     "USB-C cable (avoid hubs/adapters if you can), then try again."],
+                    color=C_WARN, buttons=(("Try again", "retry"),
+                                           ("OK", "dismiss"))))
+            else:
+                log("• canceled — back to ready", "warn")
+                show_card(card(
+                    "Canceled",
+                    ["Canceled; the app is ready again. Wake the goggles (display",
+                     "ON), replug the USB-C cable, then try again."],
+                    color=C_WARN, buttons=(("Try again", "retry"),
+                                           ("OK", "dismiss"))))
+            return
         if not ok and c is GENERIC_FAIL and (running.get("stopped")
                                              or step.get("end_is_success")):
-            # Intentional Stop, or a stream step whose only real failures are the
-            # start-time checks (already surfaced as error cards by classify):
-            # a non-zero exit here just means the stream ended -> success.
+            # Intentional Stop of a stream step, or a stream whose only real
+            # failures are the start-time checks (already surfaced by classify):
+            # a non-zero exit just means the stream ended -> success.
             ok, c = True, step.get("on_success")
         if ok:
             log("✓ done", "ok")
