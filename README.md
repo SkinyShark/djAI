@@ -211,7 +211,7 @@ No PC or phone needed after install — everything runs natively on the goggles:
 
 ## Support
 
-djAI is a free hobby project. If you like it and want to give something back, even a small tip helps — see **[SUPPORT.md](./SUPPORT.md)**. Stars, test reports and bug reports help just as much.
+djAI is a free hobby project. If you like it and want to give something back, even a small tip helps — see **[SUPPORT-ME.md](./SUPPORT-ME.md)**. Stars, test reports and bug reports help just as much.
 
 ---
 
