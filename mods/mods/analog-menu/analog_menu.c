@@ -1123,7 +1123,7 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
 
     case R_DJI_BEEPS:     return (am_row_meta_t){ "DJI MENU BEEPS", AM_RK_TOGGLE, 0 };
     case R_DJI_WARNS:     return (am_row_meta_t){ "DJI WARNING TONES", AM_RK_TOGGLE, 0 };
-    case R_ODJI_BEEPS:    return (am_row_meta_t){ "AnalG3N MENU BEEPS", AM_RK_TOGGLE, 0 };
+    case R_ODJI_BEEPS:    return (am_row_meta_t){ "djAI MENU BEEPS", AM_RK_TOGGLE, 0 };
     case R_VOL_SLIDER:    return (am_row_meta_t){ "BUZZER VOLUME", AM_RK_SLIDER, 0 };
     case R_SOUND_PACK:    return (am_row_meta_t){ "MENU SOUND PACK", AM_RK_CHOICE, 0 };
     case R_SILENT_PRESET: return (am_row_meta_t){ "SILENT FLIGHT PRESET", AM_RK_ACTION, 0 };
@@ -1292,7 +1292,7 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_STATS:         snprintf(buf, n, "SHOW"); return;
     case R_DIAG:          snprintf(buf, n, "CAPTURE"); return;
     case R_SD_SAFE_INFO:  snprintf(buf, n, "NEVER TOUCHED"); return;
-    case R_ABOUT:         snprintf(buf, n, "AnalG3N v" AM_VERSION); return;
+    case R_ABOUT:         snprintf(buf, n, "djAI v" AM_VERSION); return;
     }
     snprintf(buf, n, "-");
 }
@@ -1809,7 +1809,7 @@ static void am_draw_stats_card(uint32_t *fb, int stride, const am_theme_t *t,
     int alpha = am_clampi(t->bg_alpha + s->brightness, 150, 250);
     am_draw_glass_box(fb, stride, r, t, alpha, t->border, 58);
 
-    am_text(fb, stride, r.x + 24, r.y + 22, "AnalG3N LIVE TELEMETRY", 2, t->text);
+    am_text(fb, stride, r.x + 24, r.y + 22, "djAI LIVE TELEMETRY", 2, t->text);
     const char *hint = "BACK RETURN";
     am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
 
@@ -1878,7 +1878,7 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     am_draw_glass_box(fb, stride, rail, t, rail_alpha,
                       rail_focused ? t->border : t->line, 58);
 
-    am_text(fb, stride, rail.x + 22, rail.y + 21, "AnalG3N", 2, t->text);
+    am_text(fb, stride, rail.x + 22, rail.y + 21, "djAI", 2, t->text);
     {
         const char *ver = "v" AM_VERSION;
         int vw = am_text_w(ver, 1) + 20;
@@ -2504,7 +2504,7 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
                 case R_ODJI_BEEPS:
                     s->odji_menu_beeps ^= 1;
                     ui->dirty = 1; ui->qol_dirty = 1;
-                    am_toast(ui, s->odji_menu_beeps ? "AnalG3N BEEPS: ON" : "AnalG3N BEEPS: MUTED");
+                    am_toast(ui, s->odji_menu_beeps ? "djAI BEEPS: ON" : "djAI BEEPS: MUTED");
                     return AM_RES_APPLY;
                 case R_NIGHT_STOCK:
                     s->night_stock_ui ^= 1;

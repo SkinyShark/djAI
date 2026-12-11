@@ -332,7 +332,7 @@ void sv_draw_popup(uint32_t *dst_fb, int dst_w, int dst_h, const sv_popup_t *pop
     sv_fill_rect(dst_fb, dst_w, dst_h, x + 1, y + 48, w - 2, 1, 0xff1f3b52u);
 
     /* Header title & right badge */
-    sv_draw_text(dst_fb, dst_w, dst_h, x + 28, y + 17, "AnalG3N ANALOG SOURCE", 2, accent, x + w - 220);
+    sv_draw_text(dst_fb, dst_w, dst_h, x + 28, y + 17, "djAI ANALOG SOURCE", 2, accent, x + w - 220);
     int badge_w = (int)strlen(badge) * 12;
     sv_draw_text(dst_fb, dst_w, dst_h, x + w - 28 - badge_w, y + 17, badge, 2, 0xff8ec5e8u, x + w - 12);
 
