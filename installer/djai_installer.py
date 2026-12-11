@@ -79,6 +79,7 @@ C_OK      = "#57c77f"   # success green
 C_WARN    = "#e8b857"   # warning amber
 C_ERR     = "#e3736b"   # error red
 C_ACTION  = "#f0c040"   # the "do this now" highlight
+C_INFO    = "#5aa6e8"   # neutral info blue
 
 # ----------------------------------------------------------------------------
 # Recovery cards — each known situation maps to ONE clear instruction.
@@ -93,16 +94,28 @@ def card(title, body, color=C_ACTION, buttons=(("Try again", "retry"),), icon=No
 # combined stdout+stderr, in order. First hit wins. These encode every failure
 # mode we actually hit bringing the goggles up.
 ERROR_PATTERNS = [
+    # --- macOS screen-recording permission missing (screen cast) ----------
+    ("need-screen-permission", card(
+        "Allow screen recording first",
+        ["macOS needs permission to capture this computer's screen.",
+         "",
+         "Open  System Settings → Privacy & Security → Screen Recording,",
+         "switch on the entry for this app (or Terminal/Python), then click",
+         '"Screen to goggles" again.',
+         "",
+         "You only grant it once — after that it starts without asking."],
+        color=C_WARN, buttons=(("OK", "dismiss"),), icon="🖥️")),
     # --- DUML handshake tried hard and still didn't go through -------------
     ("djai-connect-failed", card(
-        "Couldn't wake the USB link",
-        ["The goggles are on USB but the ADB/DUML handshake didn't go",
-         "through, even after 3 tries (a known flaky Mac+DJI step over a hub).",
+        "Replug the USB-C cable",
+        ["The goggles didn't come online quickly (flaky Mac+DJI handshake).",
          "",
-         "Fix: power-cycle the goggles — hold the power button ~5 s until they",
-         "switch off, then back on — and replug USB-C. The app reconnects by",
-         "itself. (Reseating the hub can help too.)"],
-        color=C_WARN, buttons=(("OK", "dismiss"),), icon="⚠")),
+         "→ Unplug the USB-C cable and plug it back in. The app notices and",
+         "   connects by itself within a few seconds.",
+         "",
+         "Still nothing? Power-cycle the goggles (hold power ~5 s off, then on)",
+         "or reseat the hub, then replug."],
+        color=C_WARN, buttons=(("OK", "dismiss"),), icon="🔌")),
     # --- USB / ADB link dropped -------------------------------------------
     ("no devices", card(
         "USB connection lost",
@@ -252,14 +265,20 @@ if _LOGF is not None:
 # first try is retried automatically instead of hanging for the full timeout.
 # Leaves ADB connected if any try succeeds. {PY} is the libusb-capable python.
 CONNECT_TRIES = (
-    'for t in 1 2 3; do '
+    'for t in 1 2; do '
     '[ "$(adb get-state 2>/dev/null)" = "device" ] && break; '
-    'echo "[i] connecting over DUML (try $t/3)..."; '
+    'echo "[i] connecting over DUML (try $t/2)..."; '
     'adb kill-server >/dev/null 2>&1; '
-    'perl -e "alarm 48; exec @ARGV" {PY} installer/installer.py --status --yes; '
+    # Short enable: just long enough to send the DUML sequence; don't sit here.
+    'perl -e "alarm 6; exec @ARGV" {PY} installer/installer.py --status --yes; '
+    # The goggles re-enumerate as ADB but come up "offline"; bring them online
+    # (no replug needed). Poll a few seconds for them to appear, reconnect ASAP.
+    'for w in 1 2 3 4 5; do '
     '[ "$(adb get-state 2>/dev/null)" = "device" ] && break; '
-    'echo "[i] handshake did not go through - resetting ADB, retrying..."; '
-    'adb kill-server >/dev/null 2>&1; sleep 2; '
+    'adb devices 2>/dev/null | grep -qw offline && '
+    'adb reconnect offline >/dev/null 2>&1; sleep 1; done; '
+    '[ "$(adb get-state 2>/dev/null)" = "device" ] && break; '
+    'adb kill-server >/dev/null 2>&1; '
     'done; '
 )
 
@@ -413,10 +432,23 @@ STEPS = {
         # window and restores the goggles' auto-sleep on quit (Q / close window).
         # Local port 15900, not the default 5900: on macOS 5900 is taken by the
         # built-in Screen Sharing / VNC, which makes `adb forward` fail to bind.
-        "shell":      '{PY} tools/g3_mirror.py --port 15900',
+        "shell":      '{TOOLPY} tools/g3_mirror.py --port 15900',
         "trust_rc": True,
         "end_is_success": True,
         "success": [],
+        "start_card": card(
+            "Watch live — a video must be playing on the goggles",
+            ["This mirrors the goggle SCREEN, so a window only shows a picture if",
+             "a video feed is actually running on the goggles right now:",
+             "",
+             "• O4 (digital):  power on your DJI drone/air unit and let it bind —",
+             "  the feed then shows by itself in the goggles.",
+             "• Analog:  on the goggles open the djAI menu (press the menu button),",
+             "  choose the analog source and start it, so a picture appears.",
+             "",
+             "If the goggles only show a menu or black, the mirror shows exactly",
+             "that. Close the mirror window (or press Q) to stop."],
+            color=C_INFO, buttons=(("OK", "dismiss"),), icon="📺"),
         "on_success": card(
             "Live view ended",
             ["The mirror window was closed; the goggles keep running normally.",
@@ -473,6 +505,8 @@ STEPS = {
         "needs": ["ffmpeg"],
         "pre_clean": ('pkill -f "ep_send.py" 2>/dev/null; '
                       'pkill -f "eyepiece_start.sh" 2>/dev/null; '
+                      'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation" '
+                      '2>/dev/null; '
                       'adb forward --remove tcp:42420 2>/dev/null; true'),
         "pre_shell": ENSURE_READY,
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
@@ -662,7 +696,7 @@ def build_gui():
         if step_key == "video_pull":
             return 900            # large clip pulls can be slow
         if step_key == "status":
-            return 220            # self-heal connect = up to 3 bounded tries
+            return 60             # self-heal connect = 2 short tries + recovery
         return 150                # connect / install / test: generous but bounded
 
     # ---- drawing helpers: everything rounded is drawn on a Canvas ---------
@@ -1091,7 +1125,9 @@ def build_gui():
         pick = running.get("pick") or ""
         tmp = os.path.join(tempfile.gettempdir(), "djai_import.avi")
         return (s.replace("{PICK}", pick).replace("{TMP}", tmp)
-                 .replace("{TOOLYA}", toolya_path).replace("{PY}", USB_PY)
+                 .replace("{TOOLYA}", toolya_path)
+                 .replace("{TOOLPY}", PY)      # GUI python: has PIL/tkinter (g3_mirror)
+                 .replace("{PY}", USB_PY)       # libusb python: installer.py / DUML
                  .replace("{FMT}", running.get("fmt") or "avi"))
 
     def worker(step_key):
@@ -1280,6 +1316,11 @@ def build_gui():
                  "USB — any of these restores the normal goggles view."],
                 color=C_ACTION,
                 buttons=(("Stop screen cast", "stop_cast"),)))
+        elif STEPS[step_key].get("start_card"):
+            # e.g. Watch live: tell the user up front that a video feed must be
+            # playing on the goggles (and which / where). It ends by closing the
+            # mirror window, so no Cancel offer here.
+            show_card(STEPS[step_key]["start_card"])
         else:
             # If a step is still running after a moment (typically "waiting for
             # the goggles"), offer a Cancel so the search can never trap the user.
@@ -1556,6 +1597,7 @@ def build_gui():
             subprocess.run(
                 'pkill -f "g3_mirror.py"; pkill -f "ffplay -hide_banner"; '
                 'pkill -f "ep_send.py"; pkill -f "eyepiece_start.sh"; '
+                'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation"; '
                 'adb forward --remove-all',
                 shell=True, timeout=5, env=run_env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

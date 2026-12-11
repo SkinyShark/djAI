@@ -1,9 +1,53 @@
 #!/usr/bin/env python3
 # Minimaler eyepiece-PC-Sender: Mac-Screen -> ffmpeg H.264 (1920x1080, AnnexB mit AUD)
 # -> EP-Protokoll -> TCP 127.0.0.1:42420 (adb forward zum eyepiece_bridge).
-import socket, struct, subprocess, sys, threading, time
+import os, signal, socket, struct, subprocess, sys, threading, time
 
 HOST, PORT = "127.0.0.1", 42420
+
+# --- clean shutdown ---------------------------------------------------------
+# On Stop the GUI sends SIGTERM to our process group. Python's default SIGTERM
+# exits WITHOUT running the finally block, so ffmpeg would be orphaned and keep
+# capturing the screen (the stop "hangs"). Catch it and kill ffmpeg ourselves.
+_live = {"ff": None, "sock": None}
+
+def _shutdown(*_):
+    p = _live.get("ff")
+    if p and p.poll() is None:
+        try: p.kill()
+        except Exception: pass
+    try:
+        if _live.get("sock"): _live["sock"].close()
+    except Exception: pass
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, _shutdown)
+signal.signal(signal.SIGINT, _shutdown)
+
+# --- macOS screen-recording permission --------------------------------------
+# Check WITHOUT prompting (CGPreflight...); only pop the system dialog
+# (CGRequest...) when the permission is actually missing. So a user who already
+# granted it never sees the macOS window again.
+def _cg():
+    import ctypes
+    return ctypes.CDLL("/System/Library/Frameworks/"
+                       "CoreGraphics.framework/CoreGraphics")
+
+def screen_access_granted():
+    if sys.platform != "darwin":
+        return True
+    try:
+        cg = _cg(); cg.CGPreflightScreenCaptureAccess.restype = __import__("ctypes").c_bool
+        return bool(cg.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return True   # can't tell -> don't block the user
+
+def request_screen_access():
+    try:
+        cg = _cg(); cg.CGRequestScreenCaptureAccess.restype = __import__("ctypes").c_bool
+        return bool(cg.CGRequestScreenCaptureAccess())
+    except Exception:
+        return False
 W, H, FPS = 1920, 1080, 100
 AVF_SCREEN = sys.argv[1] if len(sys.argv) > 1 else "3:none"  # avfoundation Screen-Index
 
@@ -36,8 +80,17 @@ def reader(sock):
         print("[ep] reader end:", e)
 
 def main():
+    # Screen-recording permission: only prompt if it is NOT already granted.
+    if not screen_access_granted():
+        print("[ep] screen-recording permission missing - asking macOS once…")
+        request_screen_access()          # opens the system dialog this once
+        if not screen_access_granted():
+            print("[ep] NEED-SCREEN-PERMISSION")
+            sys.exit(5)
+
     print(f"[ep] verbinde {HOST}:{PORT} …")
     s = socket.create_connection((HOST, PORT), timeout=10)
+    _live["sock"] = s
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     threading.Thread(target=reader, args=(s,), daemon=True).start()
 
@@ -59,6 +112,7 @@ def main():
     ]
     print("[ep] starte ffmpeg:", " ".join(ff))
     p = subprocess.Popen(ff, stdout=subprocess.PIPE, bufsize=0)
+    _live["ff"] = p
 
     AUD = b"\x00\x00\x00\x01\x09"
     data = b""
@@ -108,8 +162,14 @@ def main():
     finally:
         if data:
             flush_au(data)
-        p.terminate()
-        s.close()
+        try:
+            p.kill()            # hard stop: videotoolbox ffmpeg can ignore TERM
+        except Exception:
+            pass
+        try:
+            s.close()
+        except Exception:
+            pass
         print("[ep] Ende, AUs:", au_count)
 
 if __name__ == "__main__":
