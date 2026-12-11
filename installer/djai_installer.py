@@ -278,24 +278,24 @@ STEPS = {
     # ---- Video out / in (next to the install buttons) ---------------------
     "video_live": {
         "label": "Video live ansehen   (Brille → PC)",
-        "desc":  "Das Analog-Live-Bild in einem Fenster auf dem Computer (ffplay).",
+        "desc":  "Spiegelt den echten Brillen-Display auf den Computer — DJI O4 "
+                 "(digital) genauso wie Analog, inkl. Menüs.",
         "needs": ["ffplay"],
-        # Guarantee the stream is actually live (analog mode on, frames flowing,
-        # self-healing a stuck hook) before opening the player, so the window
-        # never comes up black. Only then send live-start. Script lives in the
-        # RAM session dir or, after a permanent install, in /vendor/odji.
-        "pre_shell":  'adb shell "/system/bin/sh /data/local/tmp/odji/odji_ensure_live.sh || '
-                      '/system/bin/sh /vendor/odji/odji_ensure_live.sh" && '
-                      'adb shell "echo live-start >> /data/local/tmp/odji/analog.cmd"',
-        "shell":      'adb exec-out "cat /data/local/tmp/odji/live.mjpg" | '
-                      'ffplay -hide_banner -loglevel warning -fflags nobuffer '
-                      '-flags low_delay -f mjpeg -i -',
-        "post_shell": 'adb shell "echo live-stop >> /data/local/tmp/odji/analog.cmd"',
+        # Mirror the goggles' DISPLAY through mod_display_hook.so's AG3N stream
+        # (tools/g3_mirror.py), so it shows whatever is on screen: stock DJI O4
+        # digital OR analog OR menus. Deliberately NOT ensure-live / live.mjpg
+        # here: that path is analog-daemon-only and would force 'set-mode analog',
+        # kicking an O4 flight out of digital. g3_mirror opens its own GPU ffplay
+        # window and restores the goggles' auto-sleep on quit (Q / close window).
+        # Local port 15900, not the default 5900: on macOS 5900 is taken by the
+        # built-in Screen Sharing / VNC, which makes `adb forward` fail to bind.
+        "shell":      '{PY} tools/g3_mirror.py --port 15900',
         "trust_rc": True,
         "success": [],
         "on_success": card(
             "Live-Ansicht beendet",
-            ["Fenster geschlossen, der Stream auf der Brille ist gestoppt."],
+            ["Das Spiegel-Fenster wurde geschlossen; die Brille läuft normal weiter.",
+             "Es zeigt den echten Brillen-Screen — O4 digital genauso wie Analog."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_pull": {
@@ -379,10 +379,9 @@ DEMO_SEQUENCES = {
         "[ok] Installation complete.",
     ],
     "video_live": [
-        "[i] live-start an die Brille gesendet.",
-        "[i] ffplay-Fenster geöffnet — Live-Bild läuft...",
-        "[i] Fenster geschlossen.",
-        "[i] live-stop gesendet.",
+        "[i] g3_mirror: ADB-Forward 127.0.0.1:5900 -> AG3N-Display-Stream.",
+        "[i] ffplay-Fenster geöffnet — Brillen-Display (O4/Analog) läuft...",
+        "[i] Fenster geschlossen, Proximity-Auto-Sleep wiederhergestellt.",
     ],
     "video_pull": [
         "[i] adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N ...",
