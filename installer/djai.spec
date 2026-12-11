@@ -39,6 +39,14 @@ datas = collect("tools", "tools") + collect("installer/assets", "installer/asset
 _libusb = os.path.realpath("/opt/homebrew/lib/libusb-1.0.0.dylib")
 binaries = [(_libusb, ".")] if os.path.exists(_libusb) else []
 
+# TEST-ONLY: bundle toolya for a clean-machine end-to-end test (set
+# DJAI_BUNDLE_TOOLYA=1). NEVER set this for a distributed build -- toolya is
+# AGPL-3.0 and must be hosted with its published source instead (HOSTING.md).
+_toolya = str(REPO / "tools" / "bin" / "toolya")
+if os.environ.get("DJAI_BUNDLE_TOOLYA") == "1" and os.path.exists(_toolya):
+    binaries.append((_toolya, "tools/bin"))  # _MEIPASS/tools/bin/toolya (resolve_toolya)
+    print("djai.spec: TEST build -- bundling toolya (do NOT distribute)")
+
 a = Analysis(
     ["djai_app.py"],
     pathex=[str(SPEC_DIR)],          # find djai_installer, deps
