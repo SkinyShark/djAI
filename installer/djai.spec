@@ -56,8 +56,13 @@ _toolya = str(REPO / "tools" / "bin" / "toolya")
 if os.environ.get("DJAI_BUNDLE_TOOLYA") == "1" and os.path.exists(_toolya):
     binaries.append((_toolya, "tools/bin"))  # _MEIPASS/tools/bin/toolya (resolve_toolya)
     print("djai.spec: TEST build -- bundling toolya (do NOT distribute)")
-    # Marker: run the bundled goggles code directly (don't download main), so the
-    # test build exercises local changes. Never present in a distributed build.
+
+# TEST-ONLY (separate from toolya): write the .use_bundle marker so the app runs
+# the bundled goggles code directly instead of downloading it from main. Set
+# DJAI_BUNDLE_CODE=1 to exercise local (unpushed) goggles changes. LEAVE UNSET to
+# test the real production path, where the app fetches the goggles code from main.
+if os.environ.get("DJAI_BUNDLE_CODE") == "1":
+    print("djai.spec: TEST build -- .use_bundle marker (run goggles code from bundle)")
     import tempfile as _tf
     _mk = os.path.join(_tf.mkdtemp(), ".use_bundle")
     open(_mk, "w").write("test build: run goggles code from the bundle\n")
