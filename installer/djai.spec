@@ -77,7 +77,7 @@ a = Analysis(
         # imports aren't analysed. Without these: ModuleNotFoundError at runtime.
         "json", "argparse", "binascii", "collections", "ctypes", "dataclasses",
         "datetime", "hashlib", "importlib", "importlib.util", "io", "platform",
-        "re", "select", "socket", "struct", "termios", "tty", "webbrowser",
+        "re", "select", "signal", "socket", "struct", "termios", "tty", "webbrowser",
         "http", "http.server", "urllib", "urllib.request", "urllib.parse",
         "urllib.error", "fcntl", "pty", "array", "ipaddress", "secrets",
     ],

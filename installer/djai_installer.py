@@ -548,12 +548,16 @@ STEPS = {
         # built-in Screen Sharing / VNC, which makes `adb forward` fail to bind.
         "shell":      '{TOOLPY} tools/g3_mirror.py --port 15900',
         "trust_rc": True,
+        "stoppable": True,
         "end_is_success": True,
         "success": [],
-        "start_card": card(
-            "Watch live — a video must be playing on the goggles",
-            ["This mirrors the goggle SCREEN, so a window only shows a picture if",
-             "a video feed is actually running on the goggles right now:",
+        # Shown while the mirror runs, WITH a Stop button (the mirror may be a
+        # browser tab when ffplay isn't present, so closing a window isn't always
+        # possible -- the user must be able to stop it from here).
+        "stop_card": card(
+            "Watch live — running  (a video must be playing on the goggles)",
+            ["This mirrors the goggle SCREEN, so you only see a picture if a",
+             "video feed is running on the goggles right now:",
              "",
              "• O4 (digital):  power on your DJI drone/air unit and let it bind —",
              "  the DJI feed then appears automatically in the goggles.",
@@ -561,9 +565,9 @@ STEPS = {
              "  Status → Switch Aircraft → \"Analog FPV\" to start the analog feed.",
              "  The djAI menu (hold the stick UP ~0.7 s) then picks band/channel.",
              "",
-             "If the goggles only show a menu or black, the mirror shows exactly",
-             "that. Close the mirror window (or press Q) to stop."],
-            color=C_INFO, buttons=(("OK", "dismiss"),), icon="📺"),
+             "Stop it here, or close the mirror window / browser tab (or press Q)."],
+            color=C_INFO,
+            buttons=(("Stop live view", "stop_cast"),), icon="📺"),
         "on_success": card(
             "Live view ended",
             ["The mirror window was closed; the goggles keep running normally.",
@@ -1498,7 +1502,7 @@ def build_gui():
         log(f"▶ {STEPS[step_key]['label'].strip()}", "info")
         threading.Thread(target=worker, args=(step_key,), daemon=True).start()
         if STEPS[step_key].get("stoppable"):
-            show_card(card(
+            show_card(STEPS[step_key].get("stop_card") or card(
                 "Screen cast running",
                 ["Your computer screen is now live in the goggles.",
                  "",
