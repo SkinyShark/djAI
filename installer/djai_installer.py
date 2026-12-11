@@ -344,16 +344,24 @@ ENSURE_READY = (
 # checkout of that ref. {PY} is substituted to the libusb python at runtime.
 def STAGE_FROM_MAIN(run_cmd):
     return (
-        'set -e; REF="${DJAI_REF:-origin/main}"; '
-        'echo "[i] getting the goggles code ($REF) from GitHub..."; '
-        'git fetch origin >/dev/null 2>&1 || '
-        'echo "[i] fetch skipped (offline?) - using the cached $REF"; '
+        'set -e; STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; '
+        # Developer / source checkout: use git (fast, offline-capable, any ref).
+        'if git rev-parse --git-dir >/dev/null 2>&1; then '
+        'REF="${DJAI_REF:-origin/main}"; '
+        'echo "[i] getting the goggles code ($REF) from the repo..."; '
+        'git fetch origin >/dev/null 2>&1 || echo "[i] fetch skipped - using cached $REF"; '
         'git rev-parse --verify "$REF^{commit}" >/dev/null 2>&1 || '
         '{ echo "[djai-stage-failed] ref $REF not found in the repo"; exit 9; }; '
-        'STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; '
         'git archive "$REF" | tar -x -C "$STAGE" || '
         '{ echo "[djai-stage-failed] could not export $REF"; exit 9; }; '
-        'echo "[i] using $REF @ $(git rev-parse --short "$REF") "; '
+        'echo "[i] using $REF @ $(git rev-parse --short "$REF")"; '
+        # Bundled / turnkey app (no git repo): download the branch tarball.
+        'else BR="${DJAI_BRANCH:-main}"; '
+        'echo "[i] downloading the goggles code ($BR) from GitHub..."; '
+        'curl -fsSL "https://codeload.github.com/SkinyShark/djAI/tar.gz/refs/heads/$BR" '
+        '| tar -xz -C "$STAGE" --strip-components=1 || '
+        '{ echo "[djai-stage-failed] could not download the goggles code"; exit 9; }; '
+        'fi; '
         'cd "$STAGE"; ' + run_cmd
     )
 
@@ -1172,6 +1180,19 @@ def build_gui():
     # Extra safety for libusb discovery (used if USB_PY falls back to the
     # framework python): point the dynamic loader at the usual libusb locations.
     _dyld = [p for p in ("/opt/homebrew/lib", "/usr/local/lib") if os.path.isdir(p)]
+    # Prefer binaries we ship (adb, ffmpeg, ffplay, git, toolya) and our libusb,
+    # so a bundled / turnkey install works even when the user has none of them on
+    # PATH. Looks in the frozen app bundle (PyInstaller _MEIPASS/bin) and in the
+    # repo's bin dirs; harmless (skipped) when those don't exist, e.g. in dev.
+    _bin_dirs = []
+    if getattr(sys, "frozen", False):
+        _bin_dirs.append(os.path.join(getattr(sys, "_MEIPASS", ""), "bin"))
+    _bin_dirs += [str(REPO / "bin"), str(REPO / "tools" / "bin")]
+    _bin_dirs = [d for d in _bin_dirs if d and os.path.isdir(d)]
+    if _bin_dirs:
+        run_env["PATH"] = os.pathsep.join(_bin_dirs + [run_env.get("PATH", "")])
+        _dyld = [os.path.join(d, "lib") for d in _bin_dirs
+                 if os.path.isdir(os.path.join(d, "lib"))] + _dyld
     if _dyld:
         prev = run_env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
         run_env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(
