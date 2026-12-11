@@ -186,6 +186,20 @@ REASSURE = ("usberror", "A brief USB error/reconnect here is NORMAL — "
 # ----------------------------------------------------------------------------
 PY = sys.executable or "python3"
 
+# Auto-preflight for the video features: make sure the goggles are reachable over
+# ADB first. After a reboot ADB is off (DJI resets it every boot), so a feature
+# would otherwise fail; instead we enable ADB over DUML automatically, then run
+# the feature. If the goggles can't be reached, this exits non-zero and the GUI
+# shows the usual replug/retry card (and the watchdog guarantees no hang).
+ENSURE_ADB = (
+    'if [ "$(adb get-state 2>/dev/null)" != "device" ]; then '
+    'echo "[i] Goggles not on ADB yet - enabling over DUML..."; '
+    'perl -e "alarm 90; exec @ARGV" {PY} installer/installer.py --status --yes; fi; '
+    'adb get-state >/dev/null 2>&1 || { '
+    'echo "[!] Goggles not reachable over ADB. Wake them and replug USB-C."; '
+    'exit 1; }'
+)
+
 STEPS = {
     "auto_connect": {
         "label": "▶  Start analog (guided)  —  djAI onto the goggles",
@@ -292,6 +306,7 @@ STEPS = {
         "desc":  "Mirrors the real goggle display to the computer — DJI O4 "
                  "(digital) as well as analog, incl. menus.",
         "needs": ["ffplay"],
+        "pre_shell": ENSURE_ADB,
         # Mirror the goggles' DISPLAY through mod_display_hook.so's AG3N stream
         # (tools/g3_mirror.py), so it shows whatever is on screen: stock DJI O4
         # digital OR analog OR menus. Deliberately NOT ensure-live / live.mjpg
@@ -314,6 +329,7 @@ STEPS = {
         "label": "Get recordings   (goggles → PC)",
         "desc":  "Fetch DVR clips as djAI_*.mp4 or djAI_*.avi into a \"djAI_<date>\" folder.",
         "pick": "dir",
+        "pre_shell": ENSURE_ADB,
         # Pull each clip INDIVIDUALLY straight to its final djAI_NNNN name. We do
         # NOT 'adb pull <dir>' because that first creates a DCIM-named subfolder
         # (AnalG3N/) on the PC and fills it over ~hundreds of MB before any rename
@@ -357,6 +373,7 @@ STEPS = {
         "label": "Computer screen to goggles  (PC → goggles, live)",
         "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
         "needs": ["ffmpeg"],
+        "pre_shell": ENSURE_ADB,
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
         "stoppable": True,
