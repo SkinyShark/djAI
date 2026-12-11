@@ -394,16 +394,21 @@ def STAGE_FROM_MAIN(run_cmd):
         'echo "[i] TEST build: using the goggles code bundled in the app"; '
         'cd "$DJAI_REPO"; ' + run_cmd + '; exit $?; fi; '
         'STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; OK=0; '
+        # Default branch: a test build can bake installer/.stage_branch (e.g.
+        # "develop") so the app pulls the goggles code from that branch instead
+        # of main, without the user setting any env var. Production (main) builds
+        # ship no marker -> DEFBR=main. DJAI_REF/DJAI_BRANCH still override.
+        'DEFBR="$(cat "$DJAI_REPO/installer/.stage_branch" 2>/dev/null || echo main)"; '
         # Developer / source checkout: use git (fast, offline-capable, any ref).
         'if git rev-parse --git-dir >/dev/null 2>&1; then '
-        'REF="${DJAI_REF:-origin/main}"; '
+        'REF="${DJAI_REF:-origin/$DEFBR}"; '
         'echo "[i] getting the goggles code ($REF) from the repo..."; '
         'git fetch origin >/dev/null 2>&1 || echo "[i] fetch skipped - using cached $REF"; '
         'if git rev-parse --verify "$REF^{commit}" >/dev/null 2>&1 && '
         'git archive "$REF" | tar -x -C "$STAGE"; then '
         'echo "[i] using $REF @ $(git rev-parse --short "$REF")"; OK=1; fi; '
         # Bundled / turnkey app (no git repo): download the branch tarball.
-        'else BR="${DJAI_BRANCH:-main}"; '
+        'else BR="${DJAI_BRANCH:-$DEFBR}"; '
         'echo "[i] downloading the latest goggles code ($BR) from GitHub..."; '
         'curl -fsSL "https://codeload.github.com/SkinyShark/djAI/tar.gz/refs/heads/$BR" '
         '| tar -xz -C "$STAGE" --strip-components=1 && OK=1; '

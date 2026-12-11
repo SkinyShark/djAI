@@ -71,6 +71,19 @@ if os.environ.get("DJAI_BUNDLE_CODE") == "1":
     open(_mk, "w").write("test build: run goggles code from the bundle\n")
     datas.append((_mk, "installer"))         # -> _MEIPASS/installer/.use_bundle
 
+# TEST builds can bake installer/.stage_branch so the app fetches the goggles
+# code from that branch (e.g. develop) instead of main. Production (main) builds
+# leave DJAI_STAGE_BRANCH unset -> no marker -> main. (Distinct from
+# .use_bundle, which runs the bundled code offline; this still fetches, from the
+# named branch.)
+_stage_branch = os.environ.get("DJAI_STAGE_BRANCH", "").strip()
+if _stage_branch:
+    import tempfile as _tf2
+    _sbm = os.path.join(_tf2.mkdtemp(), ".stage_branch")
+    open(_sbm, "w").write(_stage_branch + "\n")
+    datas.append((_sbm, "installer"))        # -> _MEIPASS/installer/.stage_branch
+    print("djai.spec: stage branch =", _stage_branch)
+
 a = Analysis(
     ["djai_app.py"],
     pathex=[str(SPEC_DIR)],          # find djai_installer, deps

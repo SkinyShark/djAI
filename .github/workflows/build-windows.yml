@@ -7,8 +7,13 @@ name: build-windows
 
 on:
   workflow_dispatch:
+    inputs:
+      stage_branch:
+        description: "Bake this branch as the goggles-code source (blank = main)"
+        required: false
+        default: ""
   push:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - 'installer/**'
       - 'tools/**'
@@ -26,6 +31,27 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Decide which branch the built app pulls the goggles code from. A push to
+      # develop (or a workflow_dispatch with stage_branch set) bakes that branch
+      # into the app for a private test .exe; main and release builds bake
+      # nothing -> the app fetches main, as users get it.
+      - name: Compute stage branch
+        id: stage
+        shell: bash
+        run: |
+          IN="${{ github.event.inputs.stage_branch }}"
+          BR="${{ github.ref_name }}"
+          if [ -n "$IN" ]; then
+            SB="$IN"
+          elif [ "${{ github.event_name }}" = "release" ] || [ "$BR" = "main" ]; then
+            SB=""
+          else
+            SB="$BR"
+          fi
+          echo "branch=$SB" >> "$GITHUB_OUTPUT"
+          echo "label=${SB:-main}" >> "$GITHUB_OUTPUT"
+          echo "Goggles-code source branch: ${SB:-main}"
 
       - uses: actions/setup-python@v5
         with:
@@ -54,6 +80,8 @@ jobs:
 
       - name: Build djAI.exe (PyInstaller)
         run: pyinstaller --clean --noconfirm installer/djai_win.spec
+        env:
+          DJAI_STAGE_BRANCH: ${{ steps.stage.outputs.branch }}
 
       - name: Show build output
         run: |
@@ -66,7 +94,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: djAI-Windows
+          name: djAI-Windows-${{ steps.stage.outputs.label }}
           path: djAI-Windows.zip
           if-no-files-found: error
 

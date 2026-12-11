@@ -43,6 +43,17 @@ datas += collect("mods", "mods")
 # AGPL: if a toolya binary is ever shipped, its LICENSE/NOTICE must ride along.
 datas += collect("installer/licenses", "installer/licenses")
 
+# TEST builds can bake installer/.stage_branch so the app pulls the goggles code
+# from that branch (e.g. develop) instead of main -- for a private test .exe.
+# Production (main) builds leave DJAI_STAGE_BRANCH unset -> no marker -> main.
+_stage_branch = os.environ.get("DJAI_STAGE_BRANCH", "").strip()
+if _stage_branch:
+    import tempfile as _tf
+    _sbm = os.path.join(_tf.mkdtemp(), ".stage_branch")
+    open(_sbm, "w").write(_stage_branch + "\n")
+    datas.append((_sbm, "installer"))       # -> _MEIPASS/installer/.stage_branch
+    print("djai_win.spec: stage branch =", _stage_branch)
+
 # ---- libusb-1.0.dll (DUML USB backend for pyusb) ---------------------------
 # Best-effort: prefer an explicit path (CI sets DJAI_LIBUSB_DLL), else the
 # libusb-package wheel's bundled dll. The build still succeeds without it; the
