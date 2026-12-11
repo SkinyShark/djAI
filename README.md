@@ -15,6 +15,8 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
   <img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square" alt="100% RX-Only">
 </p>
 
+**[⬇ Download the installer for macOS](https://github.com/SkinyShark/djAI/releases/latest/download/djAI.dmg)** *(Windows is coming)*
+
 [What's New in This Fork](#whats-new-in-this-fork) · [Credits & Attribution](#credits--attribution) · [Features](#what-you-get) · [Install](#quick-start) · [Controls](#in-goggles-controls)
 
 </div>
@@ -142,7 +144,15 @@ This project stands entirely on the work of others. Please credit them, not this
 
 > **Note:** `installer/payload/` holds this fork's build (md5-identical to what runs on the device). These binaries have been run from RAM **and** permanently installed (Option A) on a DJI Goggles 3 on firmware `01.00.1600` — installed, power-cycled, and analog came back up on its own. **Do this at your own risk:** the Goggles 3 has **no recovery partition**, so keep a DJI Assistant 2 reflash path ready and check the stock backup the installer saves under `installer/backups/` before you flash. The Goggles N3 hook is still untested. Option B deploys binaries you built yourself (`sdr/build.sh`, `make -C mods`); `installer/build_payload.sh` rebuilds the payload.
 
-### Easiest — Graphical Installer (buttons, no terminal)
+### Easiest — Download the Installer App (macOS)
+
+**[⬇ Download djAI.dmg](https://github.com/SkinyShark/djAI/releases/latest/download/djAI.dmg)** — open it, start djAI, plug in the goggles and go. **macOS only for now; Windows is coming.**
+
+1. **Connect** the goggles with a USB-C cable.
+2. **Load djAI** — permanently, or into RAM only to try it (a reboot brings back 100% stock).
+3. **Go fly.** No computer needed after that.
+
+### From Source — Graphical Installer (buttons, no terminal)
 
 Double-click **`installer/djAI_Installer.command`** (macOS Finder) or run:
 
