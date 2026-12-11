@@ -182,6 +182,14 @@ if [ "$WITH_UI" -eq 1 ]; then
         sleep 0.6
         pkill -x dji_glasses 2>/dev/null || true
         sleep 0.4
+        # The loader loads mods from preload.<exe>.list; launched via nohup the
+        # exe basename is "nohup", so without this file it loads 0 mods (the UI
+        # stays stock, no analog view). List every mod .so; the per-mod enabled
+        # marker still decides what actually loads.
+        : > /data/local/tmp/odji/preload.nohup.list
+        for so in /data/local/tmp/odji/mods/*.so; do
+            [ -e "$so" ] && echo "${so##*/}" >> /data/local/tmp/odji/preload.nohup.list
+        done
         LD_PRELOAD=/data/local/tmp/odji/mods/mod_display_hook.so:/data/local/tmp/odji/mods/mod_input_guard.so:/data/local/tmp/odji/mods/mod_sounds.so:/data/local/tmp/odji/mods/mod_background.so:/data/local/tmp/odji/libodji_loader.so \
         ODJI_MODS_DIR=/data/local/tmp/odji/mods \
         ODJI_STATE_DIR=/data/local/tmp/odji \
