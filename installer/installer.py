@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-AnalG3N — One-Click Permanent Analog FPV & QoL Installer (v9.1)
-https://codeberg.org/yi5/AnalG3N (based on OpenDJI, MIT License)
+djAI — One-Click Permanent Analog FPV & QoL Installer (v9.1)
+https://github.com/SkinyShark/djAI (based on OpenDJI, MIT License)
 for DJI Goggles 3 (e3t_zv902, Firmware 01.00.1600 / 10.00.67.17).
 
 Features:
@@ -16,7 +16,7 @@ Features:
      two-domain path as tools/root/vendor_push.py) with no manual steps. Remounts
      /vendor back to ro and aborts only if neither domain can write.
   5. Upgrades or freshly installs the complete permanent /vendor/odji v9.1
-     AnalG3N Analog FPV & QoL stack (zero /system writes, zero proprietary DJI blobs shipped):
+     djAI Analog FPV & QoL stack (zero /system writes, zero proprietary DJI blobs shipped):
        - Full local + on-device backup of stock /vendor/lib64/gps.default.so
        - Surgical 18-byte DT_NEEDED patch (libandroid_net.so -> /vendor/odji/b.so)
        - Live dlopen() + HMI pre-flight verification BEFORE touching gps.default.so
@@ -122,8 +122,8 @@ def fail(msg: str) -> None:
 
 def banner() -> None:
     print(c("36;1", "=" * 68))
-    print(c("36;1", "   AnalG3N — DJI Goggles 3 Analog FPV & QoL Installer (v9.1)"))
-    print(c("36;1", "   https://codeberg.org/yi5/AnalG3N | Based on OpenDJI | RX-Only"))
+    print(c("36;1", "   djAI — DJI Goggles 3 Analog FPV & QoL Installer (v9.1)"))
+    print(c("36;1", "   https://github.com/SkinyShark/djAI | RX-Only"))
     print(c("36;1", "=" * 68))
     print()
 
@@ -576,7 +576,7 @@ REQUIRED_PAYLOAD = [
 
 
 def verify_local_payload() -> dict[str, str]:
-    info("Verifying local v9.1 AnalG3N installer payload...")
+    info("Verifying local v9.1 djAI installer payload...")
     hashes: dict[str, str] = {}
     for rel in REQUIRED_PAYLOAD:
         p = PAYLOAD_DIR / rel
@@ -961,7 +961,7 @@ def run_install(
     # dji_services domain can read it (it cannot read /data/local/tmp shell_data_file),
     # so the same staging dir works whichever domain performs the /vendor write.
     stage = "/data/dji/odji_install_stage"
-    info("Pushing AnalG3N v9.1 files to temporary staging folder on the goggles...")
+    info("Pushing djAI v9.1 files to temporary staging folder on the goggles...")
     adb.shell(f"mkdir -p /data/dji; rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes {stage}/bg /data/local/tmp/odji_backup")
 
     for rel in REQUIRED_PAYLOAD:
@@ -982,7 +982,7 @@ def run_install(
     ok("All files staged on the goggles.")
 
     # Phase 1: Install /vendor/odji/* (WITHOUT touching /vendor/lib64/gps.default.so yet!)
-    info("Installing /vendor/odji/ (AnalG3N v9.1 low-latency stack + QoL mods + wallpapers + boot hook)...")
+    info("Installing /vendor/odji/ (djAI v9.1 low-latency stack + QoL mods + wallpapers + boot hook)...")
     # One command per line (no `\` continuations): vendor_write joins these with
     # ` && ` when the dji_services RCE performs the write. chcon is `|| true`
     # because files created by dji_services already inherit the vendor_file label.
@@ -1101,11 +1101,11 @@ mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so""", keep_ro=
 
     print()
     print(c("32;1", "=" * 68))
-    print(c("32;1", "  DONE! AnalG3N (v9.1, based on OpenDJI) is installed!"))
+    print(c("32;1", "  DONE! djAI (v9.1, based on OpenDJI) is installed!"))
     print(c("32;1", "=" * 68))
     print("  In-goggles usage (no PC required):")
     print("    1. Power on normally (boots 100% into stock DJI O4 with QoL active)")
-    print("    2. Hold 5D Stick UP (~0.6 s) to open the AnalG3N Cascade Menu")
+    print("    2. Hold 5D Stick UP (~0.6 s) to open the djAI Cascade Menu")
     print("       (Analog FPV + DVR, Audio Volume & Sound Packs, Night Tint,")
     print("        OLED Wallpapers, 15 s O4 Cam Cal Auto-Hide, Safe Log Cleaner)")
     print("    3. Or open Status -> Switch Aircraft -> 'Analog FPV'")
@@ -1381,7 +1381,7 @@ def run_status(adb: Adb) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AnalG3N Permanent Analog FPV & QoL Installer (v9.1)")
+    ap = argparse.ArgumentParser(description="djAI Permanent Analog FPV & QoL Installer (v9.1)")
     ap.add_argument("--dry-run", action="store_true", help="Verify device & create backup only, write nothing to /vendor")
     ap.add_argument("--uninstall", action="store_true", help="Remove /vendor/odji and restore stock /vendor")
     ap.add_argument("--reinstall", action="store_true", help="Cleanly reinstall / repair v9.1 (files, SELinux, crash guard)")

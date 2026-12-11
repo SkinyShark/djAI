@@ -82,6 +82,19 @@ _cur = os.environ.get("PATH", "").split(os.pathsep)
 os.environ["PATH"] = os.pathsep.join(
     [d for d in _extra_path if os.path.isdir(d) and d not in _cur] + _cur)
 
+# The per-user bin dir where deps.py downloads adb/ffmpeg/toolya. Create it and
+# put it on PATH NOW -- before the USB/ADB watch and any child process run -- so
+# that a fresh-Mac download (adb has no Homebrew to fall back on) lands in a dir
+# already on PATH, for the GUI's own `adb` calls AND installer.py's find_adb().
+if _deps is not None:
+    try:
+        _bd = _deps.bin_dir()
+        _bd.mkdir(parents=True, exist_ok=True)
+        if str(_bd) not in os.environ.get("PATH", "").split(os.pathsep):
+            os.environ["PATH"] = str(_bd) + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
 # ----------------------------------------------------------------------------
 # djAI palette (same teal family as the home wallpaper / theme).
 # ----------------------------------------------------------------------------
@@ -1314,7 +1327,11 @@ def build_gui():
             # Only installable components are fetched; a hard-missing one still
             # falls to the guidance card from run_step's pre-flight check.
             if _deps is not None:
-                _want = list(step.get("needs", [])) + list(step.get("wants", []))
+                # adb is needed by every goggles step (connect/install/video) but
+                # isn't in any step's needs list, and a fresh Mac has no Homebrew
+                # adb to fall back on -- so ensure it unconditionally (downloaded
+                # once, then found on PATH by the GUI and installer.py's find_adb).
+                _want = ["adb"] + list(step.get("needs", [])) + list(step.get("wants", []))
                 # toolya: only if the app hasn't already resolved one (bundled /
                 # local / PATH) -- avoids re-downloading what we ship.
                 if step.get("needs_toolya") and not toolya_path:
