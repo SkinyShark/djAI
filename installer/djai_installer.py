@@ -492,7 +492,10 @@ STEPS = {
         "label": "Watch video live   (goggles → PC)",
         "desc":  "Mirrors the real goggle display to the computer — DJI O4 "
                  "(digital) as well as analog, incl. menus.",
-        "needs": ["ffplay"],
+        # ffplay gives a native GPU window but is optional: g3_mirror.py falls
+        # back to a browser viewer without it. 'wants' = auto-download if hosted,
+        # never block the step.
+        "wants": ["ffplay"],
         "pre_clean": ('pkill -f "g3_mirror.py" 2>/dev/null; '
                       'pkill -f "ffplay -hide_banner" 2>/dev/null; '
                       'adb forward --remove tcp:15900 2>/dev/null; true'),
@@ -1255,7 +1258,7 @@ def build_gui():
             # Only installable components are fetched; a hard-missing one still
             # falls to the guidance card from run_step's pre-flight check.
             if _deps is not None:
-                _want = list(step.get("needs", []))
+                _want = list(step.get("needs", [])) + list(step.get("wants", []))
                 # toolya: only if the app hasn't already resolved one (bundled /
                 # local / PATH) -- avoids re-downloading what we ship.
                 if step.get("needs_toolya") and not toolya_path:

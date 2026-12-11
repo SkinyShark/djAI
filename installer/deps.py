@@ -88,8 +88,12 @@ DEPS: dict = {
 DEPS[("darwin", "x86_64")] = {k: dict(v) for k, v in DEPS[("darwin", "arm64")].items()}
 DEPS[("darwin", "x86_64")]["adb"] = dict(DEPS[("darwin", "arm64")]["adb"])
 
-# Which components the app needs to be fully functional.
-REQUIRED = ["adb", "ffmpeg", "ffplay", "toolya"]
+# Which components the app needs to be fully functional. ffplay is NOT here: the
+# live viewer (tools/g3_mirror.py) falls back to a browser window without it, and
+# a static ffplay is awkward (needs SDL). libusb ships inside the app bundle with
+# pyusb, so it isn't a required download either -- both stay optional manifest
+# slots that can be hosted later.
+REQUIRED = ["adb", "ffmpeg", "toolya"]
 
 
 def _catalog() -> dict:
