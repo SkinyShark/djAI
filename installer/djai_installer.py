@@ -43,6 +43,17 @@ ASSETS = HERE / "assets"
 
 DEMO = "--demo" in sys.argv[1:]
 
+# Local diagnostics log: everything the on-screen log shows is also appended here
+# so a failed run can be inspected afterwards. Local only, never committed/pushed;
+# the path is computed at runtime (no hard-coded personal paths).
+LOG_PATH = Path.home() / "djAI_installer.log"
+try:
+    _LOGF = open(LOG_PATH, "w", buffering=1)
+    _LOGF.write("# djAI installer log — %s\n"
+                % time.strftime("%Y-%m-%d %H:%M:%S"))
+except Exception:
+    _LOGF = None
+
 # A .app launched from Finder (the Desktop icon) inherits a minimal PATH that
 # does NOT include Homebrew — so ffmpeg/ffplay/adb would look "missing" even
 # when installed. Put the usual tool locations on PATH up front, for both the
@@ -719,6 +730,11 @@ def build_gui():
     def show_card(c):
         if not c:
             hide_card(); return
+        if _LOGF is not None:
+            try:
+                _LOGF.write("    [card] %s\n" % c.get("title", ""))
+            except Exception:
+                pass
         card_fr.config(highlightbackground=c["color"], highlightcolor=c["color"])
         card_bar.config(bg=c["color"])
         card_title.config(text=c["title"], fg=c["color"])
@@ -901,6 +917,11 @@ def build_gui():
     log_txt.tag_config("info", foreground=C_MUTED)
 
     def log(line, tag=None):
+        if _LOGF is not None:
+            try:
+                _LOGF.write(line + "\n")
+            except Exception:
+                pass
         log_txt.config(state="normal")
         log_txt.insert("end", line + "\n", tag or ())
         log_txt.see("end")
