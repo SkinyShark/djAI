@@ -1131,8 +1131,14 @@ def build_gui():
             set_chip("install", "Install: djAI", C_OK)
 
     # ---- worker -----------------------------------------------------------
-    # toolya path (SELinux permissive) is machine-specific and never hard-coded
-    # in the repo: $ODJI_TOOLYA, else installer/local.conf (TOOLYA=...), else PATH.
+    # toolya path (SELinux permissive). Never hard-coded in the repo (stays out
+    # of what we publish). Resolved automatically so it is correct on an end
+    # user's machine without any per-machine config:
+    #   1. $ODJI_TOOLYA (explicit override)
+    #   2. installer/local.conf (developer convenience, git-ignored)
+    #   3. bundled with the app/repo at a predictable path (turnkey installs put
+    #      it here) or the usual place a user's dji-goggles3-pc-display lives
+    #   4. anything named "toolya" on PATH
     def resolve_toolya():
         p = os.environ.get("ODJI_TOOLYA")
         if p and os.path.exists(p):
@@ -1147,6 +1153,17 @@ def build_gui():
                             return v
             except Exception:
                 pass
+        home = Path.home()
+        for cand in (
+            REPO / "tools" / "bin" / "toolya",      # bundled with the app
+            REPO / "vendor" / "toolya",
+            REPO / "toolya",
+            home / "goggles3-community" / "dji-goggles3-pc-display" / "bin" / "toolya",
+            home / "dji-goggles3-pc-display" / "bin" / "toolya",
+            home / "Downloads" / "dji-goggles3-pc-display" / "bin" / "toolya",
+        ):
+            if cand.exists():
+                return str(cand)
         return shutil.which("toolya") or ""
     toolya_path = resolve_toolya()
     run_env = dict(os.environ)
