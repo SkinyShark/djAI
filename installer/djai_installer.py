@@ -1539,6 +1539,34 @@ def build_gui():
     root.after(120, pump)
     bar_tick()
     root.after(1500, _conn_poll)
+
+    def on_close():
+        # Closing the app must not leave video leftovers behind: stop a running
+        # step's process group, then sweep this app's own video helpers and drop
+        # its adb forwards. (A fresh launch's pre_clean also sweeps, so leftovers
+        # can neither linger past close nor pile up across runs.)
+        try:
+            proc = running.get("proc")
+            if proc and proc.poll() is None:
+                import signal
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            subprocess.run(
+                'pkill -f "g3_mirror.py"; pkill -f "ffplay -hide_banner"; '
+                'pkill -f "ep_send.py"; pkill -f "eyepiece_start.sh"; '
+                'adb forward --remove-all',
+                shell=True, timeout=5, env=run_env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
     return root
 
 
