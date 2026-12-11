@@ -63,7 +63,7 @@ C_ACTION  = "#f0c040"   # the "do this now" highlight
 # A card: title, body lines, highlight colour, and the buttons it offers.
 # Buttons are (label, action-key); the GUI knows how to run each action-key.
 # ----------------------------------------------------------------------------
-def card(title, body, color=C_ACTION, buttons=(("Nochmal versuchen", "retry"),)):
+def card(title, body, color=C_ACTION, buttons=(("Try again", "retry"),)):
     return {"title": title, "body": body, "color": color, "buttons": list(buttons)}
 
 # Patterns matched (case-insensitive substring) against a finished step's
@@ -72,101 +72,101 @@ def card(title, body, color=C_ACTION, buttons=(("Nochmal versuchen", "retry"),))
 ERROR_PATTERNS = [
     # --- USB / ADB link dropped -------------------------------------------
     ("no devices", card(
-        "USB-Verbindung weg",
-        ["Die Brille meldet sich nicht über ADB.",
+        "USB connection lost",
+        ["The goggles aren't responding over ADB.",
          "",
-         "1. Brille EINSCHALTEN (Display muss an sein — kein Standby).",
-         "2. USB-C-DATENkabel einmal NEU EINSTECKEN (ein echtes Datenkabel,",
-         "   nicht nur ein Ladekabel).",
-         "3. Dann unten auf »Kabel neu gesteckt → nochmal« klicken."],
-        buttons=(("Kabel neu gesteckt → nochmal", "retry"),))),
+         "1. Turn the goggles ON (the display must be on — not standby).",
+         "2. UNPLUG and REPLUG the USB-C DATA cable once (a real data cable,",
+         "   not just a charging cable).",
+         "3. Then click \"Cable replugged → try again\" below."],
+        buttons=(("Cable replugged → try again", "retry"),))),
     ("device not found", card(
-        "USB-Verbindung weg",
-        ["Kein Gerät gefunden.",
+        "USB connection lost",
+        ["No device found.",
          "",
-         "USB-C-Datenkabel neu einstecken, Brille muss an sein, dann nochmal."],
-        buttons=(("Kabel neu gesteckt → nochmal", "retry"),))),
+         "Replug the USB-C data cable, the goggles must be on, then try again."],
+        buttons=(("Cable replugged → try again", "retry"),))),
     ("offline", card(
-        "Brille »offline«",
-        ["ADB sieht die Brille, kann aber nicht reden (Standby/USB verklemmt).",
+        "Goggles \"offline\"",
+        ["ADB sees the goggles but can't talk to them (standby / USB stuck).",
          "",
-         "USB-C-Kabel einmal neu einstecken, dann nochmal."],
-        buttons=(("Kabel neu gesteckt → nochmal", "retry"),))),
+         "Replug the USB-C cable once, then try again."],
+        buttons=(("Cable replugged → try again", "retry"),))),
     ("waiting for dji", card(
-        "Brille nicht im Datenmodus",
-        ["Die Brille kommt über USB nicht durch (DUML/ADB).",
+        "Goggles not in data mode",
+        ["The goggles aren't coming through over USB (DUML/ADB).",
          "",
-         "Typisch nach einem Permissive-Poke: der USB »verklebt«.",
-         "→ USB-Kabel der Brille 1× ab- und wieder anstecken, dann nochmal."],
-        color=C_WARN, buttons=(("Kabel neu gesteckt → nochmal", "retry"),))),
+         "Typical after a permissive poke: the USB \"sticks\".",
+         "→ Unplug and replug the goggles' USB cable once, then try again."],
+        color=C_WARN, buttons=(("Cable replugged → try again", "retry"),))),
 
     # --- DUML / first-time ADB enable -------------------------------------
     ("winusb", card(
-        "Windows-Treiber fehlt",
-        ["Für den allerersten ADB-Start über DUML braucht Windows den",
-         "WinUSB-Treiber für das Gerät 2ca3:0020.",
+        "Windows driver missing",
+        ["For the very first ADB start over DUML, Windows needs the",
+         "WinUSB driver for device 2ca3:0020.",
          "",
-         "Mit »Zadig« den WinUSB-Treiber auf 2ca3:0020 setzen, dann nochmal."],
+         "Use \"Zadig\" to set the WinUSB driver on 2ca3:0020, then try again."],
         color=C_WARN)),
     ("no backend", card(
-        "libusb/pyusb fehlt",
-        ["Der erste ADB-Start über DUML braucht pyusb + libusb.",
+        "libusb/pyusb missing",
+        ["The first ADB start over DUML needs pyusb + libusb.",
          "",
-         "Fix:  pip3 install pyusb      (macOS zusätzlich: brew install libusb)",
-         "Danach nochmal. (Ist ADB schon aktiv, kannst du DUML überspringen.)"],
+         "Fix:  pip3 install pyusb      (macOS also: brew install libusb)",
+         "Then try again. (If ADB is already active, you can skip DUML.)"],
         color=C_WARN)),
     ("pyusb", card(
-        "pyusb fehlt",
-        ["Fix:  pip3 install pyusb   (macOS: zusätzlich brew install libusb)",
-         "Danach nochmal versuchen."],
+        "pyusb missing",
+        ["Fix:  pip3 install pyusb   (macOS: also brew install libusb)",
+         "Then try again."],
         color=C_WARN)),
 
     # --- SELinux / toolya --------------------------------------------------
     ("did not take", card(
-        "SELinux-Poke hat nicht gegriffen",
-        ["Das passiert manchmal beim 1. Versuch (KASLR).",
+        "SELinux poke didn't take",
+        ["This happens sometimes on the 1st attempt (KASLR).",
          "",
-         "Einfach nochmal — der 2. Versuch klappt fast immer."],
+         "Just try again — the 2nd attempt almost always works."],
         color=C_WARN)),
     ("toolya not found", card(
-        "toolya nicht gefunden",
-        ["Zum automatischen SELinux-Permissive wird »toolya« gebraucht.",
+        "toolya not found",
+        ["Automatic SELinux permissive needs \"toolya\".",
          "",
-         "Setze die Umgebungsvariable ODJI_TOOLYA auf den Pfad zu toolya,",
-         "oder boote die Brille bereits im Permissive-Modus. Dann nochmal."],
+         "Set the ODJI_TOOLYA environment variable to the path to toolya,",
+         "or boot the goggles already in permissive mode. Then try again."],
         color=C_WARN)),
     ("enforcing", card(
-        "SELinux noch »Enforcing«",
-        ["Permissive wurde noch nicht gesetzt.",
+        "SELinux still \"Enforcing\"",
+        ["Permissive hasn't been set yet.",
          "",
-         "Nochmal versuchen (2. toolya-Versuch greift meist)."],
+         "Try again (the 2nd toolya attempt usually takes)."],
         color=C_WARN)),
 
     # --- video tools (ffmpeg / live stream) --------------------------------
     ("command not found", card(
-        "ffmpeg/ffplay fehlt",
-        ["Für das Live-Bild und den Video-Import wird ffmpeg (mit ffplay)",
-         "gebraucht.",
+        "ffmpeg/ffplay missing",
+        ["The live view and video import need ffmpeg (with",
+         "ffplay).",
          "",
          "  macOS:          brew install ffmpeg",
          "  Windows:        https://ffmpeg.org/download.html  (ffmpeg.exe in PATH)",
          "  Debian/Ubuntu:  sudo apt install ffmpeg",
-         "Danach nochmal."],
+         "Then try again."],
         color=C_WARN)),
     ("no such file or directory", card(
-        "Kein Live-Bild / keine Aufnahmen",
-        ["Auf der Brille läuft gerade kein Analog-Bild (oder es gibt noch keine",
-         "Aufnahmen).",
+        "No live view / no recordings",
+        ["There's no analog video running on the goggles right now (or there",
+         "are no recordings yet).",
          "",
-         "Erst »2  Analog testen« starten (oder die Brille in den Analog-Modus",
-         "bringen), dann nochmal."],
+         "Start \"2  Test analog\" first (or put the goggles into analog",
+         "mode), then try again."],
         color=C_WARN)),
 ]
 
 # USBError at the 0x65 enable step is NOT a failure — it's the success signal
 # (the device re-enumerates). We surface it as reassurance if it appears.
-REASSURE = ("usberror", "Ein kurzer USB-Fehler/Neuverbindung hier ist NORMAL — "
-                        "das ist das Erfolgssignal. Einen Moment warten.")
+REASSURE = ("usberror", "A brief USB error/reconnect here is NORMAL — "
+                        "that's the success signal. Wait a moment.")
 
 # ----------------------------------------------------------------------------
 # Steps — the buttons the user actually clicks.
@@ -177,7 +177,7 @@ PY = sys.executable or "python3"
 
 STEPS = {
     "auto_connect": {
-        "label": "▶  Analog starten (geführt)  —  djAI in die Brille",
+        "label": "▶  Start analog (guided)  —  djAI onto the goggles",
         "needs_toolya": True,
         "seq": [
             "perl -e 'alarm 130; exec @ARGV' {PY} installer/installer.py --status --yes",
@@ -186,100 +186,100 @@ STEPS = {
         ],
         "success": ["permissive"],
         "on_success": card(
-            "ADB + Permissive gesetzt — jetzt USB 1× neu stecken",
-            ["SELinux ist jetzt permissive. Auf dieser Brille »verklebt« der USB",
-             "nach diesem Schritt einmal — das ist normal, kein Fehler.",
+            "ADB + permissive set — now replug USB once",
+            ["SELinux is now permissive. On these goggles the USB \"sticks\"",
+             "once after this step — that's normal, not an error.",
              "",
-             "→ Zieh das USB-Kabel der Brille kurz ab und steck es wieder an,",
-             "   dann unten auf »Weiter: djAI starten«."],
-            color=C_ACTION, buttons=(("Weiter: djAI starten", "auto_deploy"),
-                                     ("Abbrechen", "dismiss"))),
+             "→ Briefly unplug the goggles' USB cable and plug it back in,",
+             "   then click \"Next: start djAI\" below."],
+            color=C_ACTION, buttons=(("Next: start djAI", "auto_deploy"),
+                                     ("Cancel", "dismiss"))),
     },
     "auto_deploy": {
-        "label": "(intern) djAI in RAM nach Replug",
+        "label": "(internal) djAI into RAM after replug",
         "seq": [
             "perl -e 'alarm 130; exec @ARGV' {PY} installer/installer.py --status --yes",
             "/bin/sh sdr/odji_analog_start.sh",
         ],
         "success": ["session ready", "ready"],
         "on_success": card(
-            "djAI läuft (RAM)",
-            ["Rename, Player + Galerie sind jetzt auf der Brille — RAM-only,",
-             "kein Reboot. Setz im djAI-Menü die Analog-Quelle.",
+            "djAI is running (RAM)",
+            ["Rename, player + gallery are now on the goggles — RAM-only,",
+             "no reboot. Set the analog source in the djAI menu.",
              "",
-             "Beim Neustart der Brille ist wieder alles Stock."],
+             "After a goggles restart everything is back to stock."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "status": {
-        "label": "1  Verbinden & Status",
-        "desc":  "Brille per USB-C verbinden, ADB einschalten, Zustand zeigen.",
+        "label": "1  Connect & status",
+        "desc":  "Connect the goggles over USB-C, enable ADB, show the state.",
         "cmd":   [PY, str(INSTALLER_PY), "--status", "--yes"],
         "success": ["status", "firmware", "rf-state", "stock", "installed"],
         "on_success": card(
-            "Verbunden",
-            ["Status oben aktualisiert. Weiter mit »Analog testen« (ohne Risiko)",
-             "oder »djAI installieren« (dauerhaft)."],
+            "Connected",
+            ["Status updated above. Continue with \"Test analog\" (no risk)",
+             "or \"Install djAI\" (permanent)."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "ramtest": {
-        "label": "2  Analog testen  (RAM, kein Reboot)",
-        "desc":  "djAI nur in den Arbeitsspeicher laden. Nichts wird fest geschrieben.",
+        "label": "2  Test analog  (RAM, no reboot)",
+        "desc":  "Load djAI into RAM only. Nothing is written permanently.",
         "cmd":   ["/bin/sh", str(RAM_SCRIPT)],
         "success": ["session ready", "ready"],
         "on_success": card(
-            "djAI läuft (RAM)",
-            ["Setz im djAI-Menü die Analog-Quelle und teste alles.",
+            "djAI is running (RAM)",
+            ["Set the analog source in the djAI menu and test everything.",
              "",
-             "Hinweis: Das überlebt KEINEN Neustart. Für dauerhaft danach",
-             "»djAI installieren« klicken."],
+             "Note: this does NOT survive a restart. For a permanent install,",
+             "click \"Install djAI\" afterwards."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "install": {
-        "label": "3  djAI installieren  (dauerhaft)",
-        "desc":  "Fest nach /vendor schreiben. Überlebt den Neustart.",
+        "label": "3  Install djAI  (permanent)",
+        "desc":  "Write permanently to /vendor. Survives a restart.",
         "cmd":   [PY, str(INSTALLER_PY), "--yes"],
         "success": ["installation complete", "installed", "success"],
         "on_success": card(
-            "Installiert — jetzt neu starten",
-            ["djAI ist dauerhaft installiert.",
+            "Installed — now restart",
+            ["djAI is permanently installed.",
              "",
-             "JETZT DIE BRILLE NEU STARTEN:",
-             "  • im Brillen-Menü »Neustart«, ODER",
-             "  • Power-Taste lang halten bis ganz aus, dann wieder an.",
+             "NOW RESTART THE GOGGLES:",
+             "  • \"Restart\" in the goggles menu, OR",
+             "  • hold the power button until fully off, then on again.",
              "",
-             "Nach dem Neustart startet djAI von selbst."],
-            color=C_ACTION, buttons=(("Brille neu gestartet", "status"),
-                                     ("Später", "dismiss"))),
+             "After the restart, djAI starts by itself."],
+            color=C_ACTION, buttons=(("Goggles restarted", "status"),
+                                     ("Later", "dismiss"))),
     },
     "reinstall": {
-        "label": "Reparieren / neu aufspielen",
-        "desc":  "Dateien, SELinux und Crash-Schutz sauber neu setzen.",
+        "label": "Repair / reinstall",
+        "desc":  "Cleanly reset files, SELinux and crash protection.",
         "cmd":   [PY, str(INSTALLER_PY), "--reinstall", "--yes"],
         "success": ["complete", "installed", "success", "repair"],
         "on_success": card(
-            "Repariert — neu starten",
-            ["Fertig. Brille einmal neu starten (Menü oder Power lang halten)."],
-            color=C_ACTION, buttons=(("Brille neu gestartet", "status"),
-                                     ("Später", "dismiss"))),
+            "Repaired — restart",
+            ["Done. Restart the goggles once (menu or hold power)."],
+            color=C_ACTION, buttons=(("Goggles restarted", "status"),
+                                     ("Later", "dismiss"))),
     },
     "uninstall": {
-        "label": "Deinstallieren  (100% Stock)",
-        "desc":  "djAI entfernen, Original-/vendor wiederherstellen.",
+        "label": "Uninstall  (100% stock)",
+        "desc":  "Remove djAI, restore the original /vendor.",
         "cmd":   [PY, str(INSTALLER_PY), "--uninstall", "--yes"],
         "success": ["stock", "restored", "uninstall", "complete"],
         "on_success": card(
-            "Deinstalliert — neu starten",
-            ["Original wiederhergestellt. Brille einmal neu starten,",
-             "dann ist sie wieder 100% Stock."],
-            color=C_ACTION, buttons=(("Brille neu gestartet", "status"),
-                                     ("Später", "dismiss"))),
+            "Uninstalled — restart",
+            ["Original restored. Restart the goggles once,",
+             "then it's back to 100% stock."],
+            color=C_ACTION, buttons=(("Goggles restarted", "status"),
+                                     ("Later", "dismiss"))),
     },
 
     # ---- Video out / in (next to the install buttons) ---------------------
     "video_live": {
-        "label": "Video live ansehen   (Brille → PC)",
-        "desc":  "Spiegelt den echten Brillen-Display auf den Computer — DJI O4 "
-                 "(digital) genauso wie Analog, inkl. Menüs.",
+        "label": "Watch video live   (goggles → PC)",
+        "desc":  "Mirrors the real goggle display to the computer — DJI O4 "
+                 "(digital) as well as analog, incl. menus.",
         "needs": ["ffplay"],
         # Mirror the goggles' DISPLAY through mod_display_hook.so's AG3N stream
         # (tools/g3_mirror.py), so it shows whatever is on screen: stock DJI O4
@@ -293,14 +293,14 @@ STEPS = {
         "trust_rc": True,
         "success": [],
         "on_success": card(
-            "Live-Ansicht beendet",
-            ["Das Spiegel-Fenster wurde geschlossen; die Brille läuft normal weiter.",
-             "Es zeigt den echten Brillen-Screen — O4 digital genauso wie Analog."],
+            "Live view ended",
+            ["The mirror window was closed; the goggles keep running normally.",
+             "It shows the real goggle screen — O4 digital as well as analog."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_pull": {
-        "label": "Aufnahmen holen   (Brille → PC)",
-        "desc":  "DVR-Clips holen — direkt als djAI_*.avi in einen »djAI_<Datum>«-Ordner.",
+        "label": "Get recordings   (goggles → PC)",
+        "desc":  "Fetch DVR clips — straight as djAI_*.avi into a \"djAI_<date>\" folder.",
         "pick": "dir",
         # Pull each clip INDIVIDUALLY straight to its final djAI_NNNN.avi name. We do
         # NOT 'adb pull <dir>' because that first creates a DCIM-named subfolder
@@ -309,7 +309,7 @@ STEPS = {
         # Listing + per-file pull means no intermediate subfolder ever exists, not
         # for a second. Legacy AnalG3N_ clips get the djAI_ name on the way in.
         "shell": 'DST="{PICK}/djAI_$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
-                 'echo "[i] Ziel-Ordner: $DST" && GOT=0; '
+                 'echo "[i] Target folder: $DST" && GOT=0; '
                  'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /mnt/media_rw/sdcard0/DCIM/AnalG3N '
                  '/sdcard/DCIM/djAI /sdcard/DCIM/AnalG3N; do '
                  'for name in $(adb shell ls "$SRC" 2>/dev/null | tr -d "\\r"); do '
@@ -319,41 +319,41 @@ STEPS = {
                  'GOT=1; echo "[i]   $name -> $out"; } ;; esac; '
                  'done; done; '
                  'n=$(ls "$DST"/*.avi 2>/dev/null | wc -l | tr -d " "); '
-                 '[ "$GOT" = 1 ] && echo "[ok] $n Clips direkt als djAI_*.avi in $DST" '
-                 '|| echo "[i] keine Aufnahmen auf der Brille gefunden"',
-        "success": ["[ok]", "keine Aufnahmen"],
+                 '[ "$GOT" = 1 ] && echo "[ok] $n clips straight as djAI_*.avi in $DST" '
+                 '|| echo "[i] no recordings found on the goggles"',
+        "success": ["[ok]", "no recordings"],
         "on_success": card(
-            "Aufnahmen geholt",
-            ["Die Clips liegen als djAI_*.avi direkt im Ordner »djAI_<Datum>«.",
-             "Kein AnalG3N-Unterordner — zu keinem Zeitpunkt."],
+            "Recordings fetched",
+            ["The clips are stored as djAI_*.avi directly in the \"djAI_<date>\" folder.",
+             "No AnalG3N subfolder — at any point."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_screen": {
-        "label": "Rechner-Screen in die Brille  (PC → Brille, live)",
-        "desc":  "Mac-Bildschirm live in die Goggles (eyepiece, bis 100 fps).",
+        "label": "Computer screen to goggles  (PC → goggles, live)",
+        "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
         "needs": ["ffmpeg"],
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
         "success": [],
         "on_success": card(
-            "Screen-Cast beendet",
-            ["Stream gestoppt, normale Brillen-Oberfläche wiederhergestellt.",
+            "Screen cast ended",
+            ["Stream stopped, normal goggles interface restored.",
              "",
-             "(Beenden war per BACK an der Brille oder Fenster schließen.)",
-             "Voraussetzung: Analog/Permissive läuft — sonst erst",
-             "»Analog starten (geführt)«."],
+             "(Exit was via BACK on the goggles or closing the window.)",
+             "Requires analog/permissive to be running — otherwise start",
+             "\"Start analog (guided)\" first."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
 }
 
 GENERIC_FAIL = card(
-    "Das hat nicht geklappt",
-    ["Der Schritt ist mit einem Fehler beendet worden (siehe Log unten).",
+    "That didn't work",
+    ["The step ended with an error (see the log below).",
      "",
-     "Häufigste Ursachen & Lösung:",
-     "  • USB-C-Kabel einmal neu einstecken, Brille muss an sein.",
-     "  • Falls gerade installiert/neu gestartet: 10 s warten, dann nochmal.",
-     "  • Immer noch? Nochmal versuchen — viele Schritte greifen beim 2. Mal."],
+     "Most common causes & fix:",
+     "  • Replug the USB-C cable once, the goggles must be on.",
+     "  • If you just installed/restarted: wait 10 s, then try again.",
+     "  • Still stuck? Try again — many steps take on the 2nd attempt."],
     color=C_ERR)
 
 
@@ -394,20 +394,20 @@ DEMO_SEQUENCES = {
         "[ok] Installation complete.",
     ],
     "video_live": [
-        "[i] g3_mirror: ADB-Forward 127.0.0.1:5900 -> AG3N-Display-Stream.",
-        "[i] ffplay-Fenster geöffnet — Brillen-Display (O4/Analog) läuft...",
-        "[i] Fenster geschlossen, Proximity-Auto-Sleep wiederhergestellt.",
+        "[i] g3_mirror: ADB forward 127.0.0.1:5900 -> AG3N display stream.",
+        "[i] ffplay window opened — goggle display (O4/analog) running...",
+        "[i] Window closed, proximity auto-sleep restored.",
     ],
     "video_pull": [
-        "[i] Ziel-Ordner: ~/Desktop/djAI_2026-12-11",
+        "[i] Target folder: ~/Desktop/djAI_2026-12-11",
         "/djAI/: 12 files pulled, 0 skipped. 41.2 MB/s (19360042 bytes in 0.4s)",
-        "[ok] Aufnahmen in ~/Desktop/djAI_2026-12-11",
+        "[ok] Recordings in ~/Desktop/djAI_2026-12-11",
     ],
     "video_screen": [
-        "== eyepiece_bridge deployen & starten ==",
-        "[ep] STREAM gesendet  1920 1080 100",
-        "== Stream läuft. RAUS: BACK an der Brille, oder Fenster schließen. ==",
-        "== Normale Brillen-Oberfläche wiederhergestellt. ==",
+        "== deploy & start eyepiece_bridge ==",
+        "[ep] STREAM sent  1920 1080 100",
+        "== Stream running. EXIT: BACK on the goggles, or close the window. ==",
+        "== Normal goggles interface restored. ==",
     ],
     "auto_connect": [
         "[i] DJI Goggles detected in DUML mode (2ca3:0020)!",
@@ -416,7 +416,7 @@ DEMO_SEQUENCES = {
         "SELinux: Permissive",
     ],
     "auto_deploy": [
-        "[i] ADB re-check nach Replug ...",
+        "[i] ADB re-check after replug ...",
         "[ok] ADB root shell active!",
         "[1/4] Pushing daemon + mods to RAM...",
         "=== djAI Standalone Session Ready (RAM-Only) ===",
@@ -437,7 +437,7 @@ def demo_output(step_key):
         _demo_toggle["install"] = True
         seq = DEMO_SEQUENCES["install"] if first else DEMO_SEQUENCES["install2"]
     else:
-        seq = DEMO_SEQUENCES.get(step_key, ["[demo] (nichts zu tun)"])
+        seq = DEMO_SEQUENCES.get(step_key, ["[demo] (nothing to do)"])
     for ln in seq:
         yield ln
         time.sleep(0.25)
@@ -592,7 +592,7 @@ def build_gui():
     for k in ("reinstall", "uninstall"):
         make_step_button(sec, k, primary=False)
 
-    tk.Label(btns_fr, text="  Video  (Brille ↔ PC)", font=f_chip,
+    tk.Label(btns_fr, text="  Video  (goggles ↔ PC)", font=f_chip,
              fg=C_ACCENT, bg=C_BG, anchor="w").pack(fill="x", pady=(12, 2))
     vid = tk.Frame(btns_fr, bg=C_BG)
     vid.pack(fill="x")
@@ -604,17 +604,17 @@ def build_gui():
     log_fr.pack(fill="both", expand=True, padx=22, pady=(6, 16))
     loghdr = tk.Frame(log_fr, bg=C_BG)
     loghdr.pack(fill="x", pady=(0, 2))
-    tk.Label(loghdr, text="Protokoll", font=f_chip, fg=C_ACCENT,
+    tk.Label(loghdr, text="Log", font=f_chip, fg=C_ACCENT,
              bg=C_BG, anchor="w").pack(side="left")
     def copy_log():
         try:
             root.clipboard_clear()
             root.clipboard_append(log_txt.get("1.0", "end-1c"))
-            copy_btn.config(text="Kopiert ✓")
-            root.after(1200, lambda: copy_btn.config(text="Protokoll kopieren"))
+            copy_btn.config(text="Copied ✓")
+            root.after(1200, lambda: copy_btn.config(text="Copy log"))
         except Exception:
             pass
-    copy_btn = tk.Label(loghdr, text="Protokoll kopieren", font=f_chip,
+    copy_btn = tk.Label(loghdr, text="Copy log", font=f_chip,
                         fg="#06161b", bg=C_ACCENT, padx=12, pady=2,
                         cursor="hand2")
     copy_btn.bind("<Button-1>", lambda e: copy_log())
@@ -656,11 +656,11 @@ def build_gui():
     def update_chips_from(output):
         low = output.lower()
         if "no devices" in low or "device not found" in low:
-            set_chip("adb", "ADB: getrennt", C_ERR)
+            set_chip("adb", "ADB: disconnected", C_ERR)
         elif "duml" in low or "2ca3" in low:
-            set_chip("adb", "ADB: wird aktiviert", C_WARN)
+            set_chip("adb", "ADB: enabling", C_WARN)
         elif "online" in low or "root" in low or "status" in low:
-            set_chip("adb", "ADB: verbunden", C_OK)
+            set_chip("adb", "ADB: connected", C_OK)
         if "permissive" in low:
             set_chip("selinux", "SELinux: Permissive", C_OK)
         elif "enforcing" in low:
@@ -743,10 +743,10 @@ def build_gui():
                 _run_one(_subst(step["post_shell"]), True, buf)
             q.put(("done", rc))
         except FileNotFoundError as e:
-            q.put(("line", f"[!] Konnte Befehl nicht starten: {e}"))
+            q.put(("line", f"[!] Couldn't start command: {e}"))
             q.put(("done", 127))
         except Exception as e:  # noqa
-            q.put(("line", f"[!] Fehler: {e}"))
+            q.put(("line", f"[!] Error: {e}"))
             q.put(("done", 1))
         finally:
             running["buf"] = buf
@@ -765,35 +765,35 @@ def build_gui():
         if not DEMO:
             uses_installer = "cmd" in step and str(INSTALLER_PY) in step["cmd"]
             if uses_installer and not INSTALLER_PY.exists():
-                show_card(card("installer.py fehlt",
-                               [f"Erwartet: {INSTALLER_PY}",
-                                "Starte diese App aus dem djAI-Repo heraus."],
+                show_card(card("installer.py missing",
+                               [f"Expected: {INSTALLER_PY}",
+                                "Launch this app from inside the djAI repo."],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
             if step_key == "ramtest" and not RAM_SCRIPT.exists():
-                show_card(card("RAM-Script fehlt",
-                               [f"Erwartet: {RAM_SCRIPT}"],
+                show_card(card("RAM script missing",
+                               [f"Expected: {RAM_SCRIPT}"],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
             if step.get("needs_toolya") and not toolya_path:
                 show_card(card(
-                    "toolya nicht gefunden",
-                    ["Für SELinux permissive wird »toolya« gebraucht.",
+                    "toolya not found",
+                    ["SELinux permissive needs \"toolya\".",
                      "",
-                     "Setze ODJI_TOOLYA=/pfad/zu/toolya, oder trag in",
-                     "installer/local.conf  ein:  TOOLYA=/pfad/zu/toolya"],
+                     "Set ODJI_TOOLYA=/path/to/toolya, or add to",
+                     "installer/local.conf:  TOOLYA=/path/to/toolya"],
                     color=C_WARN, buttons=(("OK", "dismiss"),)))
                 return
             for binname in step.get("needs", []):
                 if shutil.which(binname) is None:
                     show_card(card(
-                        f"{binname} fehlt",
-                        ["Für Live-Bild / Video-Import wird ffmpeg (inkl. ffplay)",
-                         "gebraucht.",
+                        f"{binname} missing",
+                        ["Live view / video import needs ffmpeg",
+                         "(incl. ffplay).",
                          "",
                          "  macOS:   brew install ffmpeg",
                          "  Ubuntu:  sudo apt install ffmpeg",
-                         "  Windows: ffmpeg.org/download  (ffmpeg.exe in den PATH)"],
+                         "  Windows: ffmpeg.org/download  (ffmpeg.exe in PATH)"],
                         color=C_WARN, buttons=(("OK", "dismiss"),)))
                     return
         # File/folder picker, resolved on the UI thread before the worker runs.
@@ -803,15 +803,15 @@ def build_gui():
             if step["pick"] == "dir":
                 default = str(Path.home() / "Desktop" / "djAI-clips")
                 p = filedialog.askdirectory(
-                    title="Zielordner für die Aufnahmen", initialdir=str(Path.home()))
+                    title="Target folder for the recordings", initialdir=str(Path.home()))
                 running["pick"] = p or default
                 if not p:
                     os.makedirs(running["pick"], exist_ok=True)
             else:
                 p = filedialog.askopenfilename(
-                    title="Videodatei wählen",
+                    title="Choose a video file",
                     filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.m4v *.webp"),
-                               ("Alle Dateien", "*.*")])
+                               ("All files", "*.*")])
                 if not p:
                     return  # cancelled
                 running["pick"] = p
@@ -846,9 +846,9 @@ def build_gui():
         update_chips_from(output)
         ok, c = classify(step_key, output, returncode)
         if ok:
-            log("✓ fertig", "ok")
+            log("✓ done", "ok")
         else:
-            log("✗ Schritt braucht einen Schritt von dir (siehe oben)", "warn")
+            log("✗ this step needs an action from you (see above)", "warn")
         show_card(c)
 
     # ---- card button actions ---------------------------------------------
@@ -866,15 +866,15 @@ def build_gui():
             hide_card()
 
     # intro
-    log("Willkommen beim djAI-Installer.", "ok")
-    log("Schließe die Brille per USB-C an und klicke »1  Verbinden & Status«.",
+    log("Welcome to the djAI installer.", "ok")
+    log("Connect the goggles over USB-C and click \"1  Connect & status\".",
         "info")
     if DEMO:
-        log("DEMO-Modus: nichts wird wirklich ausgeführt; die Schritte zeigen "
-            "simulierte Ausgaben, damit du jede Hilfe-Karte siehst.", "warn")
+        log("DEMO mode: nothing is actually run; the steps show simulated "
+            "output so you can see every help card.", "warn")
     if not DEMO and shutil.which("adb") is None:
-        log("[!] 'adb' nicht im PATH gefunden. installer.py sucht adb auch in "
-            "Standardpfaden; falls ein Schritt scheitert, adb installieren "
+        log("[!] 'adb' not found in PATH. installer.py also looks for adb in "
+            "standard paths; if a step fails, install adb "
             "(Android platform-tools).", "warn")
 
     root.after(120, pump)
@@ -886,11 +886,11 @@ def main():
         import tkinter  # noqa
     except Exception:
         sys.stderr.write(
-            "\nTkinter ist nicht verfügbar.\n"
-            "  macOS (Homebrew-Python):  brew install python-tk\n"
+            "\nTkinter is not available.\n"
+            "  macOS (Homebrew Python):  brew install python-tk\n"
             "  Debian/Ubuntu:            sudo apt install python3-tk\n"
             "  Fedora:                   sudo dnf install python3-tkinter\n"
-            "Alternativ den klassischen Installer nutzen: "
+            "Or use the classic installer: "
             "python3 installer/installer.py --menu\n\n")
         return 2
     build_gui().mainloop()
