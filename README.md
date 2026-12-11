@@ -124,6 +124,16 @@ This project stands entirely on the work of others. Please credit them, not this
 
 > **Note:** `installer/payload/` holds this fork's build (md5-identical to what runs on the device). These binaries have been run from RAM **and** permanently installed (Option A) on a DJI Goggles 3 on firmware `01.00.1600` — installed, power-cycled, and analog came back up on its own. **Do this at your own risk:** the Goggles 3 has **no recovery partition**, so keep a DJI Assistant 2 reflash path ready and check the stock backup the installer saves under `installer/backups/` before you flash. The Goggles N3 hook is still untested. Option B deploys binaries you built yourself (`sdr/build.sh`, `make -C mods`); `installer/build_payload.sh` rebuilds the payload.
 
+### Easiest — Graphical Installer (buttons, no terminal)
+
+Double-click **`installer/djAI_Installer.command`** (macOS Finder) or run:
+
+```sh
+python3 installer/djai_installer.py
+```
+
+One window, big buttons — **Connect & Status · Try in RAM · Install · Repair · Uninstall** — with a live log and a help card for every situation. If the USB link drops, SELinux needs a second poke, or a reboot is due, it tells you exactly what to click or which cable to replug. Pure Python/Tkinter, no extra packages. (`python3 installer/djai_installer.py --demo` walks the whole flow with no goggles attached.)
+
 ### Option A — One-Click Permanent Install (DJI Goggles 3)
 
 ```sh
