@@ -338,7 +338,7 @@ STEPS = {
         "on_success": card(
             "Recordings fetched",
             ["The clips are in the \"djAI_<date>\" folder, as djAI_*.mp4 or",
-             "djAI_*.avi — whichever format you chose. No AnalG3N subfolder."],
+             "djAI_*.avi — whichever format you chose."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_screen": {
