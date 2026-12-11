@@ -23,7 +23,7 @@ local `autoroot` commit. Distributing the binary obliges us to publish the
    RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=<src>=/src/toolya -C strip=symbols" \
      cargo build --release
    ```
-   Verify: `strings -a toolya | grep -iE 'andreasantenen|/Users/[a-z]'` → 0.
+   Verify no home path leaked: `strings -a toolya | grep -iE '/Users/[^/]+|/home/[^/]+|"$(whoami)"'` → 0.
    It lives at `tools/bin/toolya` (gitignored).
 
 ## 2. Stage the binaries (arm64)
