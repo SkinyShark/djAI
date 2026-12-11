@@ -138,19 +138,19 @@ if [ -d "$REPO_ROOT/mods/mods/analog-menu/wallpapers" ]; then
                     ;;
             esac
         done
-        if [ -f "$STATE_DIR/bg/djai_sharkskin.jpg" ]; then
+        if [ -f "$STATE_DIR/bg/djai_sharkskin_3d.jpg" ]; then
             if [ ! -f "$STATE_DIR/bg.conf" ]; then
-                printf "home=%s/bg/djai_sharkskin.jpg\nidle=stock\n" "$STATE_DIR" > "$STATE_DIR/bg.conf"
+                printf "home=%s/bg/djai_sharkskin_3d.jpg\nidle=stock\n" "$STATE_DIR" > "$STATE_DIR/bg.conf"
             else
                 HOME_VAL="$(grep "^home=" "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
                 IDLE_VAL="$(grep "^idle=" "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
                 [ -n "$IDLE_VAL" ] || IDLE_VAL="stock"
                 REWRITE_BG=0
                 if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
-                    HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
+                    HOME_VAL="$STATE_DIR/bg/djai_sharkskin_3d.jpg"
                     REWRITE_BG=1
                 elif ! grep -q "^bg_rev=1$" "$STATE_DIR/analog.conf" 2>/dev/null && [ "$HOME_VAL" = "stock" ]; then
-                    HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
+                    HOME_VAL="$STATE_DIR/bg/djai_sharkskin_3d.jpg"
                     REWRITE_BG=1
                 fi
                 if [ "$IDLE_VAL" != "stock" ] && [ ! -f "$IDLE_VAL" ]; then
