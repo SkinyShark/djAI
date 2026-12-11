@@ -39,19 +39,20 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 INSTALLER_PY = HERE / "installer.py"
 RAM_SCRIPT = REPO / "sdr" / "odji_analog_start.sh"
+ASSETS = HERE / "assets"
 
 DEMO = "--demo" in sys.argv[1:]
 
 # ----------------------------------------------------------------------------
 # djAI palette (same teal family as the home wallpaper / theme).
 # ----------------------------------------------------------------------------
-C_BG      = "#0b171b"   # window background (deep teal-black)
-C_PANEL   = "#12272d"   # cards / log background
-C_PANEL2  = "#19343c"   # raised panel
-C_ACCENT  = "#53b9cf"   # djAI cyan
-C_ACCENT2 = "#2f8aa0"   # darker cyan (hover/pressed)
-C_TEXT    = "#d7ecf0"   # primary text
-C_MUTED   = "#7fa6ad"   # secondary text
+C_BG      = "#0a181d"   # window background (deep teal-black)
+C_PANEL   = "#142d35"   # cards / log background
+C_PANEL2  = "#1d3c45"   # raised panel (buttons)
+C_ACCENT  = "#5fcfe6"   # djAI cyan (brighter for contrast)
+C_ACCENT2 = "#3a9fb8"   # darker cyan (hover/pressed)
+C_TEXT    = "#f1fbfd"   # primary text (near-white, high contrast)
+C_MUTED   = "#b7d8de"   # secondary text (readable, not dim)
 C_OK      = "#57c77f"   # success green
 C_WARN    = "#e8b857"   # warning amber
 C_ERR     = "#e3736b"   # error red
@@ -91,6 +92,13 @@ ERROR_PATTERNS = [
          "",
          "USB-C-Kabel einmal neu einstecken, dann nochmal."],
         buttons=(("Kabel neu gesteckt → nochmal", "retry"),))),
+    ("waiting for dji", card(
+        "Brille nicht im Datenmodus",
+        ["Die Brille kommt über USB nicht durch (DUML/ADB).",
+         "",
+         "Typisch nach einem Permissive-Poke: der USB »verklebt«.",
+         "→ USB-Kabel der Brille 1× ab- und wieder anstecken, dann nochmal."],
+        color=C_WARN, buttons=(("Kabel neu gesteckt → nochmal", "retry"),))),
 
     # --- DUML / first-time ADB enable -------------------------------------
     ("winusb", card(
@@ -168,6 +176,40 @@ REASSURE = ("usberror", "Ein kurzer USB-Fehler/Neuverbindung hier ist NORMAL —
 PY = sys.executable or "python3"
 
 STEPS = {
+    "auto_connect": {
+        "label": "▶  Analog starten (geführt)  —  djAI in die Brille",
+        "needs_toolya": True,
+        "seq": [
+            "perl -e 'alarm 130; exec @ARGV' {PY} installer/installer.py --status --yes",
+            'adb kill-server >/dev/null 2>&1; "{TOOLYA}" selinux permissive --yes; '
+            'adb start-server >/dev/null 2>&1; sleep 2',
+        ],
+        "success": ["permissive"],
+        "on_success": card(
+            "ADB + Permissive gesetzt — jetzt USB 1× neu stecken",
+            ["SELinux ist jetzt permissive. Auf dieser Brille »verklebt« der USB",
+             "nach diesem Schritt einmal — das ist normal, kein Fehler.",
+             "",
+             "→ Zieh das USB-Kabel der Brille kurz ab und steck es wieder an,",
+             "   dann unten auf »Weiter: djAI starten«."],
+            color=C_ACTION, buttons=(("Weiter: djAI starten", "auto_deploy"),
+                                     ("Abbrechen", "dismiss"))),
+    },
+    "auto_deploy": {
+        "label": "(intern) djAI in RAM nach Replug",
+        "seq": [
+            "perl -e 'alarm 130; exec @ARGV' {PY} installer/installer.py --status --yes",
+            "/bin/sh sdr/odji_analog_start.sh",
+        ],
+        "success": ["session ready", "ready"],
+        "on_success": card(
+            "djAI läuft (RAM)",
+            ["Rename, Player + Galerie sind jetzt auf der Brille — RAM-only,",
+             "kein Reboot. Setz im djAI-Menü die Analog-Quelle.",
+             "",
+             "Beim Neustart der Brille ist wieder alles Stock."],
+            color=C_OK, buttons=(("OK", "dismiss"),)),
+    },
     "status": {
         "label": "1  Verbinden & Status",
         "desc":  "Brille per USB-C verbinden, ADB einschalten, Zustand zeigen.",
@@ -238,7 +280,13 @@ STEPS = {
         "label": "Video live ansehen   (Brille → PC)",
         "desc":  "Das Analog-Live-Bild in einem Fenster auf dem Computer (ffplay).",
         "needs": ["ffplay"],
-        "pre_shell":  'adb shell "echo live-start >> /data/local/tmp/odji/analog.cmd"',
+        # Guarantee the stream is actually live (analog mode on, frames flowing,
+        # self-healing a stuck hook) before opening the player, so the window
+        # never comes up black. Only then send live-start. Script lives in the
+        # RAM session dir or, after a permanent install, in /vendor/odji.
+        "pre_shell":  'adb shell "/system/bin/sh /data/local/tmp/odji/odji_ensure_live.sh || '
+                      '/system/bin/sh /vendor/odji/odji_ensure_live.sh" && '
+                      'adb shell "echo live-start >> /data/local/tmp/odji/analog.cmd"',
         "shell":      'adb exec-out "cat /data/local/tmp/odji/live.mjpg" | '
                       'ffplay -hide_banner -loglevel warning -fflags nobuffer '
                       '-flags low_delay -f mjpeg -i -',
@@ -252,35 +300,34 @@ STEPS = {
     },
     "video_pull": {
         "label": "Aufnahmen holen   (Brille → PC)",
-        "desc":  "Alle DVR-Clips von der SD-Karte auf den Computer kopieren.",
+        "desc":  "DVR-Clips holen — legt automatisch »djAI/<Datum>« im gewählten Ordner an.",
         "pick": "dir",
-        "shell": 'mkdir -p "{PICK}" && ( adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N '
-                 '"{PICK}" || adb pull /sdcard/DCIM/AnalG3N "{PICK}" )',
+        # Auto-create a dated folder:  <gewählter Ordner>/djAI/JJJJ-MM-TT/ .
+        "shell": 'DST="{PICK}/djAI/$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
+                 'echo "[i] Ziel-Ordner: $DST" && '
+                 '( adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N "$DST" || '
+                 'adb pull /sdcard/DCIM/AnalG3N "$DST" )',
         "success": ["pulled", "1 file", "bytes in"],
         "on_success": card(
             "Aufnahmen geholt",
-            ["Die Clips liegen jetzt im gewählten Ordner auf dem Computer."],
+            ["Die Clips liegen im Ordner »djAI/<Datum>« im gewählten Ordner."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
-    "video_push": {
-        "label": "Video auf die Brille   (PC → Brille)   [experimentell]",
-        "desc":  "Eine Videodatei umwandeln und als Clip in die Galerie legen.",
+    "video_screen": {
+        "label": "Rechner-Screen in die Brille  (PC → Brille, live)",
+        "desc":  "Mac-Bildschirm live in die Goggles (eyepiece, bis 100 fps).",
         "needs": ["ffmpeg"],
-        "pick": "file",
-        "shell": 'ffmpeg -y -i "{PICK}" -vf scale=640:360 -r 30 -c:v mjpeg -q:v 5 '
-                 '-an "{TMP}" && ( adb push "{TMP}" '
-                 '/mnt/media_rw/sdcard0/DCIM/AnalG3N/AnalG3N_9001.avi || adb push '
-                 '"{TMP}" /sdcard/DCIM/AnalG3N/AnalG3N_9001.avi )',
+        "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
-        "success": ["pushed"],
+        "success": [],
         "on_success": card(
-            "Video übertragen  (experimentell)",
-            ["Als AnalG3N_9001.avi auf die Brille gelegt.",
+            "Screen-Cast beendet",
+            ["Stream gestoppt, normale Brillen-Oberfläche wiederhergestellt.",
              "",
-             "Galerie auf der Brille öffnen. Taucht es nicht auf oder spielt es",
-             "nicht ab, ist das ein Format-Thema (der Player erwartet sein",
-             "eigenes MJPEG-AVI) — das justieren wir dann gemeinsam."],
-            color=C_WARN, buttons=(("OK", "dismiss"),)),
+             "(Beenden war per BACK an der Brille oder Fenster schließen.)",
+             "Voraussetzung: Analog/Permissive läuft — sonst erst",
+             "»Analog starten (geführt)«."],
+            color=C_OK, buttons=(("OK", "dismiss"),)),
     },
 }
 
@@ -341,10 +388,23 @@ DEMO_SEQUENCES = {
         "[i] adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N ...",
         "/AnalG3N/: 12 files pulled, 0 skipped. 41.2 MB/s (19360042 bytes in 0.4s)",
     ],
-    "video_push": [
-        "[i] ffmpeg: scale=640:360, mjpeg, 30 fps ...",
-        "[i] adb push AnalG3N_9001.avi ...",
-        "AnalG3N_9001.avi: 1 file pushed, 0 skipped. 33.0 MB/s",
+    "video_screen": [
+        "== eyepiece_bridge deployen & starten ==",
+        "[ep] STREAM gesendet  1920 1080 100",
+        "== Stream läuft. RAUS: BACK an der Brille, oder Fenster schließen. ==",
+        "== Normale Brillen-Oberfläche wiederhergestellt. ==",
+    ],
+    "auto_connect": [
+        "[i] DJI Goggles detected in DUML mode (2ca3:0020)!",
+        "[ok] ADB root shell active!",
+        "[i] SELinux permissive via toolya ...",
+        "SELinux: Permissive",
+    ],
+    "auto_deploy": [
+        "[i] ADB re-check nach Replug ...",
+        "[ok] ADB root shell active!",
+        "[1/4] Pushing daemon + mods to RAM...",
+        "=== djAI Standalone Session Ready (RAM-Only) ===",
     ],
 }
 _demo_toggle = {"status": False, "install": False}
@@ -398,28 +458,58 @@ def build_gui():
     root = tk.Tk()
     root.title("djAI Installer")
     root.configure(bg=C_BG)
-    root.geometry("900x860")
-    root.minsize(820, 700)
+    root.geometry("820x840")
+    root.minsize(720, 640)
 
-    f_h1   = tkfont.Font(family="Helvetica", size=26, weight="bold")
+    f_h1   = tkfont.Font(family="Helvetica", size=24, weight="bold")
     f_sub  = tkfont.Font(family="Helvetica", size=12)
     f_btn  = tkfont.Font(family="Helvetica", size=14, weight="bold")
-    f_desc = tkfont.Font(family="Helvetica", size=10)
-    f_mono = tkfont.Font(family="Menlo", size=11)
-    f_card = tkfont.Font(family="Helvetica", size=12)
-    f_cardt= tkfont.Font(family="Helvetica", size=15, weight="bold")
-    f_chip = tkfont.Font(family="Helvetica", size=11, weight="bold")
+    f_desc = tkfont.Font(family="Helvetica", size=11)
+    f_mono = tkfont.Font(family="Menlo", size=13)
+    f_card = tkfont.Font(family="Helvetica", size=13)
+    f_cardt= tkfont.Font(family="Helvetica", size=16, weight="bold")
+    f_chip = tkfont.Font(family="Helvetica", size=12, weight="bold")
 
     # shared run state
     q = queue.Queue()
     running = {"flag": False, "step": None, "buf": []}
 
-    # ---- header -----------------------------------------------------------
+    # Colour-filled clickable (tk.Button ignores bg on macOS Aqua -> use Label).
+    def clickable(parent, text, fg, bg, bg_hover, cmd, font=None,
+                  anchor="w", padx=16, pady=9):
+        font = font or f_btn
+        lbl = tk.Label(parent, text=text, font=font, fg=fg, bg=bg,
+                       anchor=anchor, padx=padx, pady=pady, cursor="hand2",
+                       highlightthickness=0, bd=0)
+        lbl._base_fg = fg
+        lbl._base_bg = bg
+        lbl.bind("<Button-1>", lambda e: (None if running["flag"] else cmd()))
+        lbl.bind("<Enter>", lambda e: lbl.config(bg=bg_hover))
+        lbl.bind("<Leave>", lambda e: lbl.config(bg=lbl._base_bg))
+        return lbl
+
+    # ---- header: sharkskin banner (djAI wordmark) + window icon ----------
+    root._imgs = {}
+    try:
+        root._imgs["icon"] = tk.PhotoImage(file=str(ASSETS / "djai_icon.png"))
+        root.iconphoto(True, root._imgs["icon"])
+    except Exception:
+        pass
     head = tk.Frame(root, bg=C_BG)
-    head.pack(fill="x", padx=22, pady=(18, 6))
-    tk.Label(head, text="djAI", font=f_h1, fg=C_ACCENT, bg=C_BG).pack(side="left")
-    tk.Label(head, text="  Installer" + ("   — DEMO" if DEMO else ""),
-             font=f_sub, fg=C_MUTED, bg=C_BG).pack(side="left", pady=(14, 0))
+    head.pack(fill="x")
+    banner_ok = False
+    try:
+        root._imgs["banner"] = tk.PhotoImage(file=str(ASSETS / "djai_banner.png"))
+        tk.Label(head, image=root._imgs["banner"], bg=C_BG, bd=0).pack(fill="x")
+        banner_ok = True
+    except Exception:
+        pass
+    if not banner_ok:
+        hb = tk.Frame(head, bg=C_BG)
+        hb.pack(fill="x", padx=22, pady=(18, 2))
+        tk.Label(hb, text="djAI", font=f_h1, fg=C_ACCENT, bg=C_BG).pack(side="left")
+    tk.Label(head, text="Installer" + ("   — DEMO" if DEMO else ""),
+             font=f_sub, fg=C_MUTED, bg=C_BG).pack(anchor="w", padx=24, pady=(6, 2))
 
     # ---- status chips -----------------------------------------------------
     chips = tk.Frame(root, bg=C_BG)
@@ -458,10 +548,9 @@ def build_gui():
         for w in card_btns.winfo_children():
             w.destroy()
         for (label, actkey) in c["buttons"]:
-            b = tk.Button(card_btns, text=label, font=f_btn, fg="#07171b",
-                          bg=c["color"], activebackground=C_ACCENT2,
-                          relief="flat", padx=14, pady=6, cursor="hand2",
-                          command=lambda a=actkey: card_action(a))
+            b = clickable(card_btns, label, "#06161b", c["color"], c["color"],
+                          lambda a=actkey: card_action(a),
+                          anchor="center", padx=18, pady=7)
             b.pack(side="left", padx=(4, 6))
         card_fr.pack(fill="x", padx=22, pady=(4, 8), before=log_fr)
 
@@ -472,21 +561,16 @@ def build_gui():
 
     def make_step_button(parent, key, primary=True):
         s = STEPS[key]
-        holder = tk.Frame(parent, bg=C_BG)
-        b = tk.Button(holder, text=s["label"], font=f_btn,
-                      fg="#07171b" if primary else C_TEXT,
-                      bg=C_ACCENT if primary else C_PANEL2,
-                      activebackground=C_ACCENT2, relief="flat",
-                      anchor="w", padx=16, pady=10, cursor="hand2",
-                      command=lambda k=key: run_step(k))
-        b.pack(fill="x")
-        tk.Label(holder, text="   " + s["desc"], font=f_desc, fg=C_MUTED,
-                 bg=C_BG, anchor="w").pack(fill="x", pady=(1, 0))
-        holder.pack(fill="x", pady=4)
+        fg = "#06161b" if primary else C_TEXT
+        bg = C_ACCENT if primary else C_PANEL2
+        hv = C_ACCENT2 if primary else "#27505b"
+        b = clickable(parent, s["label"], fg, bg, hv,
+                      lambda k=key: run_step(k), anchor="w", padx=16, pady=9)
+        b.pack(fill="x", pady=3)
         step_buttons[key] = b
-        return holder
+        return b
 
-    for k in ("status", "ramtest", "install"):
+    for k in ("auto_connect", "status", "ramtest", "install"):
         make_step_button(btns_fr, k, primary=True)
     sec = tk.Frame(btns_fr, bg=C_BG)
     sec.pack(fill="x", pady=(2, 0))
@@ -497,17 +581,35 @@ def build_gui():
              fg=C_ACCENT, bg=C_BG, anchor="w").pack(fill="x", pady=(12, 2))
     vid = tk.Frame(btns_fr, bg=C_BG)
     vid.pack(fill="x")
-    for k in ("video_live", "video_pull", "video_push"):
+    for k in ("video_live", "video_pull", "video_screen"):
         make_step_button(vid, k, primary=False)
 
     # ---- log --------------------------------------------------------------
     log_fr = tk.Frame(root, bg=C_BG)
     log_fr.pack(fill="both", expand=True, padx=22, pady=(6, 16))
-    tk.Label(log_fr, text="Protokoll", font=f_desc, fg=C_MUTED,
-             bg=C_BG, anchor="w").pack(fill="x")
-    log_txt = tk.Text(log_fr, bg=C_PANEL, fg=C_TEXT, font=f_mono,
-                      relief="flat", wrap="word", height=10,
-                      insertbackground=C_TEXT, padx=10, pady=8)
+    loghdr = tk.Frame(log_fr, bg=C_BG)
+    loghdr.pack(fill="x", pady=(0, 2))
+    tk.Label(loghdr, text="Protokoll", font=f_chip, fg=C_ACCENT,
+             bg=C_BG, anchor="w").pack(side="left")
+    def copy_log():
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(log_txt.get("1.0", "end-1c"))
+            copy_btn.config(text="Kopiert ✓")
+            root.after(1200, lambda: copy_btn.config(text="Protokoll kopieren"))
+        except Exception:
+            pass
+    copy_btn = tk.Label(loghdr, text="Protokoll kopieren", font=f_chip,
+                        fg="#06161b", bg=C_ACCENT, padx=12, pady=2,
+                        cursor="hand2")
+    copy_btn.bind("<Button-1>", lambda e: copy_log())
+    copy_btn.bind("<Enter>", lambda e: copy_btn.config(bg=C_ACCENT2))
+    copy_btn.bind("<Leave>", lambda e: copy_btn.config(bg=C_ACCENT))
+    copy_btn.pack(side="right")
+    log_txt = tk.Text(log_fr, bg="#0e2027", fg=C_TEXT, font=f_mono,
+                      relief="flat", wrap="word", height=11,
+                      insertbackground=C_TEXT, padx=12, pady=10,
+                      spacing1=1, spacing3=1)
     log_txt.pack(fill="both", expand=True, side="left")
     sb = tk.Scrollbar(log_fr, command=log_txt.yview)
     sb.pack(side="right", fill="y")
@@ -554,11 +656,34 @@ def build_gui():
             set_chip("install", "Install: djAI", C_OK)
 
     # ---- worker -----------------------------------------------------------
+    # toolya path (SELinux permissive) is machine-specific and never hard-coded
+    # in the repo: $ODJI_TOOLYA, else installer/local.conf (TOOLYA=...), else PATH.
+    def resolve_toolya():
+        p = os.environ.get("ODJI_TOOLYA")
+        if p and os.path.exists(p):
+            return p
+        lc = HERE / "local.conf"
+        if lc.exists():
+            try:
+                for line in lc.read_text().splitlines():
+                    if line.strip().startswith("TOOLYA="):
+                        v = line.split("=", 1)[1].strip().strip('"')
+                        if v and os.path.exists(v):
+                            return v
+            except Exception:
+                pass
+        return shutil.which("toolya") or ""
+    toolya_path = resolve_toolya()
+    run_env = dict(os.environ)
+    if toolya_path:
+        run_env["ODJI_TOOLYA"] = toolya_path
+
     def _run_one(spec, is_shell, buf):
         """Run one command (list or shell string), stream it, return rc."""
         proc = subprocess.Popen(
             spec, shell=is_shell, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO))
+            stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO),
+            env=run_env)
         for ln in proc.stdout:
             ln = ln.rstrip("\n")
             buf.append(ln); q.put(("line", ln))
@@ -569,7 +694,8 @@ def build_gui():
         import tempfile
         pick = running.get("pick") or ""
         tmp = os.path.join(tempfile.gettempdir(), "djai_import.avi")
-        return s.replace("{PICK}", pick).replace("{TMP}", tmp)
+        return (s.replace("{PICK}", pick).replace("{TMP}", tmp)
+                 .replace("{TOOLYA}", toolya_path).replace("{PY}", PY))
 
     def worker(step_key):
         buf = []
@@ -586,8 +712,14 @@ def build_gui():
                 rc = _run_one(_subst(step["pre_shell"]), True, buf)
                 if rc != 0:
                     q.put(("done", rc)); return
-            # Main step: shell pipe or a plain command list.
-            if step.get("shell"):
+            # Main step: a multi-command sequence, a shell pipe, or a cmd list.
+            if step.get("seq"):
+                rc = 0
+                for cmdstr in step["seq"]:
+                    rc = _run_one(_subst(cmdstr), True, buf)
+                    if rc != 0:
+                        break
+            elif step.get("shell"):
                 rc = _run_one(_subst(step["shell"]), True, buf)
             else:
                 rc = _run_one(step["cmd"], False, buf)
@@ -605,9 +737,11 @@ def build_gui():
             running["buf"] = buf
 
     def set_buttons_enabled(enabled):
-        st = "normal" if enabled else "disabled"
         for b in step_buttons.values():
-            b.config(state=st)
+            if enabled:
+                b.config(fg=b._base_fg, cursor="hand2")
+            else:
+                b.config(fg="#5f8089", cursor="watch")
 
     def run_step(step_key):
         if running["flag"]:
@@ -625,6 +759,15 @@ def build_gui():
                 show_card(card("RAM-Script fehlt",
                                [f"Erwartet: {RAM_SCRIPT}"],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
+                return
+            if step.get("needs_toolya") and not toolya_path:
+                show_card(card(
+                    "toolya nicht gefunden",
+                    ["Für SELinux permissive wird »toolya« gebraucht.",
+                     "",
+                     "Setze ODJI_TOOLYA=/pfad/zu/toolya, oder trag in",
+                     "installer/local.conf  ein:  TOOLYA=/pfad/zu/toolya"],
+                    color=C_WARN, buttons=(("OK", "dismiss"),)))
                 return
             for binname in step.get("needs", []):
                 if shutil.which(binname) is None:
