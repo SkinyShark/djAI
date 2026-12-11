@@ -42,3 +42,7 @@ installer/backups/*
 # toolya is AGPL-3.0 (grom-labs) + locally modified; its source must be
 # published before any binary is distributed.
 tools/bin/
+
+# PyInstaller build output
+build-out/
+*.dmg
