@@ -105,6 +105,15 @@ ERROR_PATTERNS = [
          "",
          "You only grant it once — after that it starts without asking."],
         color=C_WARN, buttons=(("OK", "dismiss"),), icon="🖥️")),
+    # --- couldn't get the goggles code from main --------------------------
+    ("djai-stage-failed", card(
+        "Couldn't fetch the goggles code",
+        ["The installer gets the goggles code from the repo's main branch",
+         "(GitHub), but that didn't work.",
+         "",
+         "Check your internet connection and try again. If you're testing a",
+         "branch, set DJAI_REF (e.g. DJAI_REF=HEAD) before launching the app."],
+        color=C_WARN, buttons=(("OK", "dismiss"),), icon="🌐")),
     # --- DUML handshake tried hard and still didn't go through -------------
     ("djai-connect-failed", card(
         "Replug the USB-C cable",
@@ -326,6 +335,29 @@ ENSURE_READY = (
     'echo "[i] djAI active (permissive) - continuing."'
 )
 
+# Install FROM main: the app and the on-goggles code are separate. The install
+# buttons don't install whatever branch the app happens to run on -- they fetch
+# the published goggles code from the repo's main branch (SkinyShark/djAI) and
+# install THAT, so users always get the stable, latest stack. The ref is
+# overridable with DJAI_REF for testing (e.g. DJAI_REF=HEAD or origin/develop).
+# git fetch/archive run in the app's repo (cwd); then we install from a temp
+# checkout of that ref. {PY} is substituted to the libusb python at runtime.
+def STAGE_FROM_MAIN(run_cmd):
+    return (
+        'set -e; REF="${DJAI_REF:-origin/main}"; '
+        'echo "[i] getting the goggles code ($REF) from GitHub..."; '
+        'git fetch origin >/dev/null 2>&1 || '
+        'echo "[i] fetch skipped (offline?) - using the cached $REF"; '
+        'git rev-parse --verify "$REF^{commit}" >/dev/null 2>&1 || '
+        '{ echo "[djai-stage-failed] ref $REF not found in the repo"; exit 9; }; '
+        'STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; '
+        'git archive "$REF" | tar -x -C "$STAGE" || '
+        '{ echo "[djai-stage-failed] could not export $REF"; exit 9; }; '
+        'echo "[i] using $REF @ $(git rev-parse --short "$REF") "; '
+        'cd "$STAGE"; ' + run_cmd
+    )
+
+
 STEPS = {
     "auto_connect": {
         "label": "▶  Start analog (guided)  —  djAI onto the goggles",
@@ -386,7 +418,7 @@ STEPS = {
     "ramtest": {
         "label": "2  Test analog  (RAM, no reboot)",
         "desc":  "Load djAI into RAM only. Nothing is written permanently.",
-        "cmd":   ["/bin/sh", str(RAM_SCRIPT)],
+        "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh"),
         "success": ["session ready", "ready"],
         "on_success": card(
             "djAI is running (RAM)",
@@ -399,7 +431,7 @@ STEPS = {
     "install": {
         "label": "3  Install djAI  (permanent)",
         "desc":  "Write permanently to /vendor. Survives a restart.",
-        "cmd":   [USB_PY, str(INSTALLER_PY), "--yes"],
+        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --yes"),
         "success": ["installation complete", "installed", "success"],
         "on_success": card(
             "Installed — now restart",
@@ -427,7 +459,7 @@ STEPS = {
     "uninstall": {
         "label": "Uninstall  (100% stock)",
         "desc":  "Remove djAI, restore the original /vendor.",
-        "cmd":   [USB_PY, str(INSTALLER_PY), "--uninstall", "--yes"],
+        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --uninstall --yes"),
         "success": ["stock", "restored", "uninstall", "complete"],
         "on_success": card(
             "Uninstalled — restart",
