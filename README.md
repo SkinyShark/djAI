@@ -132,7 +132,7 @@ Double-click **`installer/djAI_Installer.command`** (macOS Finder) or run:
 python3 installer/djai_installer.py
 ```
 
-One window, big buttons — **Connect & Status · Try in RAM · Install · Repair · Uninstall** — with a live log and a help card for every situation. If the USB link drops, SELinux needs a second poke, or a reboot is due, it tells you exactly what to click or which cable to replug. Pure Python/Tkinter, no extra packages. (`python3 installer/djai_installer.py --demo` walks the whole flow with no goggles attached.)
+One window, big buttons — **Connect & Status · Try in RAM · Install · Repair · Uninstall** — plus a **Video** row: watch the analog feed live on the computer (`live.mjpg` → ffplay), pull your DVR recordings off the goggles, or push a video onto them. Every button has a live log and a help card for every situation: if the USB link drops, SELinux needs a second poke, ffmpeg is missing, or a reboot is due, it tells you exactly what to click or which cable to replug. Pure Python/Tkinter, no extra packages (the Video row uses `ffmpeg`/`ffplay`). `python3 installer/djai_installer.py --demo` walks the whole flow with no goggles attached.
 
 ### Option A — One-Click Permanent Install (DJI Goggles 3)
 

@@ -133,6 +133,26 @@ ERROR_PATTERNS = [
          "",
          "Nochmal versuchen (2. toolya-Versuch greift meist)."],
         color=C_WARN)),
+
+    # --- video tools (ffmpeg / live stream) --------------------------------
+    ("command not found", card(
+        "ffmpeg/ffplay fehlt",
+        ["Für das Live-Bild und den Video-Import wird ffmpeg (mit ffplay)",
+         "gebraucht.",
+         "",
+         "  macOS:          brew install ffmpeg",
+         "  Windows:        https://ffmpeg.org/download.html  (ffmpeg.exe in PATH)",
+         "  Debian/Ubuntu:  sudo apt install ffmpeg",
+         "Danach nochmal."],
+        color=C_WARN)),
+    ("no such file or directory", card(
+        "Kein Live-Bild / keine Aufnahmen",
+        ["Auf der Brille läuft gerade kein Analog-Bild (oder es gibt noch keine",
+         "Aufnahmen).",
+         "",
+         "Erst »2  Analog testen« starten (oder die Brille in den Analog-Modus",
+         "bringen), dann nochmal."],
+        color=C_WARN)),
 ]
 
 # USBError at the 0x65 enable step is NOT a failure — it's the success signal
@@ -212,6 +232,56 @@ STEPS = {
             color=C_ACTION, buttons=(("Brille neu gestartet", "status"),
                                      ("Später", "dismiss"))),
     },
+
+    # ---- Video out / in (next to the install buttons) ---------------------
+    "video_live": {
+        "label": "Video live ansehen   (Brille → PC)",
+        "desc":  "Das Analog-Live-Bild in einem Fenster auf dem Computer (ffplay).",
+        "needs": ["ffplay"],
+        "pre_shell":  'adb shell "echo live-start >> /data/local/tmp/odji/analog.cmd"',
+        "shell":      'adb exec-out "cat /data/local/tmp/odji/live.mjpg" | '
+                      'ffplay -hide_banner -loglevel warning -fflags nobuffer '
+                      '-flags low_delay -f mjpeg -i -',
+        "post_shell": 'adb shell "echo live-stop >> /data/local/tmp/odji/analog.cmd"',
+        "trust_rc": True,
+        "success": [],
+        "on_success": card(
+            "Live-Ansicht beendet",
+            ["Fenster geschlossen, der Stream auf der Brille ist gestoppt."],
+            color=C_OK, buttons=(("OK", "dismiss"),)),
+    },
+    "video_pull": {
+        "label": "Aufnahmen holen   (Brille → PC)",
+        "desc":  "Alle DVR-Clips von der SD-Karte auf den Computer kopieren.",
+        "pick": "dir",
+        "shell": 'mkdir -p "{PICK}" && ( adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N '
+                 '"{PICK}" || adb pull /sdcard/DCIM/AnalG3N "{PICK}" )',
+        "success": ["pulled", "1 file", "bytes in"],
+        "on_success": card(
+            "Aufnahmen geholt",
+            ["Die Clips liegen jetzt im gewählten Ordner auf dem Computer."],
+            color=C_OK, buttons=(("OK", "dismiss"),)),
+    },
+    "video_push": {
+        "label": "Video auf die Brille   (PC → Brille)   [experimentell]",
+        "desc":  "Eine Videodatei umwandeln und als Clip in die Galerie legen.",
+        "needs": ["ffmpeg"],
+        "pick": "file",
+        "shell": 'ffmpeg -y -i "{PICK}" -vf scale=640:360 -r 30 -c:v mjpeg -q:v 5 '
+                 '-an "{TMP}" && ( adb push "{TMP}" '
+                 '/mnt/media_rw/sdcard0/DCIM/AnalG3N/AnalG3N_9001.avi || adb push '
+                 '"{TMP}" /sdcard/DCIM/AnalG3N/AnalG3N_9001.avi )',
+        "trust_rc": True,
+        "success": ["pushed"],
+        "on_success": card(
+            "Video übertragen  (experimentell)",
+            ["Als AnalG3N_9001.avi auf die Brille gelegt.",
+             "",
+             "Galerie auf der Brille öffnen. Taucht es nicht auf oder spielt es",
+             "nicht ab, ist das ein Format-Thema (der Player erwartet sein",
+             "eigenes MJPEG-AVI) — das justieren wir dann gemeinsam."],
+            color=C_WARN, buttons=(("OK", "dismiss"),)),
+    },
 }
 
 GENERIC_FAIL = card(
@@ -261,6 +331,21 @@ DEMO_SEQUENCES = {
         "[i] Writing /vendor/odji ...",
         "[ok] Installation complete.",
     ],
+    "video_live": [
+        "[i] live-start an die Brille gesendet.",
+        "[i] ffplay-Fenster geöffnet — Live-Bild läuft...",
+        "[i] Fenster geschlossen.",
+        "[i] live-stop gesendet.",
+    ],
+    "video_pull": [
+        "[i] adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N ...",
+        "/AnalG3N/: 12 files pulled, 0 skipped. 41.2 MB/s (19360042 bytes in 0.4s)",
+    ],
+    "video_push": [
+        "[i] ffmpeg: scale=640:360, mjpeg, 30 fps ...",
+        "[i] adb push AnalG3N_9001.avi ...",
+        "AnalG3N_9001.avi: 1 file pushed, 0 skipped. 33.0 MB/s",
+    ],
 }
 _demo_toggle = {"status": False, "install": False}
 
@@ -286,15 +371,22 @@ def demo_output(step_key):
 # ============================================================================
 #  GUI
 # ============================================================================
-def classify(step_key, output):
-    """Return (ok, card) for a finished step based on its output."""
+def classify(step_key, output, rc=0):
+    """Return (ok, card) for a finished step based on its output + exit code."""
     low = output.lower()
     for pat, c in ERROR_PATTERNS:
         if pat in low:
             return (False, c)
-    markers = STEPS.get(step_key, {}).get("success", [])
+    step = STEPS.get(step_key, {})
+    if step.get("trust_rc"):
+        # Tools with little parseable output (ffplay window, ffmpeg+push):
+        # trust the exit code once no known error pattern matched.
+        if rc == 0:
+            return (True, step.get("on_success"))
+        return (False, GENERIC_FAIL)
+    markers = step.get("success", [])
     if any(m in low for m in markers):
-        return (True, STEPS[step_key].get("on_success"))
+        return (True, step.get("on_success"))
     # No known error, no clear success marker -> treat as failure to be safe.
     return (False, GENERIC_FAIL)
 
@@ -306,8 +398,8 @@ def build_gui():
     root = tk.Tk()
     root.title("djAI Installer")
     root.configure(bg=C_BG)
-    root.geometry("860x660")
-    root.minsize(760, 560)
+    root.geometry("900x860")
+    root.minsize(820, 700)
 
     f_h1   = tkfont.Font(family="Helvetica", size=26, weight="bold")
     f_sub  = tkfont.Font(family="Helvetica", size=12)
@@ -401,6 +493,13 @@ def build_gui():
     for k in ("reinstall", "uninstall"):
         make_step_button(sec, k, primary=False)
 
+    tk.Label(btns_fr, text="  Video  (Brille ↔ PC)", font=f_chip,
+             fg=C_ACCENT, bg=C_BG, anchor="w").pack(fill="x", pady=(12, 2))
+    vid = tk.Frame(btns_fr, bg=C_BG)
+    vid.pack(fill="x")
+    for k in ("video_live", "video_pull", "video_push"):
+        make_step_button(vid, k, primary=False)
+
     # ---- log --------------------------------------------------------------
     log_fr = tk.Frame(root, bg=C_BG)
     log_fr.pack(fill="both", expand=True, padx=22, pady=(6, 16))
@@ -455,23 +554,47 @@ def build_gui():
             set_chip("install", "Install: djAI", C_OK)
 
     # ---- worker -----------------------------------------------------------
+    def _run_one(spec, is_shell, buf):
+        """Run one command (list or shell string), stream it, return rc."""
+        proc = subprocess.Popen(
+            spec, shell=is_shell, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO))
+        for ln in proc.stdout:
+            ln = ln.rstrip("\n")
+            buf.append(ln); q.put(("line", ln))
+        proc.wait()
+        return proc.returncode
+
+    def _subst(s):
+        import tempfile
+        pick = running.get("pick") or ""
+        tmp = os.path.join(tempfile.gettempdir(), "djai_import.avi")
+        return s.replace("{PICK}", pick).replace("{TMP}", tmp)
+
     def worker(step_key):
         buf = []
+        step = STEPS[step_key]
         try:
             if DEMO:
                 for ln in demo_output(step_key):
                     buf.append(ln); q.put(("line", ln))
                 q.put(("done", 0))
+                return
+            # Optional pre-step (e.g. append live-start). If it fails, stop here
+            # so its error (e.g. "no devices") drives the recovery card.
+            if step.get("pre_shell"):
+                rc = _run_one(_subst(step["pre_shell"]), True, buf)
+                if rc != 0:
+                    q.put(("done", rc)); return
+            # Main step: shell pipe or a plain command list.
+            if step.get("shell"):
+                rc = _run_one(_subst(step["shell"]), True, buf)
             else:
-                cmd = STEPS[step_key]["cmd"]
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True,
-                                        bufsize=1, cwd=str(REPO))
-                for ln in proc.stdout:
-                    ln = ln.rstrip("\n")
-                    buf.append(ln); q.put(("line", ln))
-                proc.wait()
-                q.put(("done", proc.returncode))
+                rc = _run_one(step["cmd"], False, buf)
+            # Optional cleanup (e.g. append live-stop) — always runs.
+            if step.get("post_shell"):
+                _run_one(_subst(step["post_shell"]), True, buf)
+            q.put(("done", rc))
         except FileNotFoundError as e:
             q.put(("line", f"[!] Konnte Befehl nicht starten: {e}"))
             q.put(("done", 127))
@@ -489,8 +612,10 @@ def build_gui():
     def run_step(step_key):
         if running["flag"]:
             return
+        step = STEPS[step_key]
         if not DEMO:
-            if step_key != "ramtest" and not INSTALLER_PY.exists():
+            uses_installer = "cmd" in step and str(INSTALLER_PY) in step["cmd"]
+            if uses_installer and not INSTALLER_PY.exists():
                 show_card(card("installer.py fehlt",
                                [f"Erwartet: {INSTALLER_PY}",
                                 "Starte diese App aus dem djAI-Repo heraus."],
@@ -501,6 +626,37 @@ def build_gui():
                                [f"Erwartet: {RAM_SCRIPT}"],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
+            for binname in step.get("needs", []):
+                if shutil.which(binname) is None:
+                    show_card(card(
+                        f"{binname} fehlt",
+                        ["Für Live-Bild / Video-Import wird ffmpeg (inkl. ffplay)",
+                         "gebraucht.",
+                         "",
+                         "  macOS:   brew install ffmpeg",
+                         "  Ubuntu:  sudo apt install ffmpeg",
+                         "  Windows: ffmpeg.org/download  (ffmpeg.exe in den PATH)"],
+                        color=C_WARN, buttons=(("OK", "dismiss"),)))
+                    return
+        # File/folder picker, resolved on the UI thread before the worker runs.
+        running["pick"] = ""
+        if step.get("pick") and not DEMO:
+            from tkinter import filedialog
+            if step["pick"] == "dir":
+                default = str(Path.home() / "Desktop" / "djAI-clips")
+                p = filedialog.askdirectory(
+                    title="Zielordner für die Aufnahmen", initialdir=str(Path.home()))
+                running["pick"] = p or default
+                if not p:
+                    os.makedirs(running["pick"], exist_ok=True)
+            else:
+                p = filedialog.askopenfilename(
+                    title="Videodatei wählen",
+                    filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.m4v *.webp"),
+                               ("Alle Dateien", "*.*")])
+                if not p:
+                    return  # cancelled
+                running["pick"] = p
         hide_card()
         running["flag"] = True
         running["step"] = step_key
@@ -530,7 +686,7 @@ def build_gui():
         output = "\n".join(running["buf"])
         step_key = running["step"]
         update_chips_from(output)
-        ok, c = classify(step_key, output)
+        ok, c = classify(step_key, output, returncode)
         if ok:
             log("✓ fertig", "ok")
         else:
