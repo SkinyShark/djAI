@@ -28,7 +28,7 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
 >
 > **Essentially all of the heavy lifting below is upstream work.** The internal 5.8 GHz analog VRX, the Sparrow2 Cortex-M7 hook and die research, the freestanding ARM64 SDR daemon, the beam-raced demod pipeline, the OLED genlock, the cascade UI, the USB screen mirror and the whole QoL suite were built by **`yi5`** (AnalG3N) on top of the root/DUML tooling and `odji-mods` loader architecture by **`LAP87`** (OpenDJI). Full credit to them — see [Credits & Attribution](#credits--attribution).
 >
-> djAI adds its own work **on top** of that base: a **20 MHz wide analog RX path**, a rework that holds **~60 fps NTSC on a good signal** (the OSD reads 56–60), a faster DVR encoder, live antenna switch diversity, gain/AGC refinements, several demod & colour fixes, and an **in-goggles player** to watch your recordings with no PC. See [What's New in This Fork](#whats-new-in-this-fork).
+> djAI adds its own work **on top** of that base: a **20 MHz wide analog RX path**, a rework that holds **~60 fps NTSC on a good signal** (the OSD reads 56–60), a faster DVR encoder, live antenna switch diversity, gain/AGC refinements, several demod & colour fixes, **lower glass-to-glass latency** (a dirty-band OLED blit; measured **~40 → ~33 ms** end-to-end), and an **in-goggles player** to watch your recordings with no PC. See [What's New in This Fork](#whats-new-in-this-fork).
 
 ---
 
@@ -62,6 +62,24 @@ The fork starts in **20 MHz** by default. That path is newer and has no frame-ra
 - **18-step RX gain table + in-stream AGC** that holds the level higher on weak signals.
 - **Demod & colour fixes:** corrected NTSC colour V-axis (yellow was green, red was pink), field parity, interlace bob, a circle-fit **DC-offset tracker** (fixes a rolling picture), and clean gap-edge handling.
 
+### ⚡ Lower glass-to-glass latency — measured ~40 → ~33 ms
+
+The v9.1 display path repainted the **whole** 1920×1080 OLED surface whenever the active buffer changed. The compositor double-buffers and hands back an *alternating* DMA-BUF, so that fired on essentially every flip — and because those surfaces are uncached / write-combined, writing a full frame costs about **6.9 ms** on its own.
+
+This fork tracks, **per surface**, the rows each buffer still owes and paints only the union of *(rows owed ∪ the current dirty band)*, over-approximated to one contiguous range — always a superset of what changed, so it is never stale and never out of bounds. It falls back to a full repaint the first time it touches a surface and after the menu/composite path writes the buffers (`mods/mods/sdr-view/sdr_view.c`).
+
+- **Blit `~6.9 ms` → `~2.2 ms`**, SHM-commit → OLED repush `~7 ms` → `~3 ms`, view loop `90` → `210 fps` in the clean 4-strip steady state — about **4–5 ms off** the software critical path.
+- A live **`lat_ms_avg` / `lat_ms_max`** counter was added to the daemon's `analog.status` (`sdr/s2_sdr_daemon.c`); it times our own path only (USB-in → demod/TBC → blit, not camera/VTX or the panel), so the win is observable on-device.
+
+**Measured glass-to-glass** (camera → VTX → goggles), filmed with a phone — a giant millisecond timer on a screen is captured by the analog camera and shown in the eyepiece; in each video frame *screen digit − eyepiece digit* is the full-chain latency:
+
+| | Before (v9.1 path) | After (this fork) |
+|---|---|---|
+| **Glass-to-glass** | **~40 ms** | **~33 ms** |
+| of which, software path | ~8 ms | **~4 ms** |
+
+Clean sample pairs after the change: `690/657 = 33 ms`, `324/289 = 35 ms`, `457/~428 ≈ 29 ms`. The remaining ~33 ms is camera + analog field time + panel — hardware, not software. *(Phone at 30 fps plus analog field jitter put this method's resolution at roughly ±16 ms, so read the ~7 ms drop as "clearly lower" — corroborated by the on-device blit numbers above — not as an exact figure.)*
+
 ### 📼 In-Goggles Recordings Player — watch your DVR clips on the goggles, no PC needed
 
 AnalG3N already records your analog FPV to the SD card as MJPEG-in-AVI (`/sdcard/DCIM/AnalG3N/AnalG3N_XXXX.avi`). Until now, watching those clips meant pulling the card or mirroring to a PC — and the goggles' own stock DJI gallery can't see them. This fork lets you **play them back on the goggles themselves**:
@@ -89,7 +107,7 @@ This project stands entirely on the work of others. Please credit them, not this
 |---|---|---|
 | **[OpenDJI](https://github.com/LAP87/OpenDJI)** | **[`LAP87`](https://github.com/LAP87/OpenDJI)** | Original Sparrow2 die research, DUML/root tooling, and the `odji-mods` `LD_PRELOAD` loader architecture. `Copyright (c) 2026 LAP87`, MIT. |
 | **[AnalG3N](https://codeberg.org/yi5/AnalG3N)** | **[`yi5`](https://codeberg.org/yi5/AnalG3N)** ([GitHub mirror](https://github.com/0x796935/AnalG3N)) | The internal 5.8 GHz analog VRX, SD-card DVR, v9.1 4-strip beam-raced pipeline, OLED VSync genlock, native cascade UI, USB screen mirror, and the full QoL suite. MIT at the forked v9.1 (upstream is now GPL-3.0-or-later). |
-| **djAI** (this fork) | `SkinyShark` | 20 MHz wide analog RX path; ~60 fps (good-signal) NTSC rework (gap-fill + flywheel + RT decoder); ~2.4× faster MJPEG DVR encoder; live antenna switch diversity + auto-select + HUD; 18-step gain table + in-stream AGC; NTSC colour/parity/DC-tracker demod fixes; recordings to the real SD card; and the in-goggles MJPEG recordings player (decoder + playback engine + menu). |
+| **djAI** (this fork) | `SkinyShark` | 20 MHz wide analog RX path; ~60 fps (good-signal) NTSC rework (gap-fill + flywheel + RT decoder); ~2.4× faster MJPEG DVR encoder; live antenna switch diversity + auto-select + HUD; 18-step gain table + in-stream AGC; NTSC colour/parity/DC-tracker demod fixes; lower glass-to-glass latency (per-surface dirty-band OLED blit, ~40 → ~33 ms measured); recordings to the real SD card; and the in-goggles MJPEG recordings player (decoder + playback engine + menu). |
 | **[stb_image](https://github.com/nothings/stb)** | Sean Barrett | The integer IDCT in the recordings decoder (`sdr/dvr_mjdec.h`) follows stb_image's (public domain / MIT). |
 
 "DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. This is an independent open-source project for personally owned hardware and is **not affiliated with or endorsed by DJI**.
