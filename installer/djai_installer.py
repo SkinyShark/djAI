@@ -291,6 +291,7 @@ STEPS = {
         # built-in Screen Sharing / VNC, which makes `adb forward` fail to bind.
         "shell":      '{PY} tools/g3_mirror.py --port 15900',
         "trust_rc": True,
+        "end_is_success": True,
         "success": [],
         "on_success": card(
             "Live view ended",
@@ -347,6 +348,8 @@ STEPS = {
         "needs": ["ffmpeg"],
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
+        "stoppable": True,
+        "end_is_success": True,
         "success": [],
         "on_success": card(
             "Screen cast ended",
@@ -500,7 +503,8 @@ def build_gui():
 
     # shared run state
     q = queue.Queue()
-    running = {"flag": False, "step": None, "buf": []}
+    running = {"flag": False, "step": None, "buf": [], "proc": None,
+               "stopped": False}
 
     # Colour-filled clickable (tk.Button ignores bg on macOS Aqua -> use Label).
     def clickable(parent, text, fg, bg, bg_hover, cmd, font=None,
@@ -707,16 +711,22 @@ def build_gui():
         run_env["ODJI_TOOLYA"] = toolya_path
 
     def _run_one(spec, is_shell, buf):
-        """Run one command (list or shell string), stream it, return rc."""
+        """Run one command (list or shell string), stream it, return rc.
+        Starts a new session so a long step (screen cast) can be stopped by
+        killing the whole process group."""
         proc = subprocess.Popen(
             spec, shell=is_shell, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO),
-            env=run_env)
-        for ln in proc.stdout:
-            ln = ln.rstrip("\n")
-            buf.append(ln); q.put(("line", ln))
-        proc.wait()
-        return proc.returncode
+            env=run_env, start_new_session=True)
+        running["proc"] = proc
+        try:
+            for ln in proc.stdout:
+                ln = ln.rstrip("\n")
+                buf.append(ln); q.put(("line", ln))
+            proc.wait()
+            return proc.returncode
+        finally:
+            running["proc"] = None
 
     def _subst(s):
         import tempfile
@@ -890,10 +900,20 @@ def build_gui():
         running["flag"] = True
         running["step"] = step_key
         running["buf"] = []
+        running["stopped"] = False
         set_buttons_enabled(False)
         log("", None)
         log(f"▶ {STEPS[step_key]['label'].strip()}", "info")
         threading.Thread(target=worker, args=(step_key,), daemon=True).start()
+        if STEPS[step_key].get("stoppable"):
+            show_card(card(
+                "Screen cast running",
+                ["Your computer screen is now live in the goggles.",
+                 "",
+                 "Stop it here, press BACK on the goggles, or just unplug",
+                 "USB — any of these restores the normal goggles view."],
+                color=C_ACTION,
+                buttons=(("Stop screen cast", "stop_cast"),)))
 
     def pump():
         try:
@@ -916,16 +936,55 @@ def build_gui():
         step_key = running["step"]
         update_chips_from(output)
         ok, c = classify(step_key, output, returncode)
+        step = STEPS.get(step_key, {})
+        if not ok and c is GENERIC_FAIL and (running.get("stopped")
+                                             or step.get("end_is_success")):
+            # Intentional Stop, or a stream step whose only real failures are the
+            # start-time checks (already surfaced as error cards by classify):
+            # a non-zero exit here just means the stream ended -> success.
+            ok, c = True, step.get("on_success")
         if ok:
             log("✓ done", "ok")
         else:
             log("✗ this step needs an action from you (see above)", "warn")
         show_card(c)
 
+    def _stop_running():
+        """Stop a running stoppable step (the screen cast): kill the whole
+        process group. Killing the shell triggers its cleanup, and the goggles
+        restore themselves on-device once the bridge exits."""
+        import signal
+        running["stopped"] = True
+        proc = running.get("proc")
+        if not proc:
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+        def _hard():
+            p = running.get("proc")
+            if p and p.poll() is None:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+        root.after(2500, _hard)
+
     # ---- card button actions ---------------------------------------------
     def card_action(actkey):
         if actkey == "dismiss":
             hide_card()
+        elif actkey == "stop_cast":
+            log("… stopping the screen cast", "warn")
+            _stop_running()
         elif actkey == "retry":
             k = running["step"] or "status"
             hide_card()

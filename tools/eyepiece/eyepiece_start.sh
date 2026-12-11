@@ -1,44 +1,46 @@
 #!/bin/bash
-# Mac-Screen live in die DJI Goggles 3 (natartos v0.1.0, fw 1000) über eyepiece.
-# REIN:  dieses Skript starten.
-# RAUS:  kurze BACK-Taste an der Brille  ODER  Ctrl-C hier im Terminal.
-#        Beides beendet sauber UND stellt die normale Brillen-Oberfläche wieder her.
-# Voraussetzung: Root-ADB + SELinux permissive (toolya-Session), eyepiece_bridge gebaut.
+# Live PC screen into the DJI Goggles 3 (eyepiece, VIDEO0 plane, up to 100 fps).
+#
+# IN:   run this script (optionally with an avfoundation screen index, e.g. "4:none").
+# OUT:  any of these, all safe --
+#         - short BACK on the goggles
+#         - Stop in the app / Ctrl-C here
+#         - just unplug the USB-C cable
+#       The normal goggles interface is restored by odji_eyepiece_run.sh ON the
+#       goggles, right after the bridge exits -- so it works even when the PC can
+#       no longer reach the device (USB unplugged).
+#
+# Needs: root ADB + SELinux permissive (toolya session), eyepiece_bridge built.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BRIDGE="$HERE/eyepiece_bridge"
+RUNNER="$HERE/odji_eyepiece_run.sh"
 SCREEN="${1:-3:none}"
 
-gui_hide() {
-  adb shell 'echo "setparam,vop=0,plane=5,blend=1-0-2-0-0-0" > /proc/display/testcmd
-             echo "setparam,vop=0,plane=6,blend=1-0-1-0-0-0" > /proc/display/testcmd'
-}
-gui_restore() {
-  adb shell 'echo "setparam,vop=0,plane=5,blend=1-P-2-0-0-0" > /proc/display/testcmd
-             echo "setparam,vop=0,plane=6,blend=1-P-1-0-0-0" > /proc/display/testcmd'
-}
 cleanup() {
-  echo; echo "== Beenden: Bridge stoppen + GUI wiederherstellen =="
-  adb shell 'for p in $(pidof eyepiece_bridge); do kill $p 2>/dev/null; done' 2>/dev/null
-  gui_restore
-  echo "== Normale Brillen-Oberfläche ist wieder da. =="
+  trap - EXIT INT TERM   # run once (INT/TERM then EXIT would fire it twice)
+  echo
+  echo "== Stopping: closing the stream; the goggles restore themselves =="
+  adb forward --remove tcp:42420 >/dev/null 2>&1
+  # Belt-and-suspenders for the graceful case (USB still connected): nudge the
+  # bridge to exit so the on-device runner restores the interface right away.
+  # Simply skipped (and unneeded) when the USB cable is already gone.
+  adb shell 'for p in $(pidof eyepiece_bridge); do kill $p 2>/dev/null; done' >/dev/null 2>&1
+  echo "== Done. Normal goggles interface is back. =="
 }
 trap cleanup EXIT INT TERM
 
-echo "== Bridge deployen & starten (VIDEO0-Plane, Back-Exit) =="
+echo "== Deploying bridge + on-device runner =="
 adb push "$BRIDGE" /data/local/tmp/eyepiece_bridge >/dev/null
-adb shell 'chmod 755 /data/local/tmp/eyepiece_bridge
-           for p in $(pidof eyepiece_bridge); do kill $p 2>/dev/null; done'
-sleep 1
+adb push "$RUNNER" /data/local/tmp/odji_eyepiece_run.sh >/dev/null
+adb shell 'chmod 755 /data/local/tmp/eyepiece_bridge /data/local/tmp/odji_eyepiece_run.sh'
+
+echo "== Starting on-device runner (hides GUI, runs bridge, auto-restores on exit) =="
+adb shell 'nohup sh /data/local/tmp/odji_eyepiece_run.sh >/data/local/tmp/odji_eyepiece_run.out 2>&1 &'
+sleep 4
 adb forward tcp:42420 tcp:42420 >/dev/null
-adb shell 'rm -f /data/local/tmp/eyepiece.log
-           EYEPIECE_DISP_TS=now nohup /data/local/tmp/eyepiece_bridge -H -b -l /data/local/tmp/eyepiece.log >/dev/null 2>&1 &'
-sleep 2
 
-echo "== GUI transparent schalten =="
-gui_hide
-
-echo "== Stream läuft (100 fps). RAUS: BACK an der Brille oder Ctrl-C hier. =="
+echo "== Stream running. EXIT: BACK on the goggles, Stop in the app, Ctrl-C, or unplug USB. =="
 python3 "$HERE/ep_send.py" "$SCREEN"
-# ep_send endet, wenn die Bridge die Verbindung schliesst (Back) oder bei Ctrl-C
-# -> trap cleanup räumt auf.
+# ep_send returns when the bridge closes the link (Back / disconnect) or on
+# Ctrl-C/Stop. The on-device runner restores the interface after the bridge exits.
