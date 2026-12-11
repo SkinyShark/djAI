@@ -1438,8 +1438,12 @@ def build_gui():
             conn_state["v"] = now
             if now == "device":
                 set_chip("adb", "ADB: connected", C_OK)
-                if prev in ("present", "absent"):
-                    log("✓ goggles connected", "ok")
+                log("✓ goggles connected", "ok")
+                show_card(card(
+                    "Goggles connected",
+                    ["ADB root is active — the goggles are ready.",
+                     "Click a feature; djAI starts by itself if needed."],
+                    color=C_OK, buttons=(("OK", "dismiss"),), icon="✓"))
             elif now == "present":
                 set_chip("adb", "ADB: detected (not enabled)", C_WARN)
                 if prev == "device":
