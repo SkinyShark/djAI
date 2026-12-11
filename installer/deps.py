@@ -88,6 +88,36 @@ DEPS: dict = {
 DEPS[("darwin", "x86_64")] = {k: dict(v) for k, v in DEPS[("darwin", "arm64")].items()}
 DEPS[("darwin", "x86_64")]["adb"] = dict(DEPS[("darwin", "arm64")]["adb"])
 
+# ---- Windows (x86_64) ------------------------------------------------------
+# adb.exe needs AdbWinApi.dll + AdbWinUsbApi.dll beside it, so we extract all
+# three. r35.0.0 is the newest platform-tools that Google still archives for
+# Windows under a pinnable versioned URL (…_r35.0.2-windows.zip is 404).
+_PTW = "https://dl.google.com/android/repository/platform-tools_r35.0.0-windows.zip"
+DEPS[("win32", "x86_64")] = {
+    "adb": {
+        "provides": ["adb"],
+        "kind": "zip",
+        "url": _PTW,
+        "sha256": "7ab78a8f8b305ae4d0de647d99c43599744de61a0838d3a47bda0cdffefee87e",
+        "members": {
+            "platform-tools/adb.exe": "adb.exe",
+            "platform-tools/AdbWinApi.dll": "AdbWinApi.dll",
+            "platform-tools/AdbWinUsbApi.dll": "AdbWinUsbApi.dll",
+        },
+    },
+    # Hosted as release assets (filled when uploaded), like macOS:
+    "ffmpeg":  {"provides": ["ffmpeg"], "kind": "zip", "url": "", "sha256": "",
+                "members": {"ffmpeg.exe": "ffmpeg.exe"}},
+    "ffplay":  {"provides": ["ffplay"], "kind": "zip", "url": "", "sha256": "",
+                "members": {"ffplay.exe": "ffplay.exe"}},
+    # libusb-1.0.dll is bundled into the build by the spec (like the dylib on
+    # macOS); kept here as a hosted slot in case a runtime download is wanted.
+    "libusb":  {"provides": ["libusb-1.0.dll"], "kind": "file", "url": "",
+                "sha256": "", "as": "libusb-1.0.dll"},
+    # toolya is a Unix-only host helper (SELinux-permissive fallback); unused on
+    # Windows, so there is no toolya slot here.
+}
+
 # Which components the app needs to be fully functional. ffplay is NOT here: the
 # live viewer (tools/g3_mirror.py) falls back to a browser window without it, and
 # a static ffplay is awkward (needs SDL). libusb ships inside the app bundle with

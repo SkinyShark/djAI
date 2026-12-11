@@ -1,0 +1,61 @@
+name: build-windows
+
+# Builds the Windows djAI app. GitHub's windows-latest runner is our "Windows
+# machine": PyInstaller must build on the target OS, so the .exe is produced
+# here, not on the maintainer's Mac. The zipped onedir app is uploaded as a
+# build artifact, and attached to a GitHub Release when one is published.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'installer/**'
+      - 'tools/**'
+      - 'sdr/**'
+      - 'mods/**'
+      - '.github/workflows/build-windows.yml'
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pyusb pillow certifi libusb-package
+
+      - name: Build djAI.exe (PyInstaller)
+        run: pyinstaller --clean --noconfirm installer/djai_win.spec
+
+      - name: Show build output
+        run: |
+          Get-ChildItem -Recurse dist/djAI | Select-Object FullName, Length | Format-Table -AutoSize
+          if (-not (Test-Path dist/djAI/djAI.exe)) { throw "djAI.exe was not produced" }
+
+      - name: Package djAI-Windows.zip
+        run: Compress-Archive -Path dist/djAI -DestinationPath djAI-Windows.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: djAI-Windows
+          path: djAI-Windows.zip
+          if-no-files-found: error
+
+      - name: Attach to the published release
+        if: github.event_name == 'release'
+        run: gh release upload "${{ github.event.release.tag_name }}" djAI-Windows.zip --clobber --repo "${{ github.repository }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
