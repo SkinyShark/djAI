@@ -17,7 +17,7 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
 
 **[⬇ Download the installer for macOS](https://github.com/SkinyShark/djAI/releases/latest/download/djAI.dmg)** *(Windows is coming)*
 
-[What's New in This Fork](#whats-new-in-this-fork) · [Credits & Attribution](#credits--attribution) · [Features](#what-you-get) · [Install](#quick-start) · [Controls](#in-goggles-controls)
+[What's New in This Fork](#whats-new-in-this-fork) · [Credits & Attribution](#credits--attribution) · [Features](#what-you-get) · [Install](#quick-start) · [Controls](#in-goggles-controls) · [Support](#support)
 
 </div>
 
@@ -206,6 +206,20 @@ No PC or phone needed after install — everything runs natively on the goggles:
   ```sh
   ./installer/uninstall.sh
   ```
+
+---
+
+## Support
+
+If djAI is useful to you and you want to say thanks for the work that went into this fork, you can send a tip in Bitcoin:
+
+```
+bc1q7lgryumzug3ydhj6vf5qj86fzzgrsagk7ujskv
+```
+
+**BTC only** — please send nothing but Bitcoin to this address. Stars, test reports and bug reports help just as much.
+
+The core is upstream work — please support `yi5` (AnalG3N) and `LAP87` (OpenDJI) too.
 
 ---
 
