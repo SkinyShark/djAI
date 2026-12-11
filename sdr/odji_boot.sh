@@ -118,6 +118,19 @@ if [ -f "$STATE_DIR/DISABLED" ]; then
     exit 0
 fi
 
+# One-time rebrand: move pre-rename AnalG3N recordings into the djAI DVR dir, so the
+# gallery (which now lists djAI_*.avi) still finds clips made before the rename.
+for CARD in /mnt/media_rw/sdcard0/DCIM /sdcard/DCIM; do
+    [ -d "$CARD/AnalG3N" ] || continue
+    mkdir -p "$CARD/djAI" 2>/dev/null || true
+    for f in "$CARD/AnalG3N"/AnalG3N_*.avi; do
+        [ -e "$f" ] || continue
+        nn="$(basename "$f" | sed 's/^AnalG3N_/djAI_/')"
+        mv "$f" "$CARD/djAI/$nn" 2>/dev/null || true
+    done
+    rmdir "$CARD/AnalG3N" 2>/dev/null || true
+done
+
 # 5. Start s2_sdr_daemon in STOCK DIGITAL idle mode (zero Sparrow2 touch until Analog FPV is chosen!)
 if ! pidof s2_sdr_daemon >/dev/null 2>&1; then
     log "starting $VENDOR_DIR/s2_sdr_daemon --daemon"

@@ -171,6 +171,18 @@ adb_sh '
     pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true
     rm -f /data/local/tmp/odji/DISABLED /tmp/odji-rf-popup.txt
     sleep 0.2
+    # One-time rebrand: move pre-rename AnalG3N recordings into the djAI DVR dir, so the
+    # gallery (which now lists djAI_*.avi) still finds clips made before the rename.
+    for CARD in /mnt/media_rw/sdcard0/DCIM /sdcard/DCIM; do
+        [ -d "$CARD/AnalG3N" ] || continue
+        mkdir -p "$CARD/djAI" 2>/dev/null || true
+        for f in "$CARD/AnalG3N"/AnalG3N_*.avi; do
+            [ -e "$f" ] || continue
+            nn="$(basename "$f" | sed "s/^AnalG3N_/djAI_/")"
+            mv "$f" "$CARD/djAI/$nn" 2>/dev/null || true
+        done
+        rmdir "$CARD/AnalG3N" 2>/dev/null || true
+    done
     nohup /data/local/tmp/s2_sdr_daemon --daemon >/data/local/tmp/odji/sdr-daemon.log 2>&1 </dev/null &
     sleep 0.8
     cat /data/local/tmp/odji/sdr-daemon.log
