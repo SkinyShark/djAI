@@ -185,12 +185,15 @@ ERROR_PATTERNS = [
 
     # --- DUML / first-time ADB enable -------------------------------------
     ("winusb", card(
-        "Windows driver missing",
-        ["For the very first ADB start over DUML, Windows needs the",
-         "WinUSB driver for device 2ca3:0020.",
+        "One-time USB setup",
+        ["To reach the goggles the first time, Windows needs the WinUSB",
+         "driver for device 2ca3:0020. djAI can set it up for you.",
          "",
-         "Use \"Zadig\" to set the WinUSB driver on 2ca3:0020, then try again."],
-        color=C_WARN)),
+         "Click below, confirm the Windows admin prompt (one time), then",
+         "replug the goggles and try again."],
+        color=C_WARN,
+        buttons=(("Set up USB driver", "install_winusb"),
+                 ("Replugged → try again", "retry")))),
     ("no backend", card(
         "libusb/pyusb missing",
         ["The first ADB start over DUML needs pyusb + libusb.",
@@ -1709,9 +1712,41 @@ def build_gui():
         root.after(2500, _hard)
 
     # ---- card button actions ---------------------------------------------
+    def _install_winusb_driver():
+        """Windows only: auto-install the WinUSB driver on the goggles' DUML
+        interface (2ca3:0020, MI_04) via the bundled wdi-simple.exe, elevated
+        through one UAC prompt -- so the user never needs Zadig. No-op and
+        untouched on macOS/Linux."""
+        if sys.platform != "win32":
+            return
+        import ctypes
+        wdi = ASSETS / "win" / "wdi-simple.exe"
+        if not wdi.exists():
+            log("✗ USB driver helper is missing from this build.", "err")
+            return
+        # -t 0 = WinUSB, -i 4 = interface MI_04 (the DUML bulk endpoints).
+        args = '-n "DJI Goggles 3 DUML" -v 0x2CA3 -p 0x0020 -i 4 -t 0'
+        log("Installing the WinUSB driver — confirm the Windows admin prompt…",
+            "info")
+        try:
+            # ShellExecuteW with the "runas" verb raises the UAC elevation
+            # prompt; returns an HINSTANCE > 32 on success (launch only).
+            r = int(ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", str(wdi), args, str(wdi.parent), 1))
+        except Exception as exc:
+            log("✗ could not start the driver installer: %s" % exc, "err")
+            return
+        if r <= 32:
+            log("Driver setup was cancelled (nothing was changed).", "warn")
+        else:
+            log("Driver installer is running. When it says done, replug the "
+                "goggles and click \"Replugged → try again\".", "ok")
+
     def card_action(actkey):
         if actkey == "dismiss":
             hide_card()
+        elif actkey == "install_winusb":
+            _install_winusb_driver()
         elif actkey == "stop_cast":
             log("… stopping the screen cast", "warn")
             _stop_running()
