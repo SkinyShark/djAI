@@ -211,10 +211,9 @@ No PC or phone needed after install — everything runs natively on the goggles:
 
 ## Support
 
-If djAI is useful to you and you want to say thanks for the work that went into this fork, you can send a tip:
+djAI is a free hobby project. If you like it and want to give something back, even a small tip helps — see **[SUPPORT.md](./SUPPORT.md)**. Stars, test reports and bug reports help just as much.
 
-| Coin | Network | Address |
-|---|---|---|
+---|---|---|
 | **Bitcoin (BTC)** | Bitcoin | `bc1q7lgryumzug3ydhj6vf5qj86fzzgrsagk7ujskv` |
 | **USDC** | Avalanche C-Chain (AVAXC) | `0xA02f570a616f8deB63B6A8DEc8875d44af58Bbe7` |
 
