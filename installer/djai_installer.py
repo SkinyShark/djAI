@@ -388,6 +388,13 @@ def STAGE_FROM_MAIN(run_cmd):
         # Use the fetched copy; else fall back to the code shipped in the app
         # (DJAI_REPO) so install still works offline / if GitHub is unreachable.
         'if [ "$OK" = 1 ]; then cd "$STAGE"; '
+        # The GitHub tarball carries source + scripts but NOT the compiled SDR
+        # artifacts (s2_ap_hook*.bin, s2_usb3_ctl, s2_sdr_daemon, libodji_boot.so,
+        # ...), which are gitignored build outputs. Overlay the matching binaries
+        # the app ships (DJAI_REPO/sdr) for any that the download didn't provide.
+        'if [ -n "$DJAI_REPO" ] && [ -d "$DJAI_REPO/sdr" ]; then '
+        'for f in "$DJAI_REPO"/sdr/*; do [ -f "$f" ] || continue; '
+        'b="sdr/$(basename "$f")"; [ -e "$b" ] || cp "$f" "$b"; done; fi; '
         'elif [ -n "$DJAI_REPO" ] && [ -f "$DJAI_REPO/installer/installer.py" ]; then '
         'echo "[i] GitHub unreachable - using the goggles code bundled in the app."; '
         'cd "$DJAI_REPO"; '
