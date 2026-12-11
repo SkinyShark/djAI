@@ -302,9 +302,11 @@ STEPS = {
         "label": "Aufnahmen holen   (Brille → PC)",
         "desc":  "DVR-Clips holen — legt automatisch »djAI/<Datum>« im gewählten Ordner an.",
         "pick": "dir",
-        # Auto-create a dated djAI folder: <gewählter Ordner>/djAI_JJJJ-MM-TT/ ,
-        # with the clips flat inside (no nested AnalG3N/djAI subfolder). Pulls the
-        # current djAI DVR dir and still sweeps up any legacy AnalG3N clips.
+        # Auto-create a dated djAI folder: <gewählter Ordner>/djAI_JJJJ-MM-TT/ , with
+        # the clips flat inside (no nested AnalG3N/djAI subfolder) and EVERY clip
+        # renamed to djAI_NNNN.avi -- so even legacy clips still named AnalG3N_ on
+        # the card arrive on the PC as djAI. Pulls both the current djAI DVR dir
+        # and any old AnalG3N dir.
         "shell": 'DST="{PICK}/djAI_$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
                  'echo "[i] Ziel-Ordner: $DST" && GOT=0; '
                  'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /sdcard/DCIM/djAI '
@@ -312,7 +314,10 @@ STEPS = {
                  'adb pull "$SRC" "$DST" 2>/dev/null && GOT=1; done; '
                  'for d in djAI AnalG3N; do if [ -d "$DST/$d" ]; then '
                  'mv "$DST/$d/"* "$DST/" 2>/dev/null; rmdir "$DST/$d" 2>/dev/null; fi; done; '
-                 '[ "$GOT" = 1 ] && echo "[ok] Aufnahmen in $DST" '
+                 'for f in "$DST"/AnalG3N_*; do [ -e "$f" ] || continue; '
+                 'nn=$(basename "$f" | sed "s/^AnalG3N_/djAI_/"); '
+                 'mv -f "$f" "$DST/$nn"; done; '
+                 '[ "$GOT" = 1 ] && echo "[ok] Aufnahmen in $DST (als djAI_*.avi)" '
                  '|| echo "[i] keine Aufnahmen auf der Brille gefunden"',
         "success": ["[ok] Aufnahmen", "keine Aufnahmen", "pulled"],
         "on_success": card(
