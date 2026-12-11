@@ -302,15 +302,22 @@ STEPS = {
         "label": "Aufnahmen holen   (Brille → PC)",
         "desc":  "DVR-Clips holen — legt automatisch »djAI/<Datum>« im gewählten Ordner an.",
         "pick": "dir",
-        # Auto-create a dated folder:  <gewählter Ordner>/djAI/JJJJ-MM-TT/ .
-        "shell": 'DST="{PICK}/djAI/$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
-                 'echo "[i] Ziel-Ordner: $DST" && '
-                 '( adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N "$DST" || '
-                 'adb pull /sdcard/DCIM/AnalG3N "$DST" )',
-        "success": ["pulled", "1 file", "bytes in"],
+        # Auto-create a dated djAI folder: <gewählter Ordner>/djAI_JJJJ-MM-TT/ ,
+        # with the clips flat inside (no nested AnalG3N/djAI subfolder). Pulls the
+        # current djAI DVR dir and still sweeps up any legacy AnalG3N clips.
+        "shell": 'DST="{PICK}/djAI_$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
+                 'echo "[i] Ziel-Ordner: $DST" && GOT=0; '
+                 'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /sdcard/DCIM/djAI '
+                 '/mnt/media_rw/sdcard0/DCIM/AnalG3N /sdcard/DCIM/AnalG3N; do '
+                 'adb pull "$SRC" "$DST" 2>/dev/null && GOT=1; done; '
+                 'for d in djAI AnalG3N; do if [ -d "$DST/$d" ]; then '
+                 'mv "$DST/$d/"* "$DST/" 2>/dev/null; rmdir "$DST/$d" 2>/dev/null; fi; done; '
+                 '[ "$GOT" = 1 ] && echo "[ok] Aufnahmen in $DST" '
+                 '|| echo "[i] keine Aufnahmen auf der Brille gefunden"',
+        "success": ["[ok] Aufnahmen", "keine Aufnahmen", "pulled"],
         "on_success": card(
             "Aufnahmen geholt",
-            ["Die Clips liegen im Ordner »djAI/<Datum>« im gewählten Ordner."],
+            ["Die Clips liegen flach im Ordner »djAI_<Datum>« im gewählten Ordner."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_screen": {
@@ -384,8 +391,9 @@ DEMO_SEQUENCES = {
         "[i] Fenster geschlossen, Proximity-Auto-Sleep wiederhergestellt.",
     ],
     "video_pull": [
-        "[i] adb pull /mnt/media_rw/sdcard0/DCIM/AnalG3N ...",
-        "/AnalG3N/: 12 files pulled, 0 skipped. 41.2 MB/s (19360042 bytes in 0.4s)",
+        "[i] Ziel-Ordner: ~/Desktop/djAI_2026-12-11",
+        "/djAI/: 12 files pulled, 0 skipped. 41.2 MB/s (19360042 bytes in 0.4s)",
+        "[ok] Aufnahmen in ~/Desktop/djAI_2026-12-11",
     ],
     "video_screen": [
         "== eyepiece_bridge deployen & starten ==",

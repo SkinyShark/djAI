@@ -3893,8 +3893,8 @@ static u64 fs_free_bytes(const char *path)
  * logs) is a last resort with a large reserve, so a recording can never fill it. */
 #define DVR_MB(x) ((u64)(x) * 1048576ULL)
 static const struct { const char *base, *dcim, *dir; u64 reserve; } DVR_ROOTS[3] = {
-    { "/mnt/media_rw/sdcard0", "/mnt/media_rw/sdcard0/DCIM", "/mnt/media_rw/sdcard0/DCIM/AnalG3N", DVR_MB(256) },
-    { "/sdcard",               "/sdcard/DCIM",               "/sdcard/DCIM/AnalG3N",               DVR_MB(256) },
+    { "/mnt/media_rw/sdcard0", "/mnt/media_rw/sdcard0/DCIM", "/mnt/media_rw/sdcard0/DCIM/djAI", DVR_MB(256) },
+    { "/sdcard",               "/sdcard/DCIM",               "/sdcard/DCIM/djAI",               DVR_MB(256) },
     { ODJI_DIR,                (const char *)0,               ODJI_DIR "/dvr",                       DVR_MB(200) },
 };
 static int g_dvr_root = -1;   /* DVR thread only: root of the open clip */
@@ -3909,7 +3909,7 @@ static int dvr_open_clip(char path_out[128])
         for (u32 num = 1u; num <= 9999u; num++) {
             char *p = path_out;
             p = buf_str(p, DVR_ROOTS[ri].dir);
-            p = buf_str(p, "/AnalG3N_");
+            p = buf_str(p, "/djAI_");
             *p++ = (char)('0' + ((num / 1000u) % 10u));
             *p++ = (char)('0' + ((num / 100u)  % 10u));
             *p++ = (char)('0' + ((num / 10u)   % 10u));
@@ -4171,7 +4171,7 @@ static void play_build_path(char out[160], u32 num)
     char *q = out;
     const char *d = play_dir();
     while (*d) *q++ = *d++;
-    const char *s2 = "/AnalG3N_";
+    const char *s2 = "/djAI_";
     while (*s2) *q++ = *s2++;
     q[0] = (char)('0' + (num / 1000u) % 10u); q[1] = (char)('0' + (num / 100u) % 10u);
     q[2] = (char)('0' + (num / 10u) % 10u);   q[3] = (char)('0' + num % 10u);
@@ -4210,7 +4210,7 @@ static int play_index(const char *path, u32 *uspf_out)
     return n > 0u ? 0 : -1;
 }
 
-/* List the AnalG3N_NNNN.avi clip numbers to ODJI_DIR/playlist.txt (one per line). The file
+/* List the djAI_NNNN.avi clip numbers to ODJI_DIR/playlist.txt (one per line). The file
  * is replaced in one step, and written even when empty, so the menu never reads half a list. */
 static void play_write_list(void)
 {
@@ -4227,11 +4227,11 @@ static void play_write_list(void)
             struct linux_dirent64 *de = (struct linux_dirent64 *)(dbuf + pos);
             pos += de->d_reclen;
             const char *nm = de->d_name;
-            if (!(nm[0]=='A'&&nm[1]=='n'&&nm[2]=='a'&&nm[3]=='l'&&nm[4]=='G'&&nm[5]=='3'&&nm[6]=='N'&&nm[7]=='_')) continue;
-            int k = 8;
-            while (k < 12 && nm[k] >= '0' && nm[k] <= '9') k++;
-            if (k != 12 || nm[12] != '.' || len + 5 > sizeof(list)) continue;
-            for (int i = 8; i < 12; i++) list[len++] = nm[i];
+            if (!(nm[0]=='d'&&nm[1]=='j'&&nm[2]=='A'&&nm[3]=='I'&&nm[4]=='_')) continue;
+            int k = 5;
+            while (k < 9 && nm[k] >= '0' && nm[k] <= '9') k++;
+            if (k != 9 || nm[9] != '.' || len + 5 > sizeof(list)) continue;
+            for (int i = 5; i < 9; i++) list[len++] = nm[i];
             list[len++] = '\n';
         }
     }
