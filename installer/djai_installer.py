@@ -93,6 +93,16 @@ def card(title, body, color=C_ACTION, buttons=(("Try again", "retry"),), icon=No
 # combined stdout+stderr, in order. First hit wins. These encode every failure
 # mode we actually hit bringing the goggles up.
 ERROR_PATTERNS = [
+    # --- DUML handshake tried hard and still didn't go through -------------
+    ("djai-connect-failed", card(
+        "Couldn't wake the USB link",
+        ["The goggles are on USB but the ADB/DUML handshake didn't go",
+         "through, even after 3 tries (a known flaky Mac+DJI step over a hub).",
+         "",
+         "Fix: power-cycle the goggles — hold the power button ~5 s until they",
+         "switch off, then back on — and replug USB-C. The app reconnects by",
+         "itself. (Reseating the hub can help too.)"],
+        color=C_WARN, buttons=(("OK", "dismiss"),), icon="⚠")),
     # --- USB / ADB link dropped -------------------------------------------
     ("no devices", card(
         "USB connection lost",
@@ -237,13 +247,36 @@ if _LOGF is not None:
 #   3. Everything ready -> the feature runs straight away.
 # If the goggles can't be reached at all it exits 1 and the GUI shows the usual
 # replug/retry card. The watchdog guarantees no hang in any case.
+# Self-healing DUML connect: up to 3 short tries (48 s each) with an adb-server
+# reset between them, so a flaky Mac+DJI handshake that doesn't go through on the
+# first try is retried automatically instead of hanging for the full timeout.
+# Leaves ADB connected if any try succeeds. {PY} is the libusb-capable python.
+CONNECT_TRIES = (
+    'for t in 1 2 3; do '
+    '[ "$(adb get-state 2>/dev/null)" = "device" ] && break; '
+    'echo "[i] connecting over DUML (try $t/3)..."; '
+    'adb kill-server >/dev/null 2>&1; '
+    'perl -e "alarm 48; exec @ARGV" {PY} installer/installer.py --status --yes; '
+    '[ "$(adb get-state 2>/dev/null)" = "device" ] && break; '
+    'echo "[i] handshake did not go through - resetting ADB, retrying..."; '
+    'adb kill-server >/dev/null 2>&1; sleep 2; '
+    'done; '
+)
+
+# Dedicated connect (the status button / auto-connect use this): try hard, then
+# say clearly whether it worked or a power-cycle is needed.
+SELF_HEAL_CONNECT = (
+    CONNECT_TRIES +
+    'if [ "$(adb get-state 2>/dev/null)" = "device" ]; then echo "[djai-connected]"; '
+    'exit 0; else echo "[djai-connect-failed] DUML handshake did not go through '
+    'after 3 tries."; exit 7; fi'
+)
+
 ENSURE_READY = (
-    'if [ "$(adb get-state 2>/dev/null)" != "device" ]; then '
-    'echo "[i] Goggles not on ADB yet - enabling over DUML..."; '
-    'perl -e "alarm 90; exec @ARGV" {PY} installer/installer.py --status --yes; fi; '
+    CONNECT_TRIES +
     'adb get-state >/dev/null 2>&1 || { '
-    'echo "[!] Goggles not reachable over ADB. Wake them and replug USB-C."; '
-    'exit 1; }; '
+    'echo "[djai-connect-failed] Goggles not reachable over ADB after 3 tries."; '
+    'exit 7; }; '
     'enf=$(adb shell getenforce 2>/dev/null | tr -d "\\r"); '
     'if [ "$enf" != "Permissive" ]; then '
     'echo "[djai-need-activate] goggles are stock (SELinux=$enf) - '
@@ -299,8 +332,9 @@ STEPS = {
     "status": {
         "label": "1  Connect & status",
         "desc":  "Connect the goggles over USB-C, enable ADB, show the state.",
-        "cmd":   [USB_PY, str(INSTALLER_PY), "--status", "--yes"],
-        "success": ["status", "firmware", "rf-state", "stock", "installed"],
+        "shell": SELF_HEAL_CONNECT,
+        "success": ["status", "firmware", "rf-state", "stock", "installed",
+                    "djai-connected"],
         "on_success": card(
             "Goggles connected",
             ["ADB root is active. Continue with \"Test analog\" (no risk)",
@@ -367,6 +401,9 @@ STEPS = {
         "desc":  "Mirrors the real goggle display to the computer — DJI O4 "
                  "(digital) as well as analog, incl. menus.",
         "needs": ["ffplay"],
+        "pre_clean": ('pkill -f "g3_mirror.py" 2>/dev/null; '
+                      'pkill -f "ffplay -hide_banner" 2>/dev/null; '
+                      'adb forward --remove tcp:15900 2>/dev/null; true'),
         "pre_shell": ENSURE_READY,
         # Mirror the goggles' DISPLAY through mod_display_hook.so's AG3N stream
         # (tools/g3_mirror.py), so it shows whatever is on screen: stock DJI O4
@@ -434,6 +471,9 @@ STEPS = {
         "label": "Computer screen to goggles  (PC → goggles, live)",
         "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
         "needs": ["ffmpeg"],
+        "pre_clean": ('pkill -f "ep_send.py" 2>/dev/null; '
+                      'pkill -f "eyepiece_start.sh" 2>/dev/null; '
+                      'adb forward --remove tcp:42420 2>/dev/null; true'),
         "pre_shell": ENSURE_READY,
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
@@ -621,6 +661,8 @@ def build_gui():
             return None           # user-ended live streams
         if step_key == "video_pull":
             return 900            # large clip pulls can be slow
+        if step_key == "status":
+            return 220            # self-heal connect = up to 3 bounded tries
         return 150                # connect / install / test: generous but bounded
 
     # ---- drawing helpers: everything rounded is drawn on a Canvas ---------
@@ -1061,6 +1103,11 @@ def build_gui():
                     buf.append(ln); q.put(("line", ln))
                 q.put(("done", 0))
                 return
+            # Optional cleanup first: turn off this feature's own leftovers from
+            # an earlier run (a stale mirror/cast/ffplay that would clash). Always
+            # runs, result ignored.
+            if step.get("pre_clean"):
+                _run_one(_subst(step["pre_clean"]), True, buf)
             # Optional pre-step (e.g. append live-start). If it fails, stop here
             # so its error (e.g. "no devices") drives the recovery card.
             if step.get("pre_shell"):
