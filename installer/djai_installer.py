@@ -515,19 +515,34 @@ def build_gui():
     from tkinter import font as tkfont
 
     root = tk.Tk()
-    root.title("djAI Installer")
+    root.title("djAI")
     root.configure(bg=C_BG)
-    root.geometry("820x840")
-    root.minsize(720, 640)
+    root.geometry("920x940")
+    root.minsize(780, 720)
 
-    f_h1   = tkfont.Font(family="Helvetica", size=24, weight="bold")
-    f_sub  = tkfont.Font(family="Helvetica", size=12)
-    f_btn  = tkfont.Font(family="Helvetica", size=14, weight="bold")
-    f_desc = tkfont.Font(family="Helvetica", size=11)
-    f_mono = tkfont.Font(family="Menlo", size=13)
-    f_card = tkfont.Font(family="Helvetica", size=13)
-    f_cardt= tkfont.Font(family="Helvetica", size=16, weight="bold")
-    f_chip = tkfont.Font(family="Helvetica", size=12, weight="bold")
+    # Fonts: the system UI face when available (San Francisco on macOS).
+    fams = set(tkfont.families())
+    UI_F = next((f for f in ("SF Pro Display", "Helvetica Neue", "Segoe UI",
+                             "Inter", "Helvetica") if f in fams), "Helvetica")
+    MONO_F = next((f for f in ("SF Mono", "Menlo", "Consolas",
+                               "DejaVu Sans Mono") if f in fams), "Courier")
+    f_h1   = tkfont.Font(family=UI_F, size=30, weight="bold")
+    f_sub  = tkfont.Font(family=UI_F, size=13)
+    f_btn  = tkfont.Font(family=UI_F, size=14, weight="bold")
+    f_hero = tkfont.Font(family=UI_F, size=20, weight="bold")
+    f_desc = tkfont.Font(family=UI_F, size=12)
+    f_mono = tkfont.Font(family=MONO_F, size=12)
+    f_card = tkfont.Font(family=UI_F, size=13)
+    f_cardt= tkfont.Font(family=UI_F, size=16, weight="bold")
+    f_chip = tkfont.Font(family=UI_F, size=12, weight="bold")
+    f_sect = tkfont.Font(family=UI_F, size=11, weight="bold")
+    f_glyph= tkfont.Font(family=UI_F, size=17, weight="bold")
+
+    C_LINE  = "#21434d"   # hairline borders
+    C_DEEP  = "#0b1d23"   # log / inset surfaces
+    C_DIM   = "#5f8089"   # disabled text
+    C_INK   = "#06161b"   # text on bright fills
+    PAD = 26
 
     # shared run state
     q = queue.Queue()
@@ -545,21 +560,50 @@ def build_gui():
             return 900            # large clip pulls can be slow
         return 150                # connect / install / test: generous but bounded
 
-    # Colour-filled clickable (tk.Button ignores bg on macOS Aqua -> use Label).
+    # ---- drawing helpers: everything rounded is drawn on a Canvas ---------
+    def rrect(cv, x1, y1, x2, y2, r, **kw):
+        r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+               x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return cv.create_polygon(pts, smooth=True, **kw)
+
+    def _bg_of(w):
+        try:
+            return w.cget("bg")
+        except Exception:
+            return C_BG
+
+    # Rounded pill button (tk.Button ignores colours on macOS Aqua).
     def clickable(parent, text, fg, bg, bg_hover, cmd, font=None,
                   anchor="w", padx=16, pady=9):
         font = font or f_btn
-        lbl = tk.Label(parent, text=text, font=font, fg=fg, bg=bg,
-                       anchor=anchor, padx=padx, pady=pady, cursor="hand2",
-                       highlightthickness=0, bd=0)
-        lbl._base_fg = fg
-        lbl._base_bg = bg
-        lbl.bind("<Button-1>", lambda e: (None if running["flag"] else cmd()))
-        lbl.bind("<Enter>", lambda e: lbl.config(bg=bg_hover))
-        lbl.bind("<Leave>", lambda e: lbl.config(bg=lbl._base_bg))
-        return lbl
+        w = font.measure(text) + 2 * padx + 4
+        h = font.metrics("linespace") + 2 * pady
+        cv = tk.Canvas(parent, width=w, height=h, bg=_bg_of(parent),
+                       highlightthickness=0, bd=0, cursor="hand2")
+        st = {"hover": False, "text": text, "fg": fg}
 
-    # ---- header: sharkskin banner (djAI wordmark) + window icon ----------
+        def draw(_e=None):
+            cv.delete("all")
+            ww = max(cv.winfo_width(), w)
+            rrect(cv, 1, 1, ww - 1, h - 1, h / 2,
+                  fill=bg_hover if st["hover"] else bg, outline="")
+            cv.create_text(ww / 2, h / 2, text=st["text"], font=font,
+                           fill=st["fg"])
+        cv._draw = draw
+        cv._base_fg = fg
+        cv._base_bg = bg
+
+        def set_text(t):
+            st["text"] = t; draw()
+        cv.set_text = set_text
+        cv.bind("<Configure>", draw)
+        cv.bind("<Button-1>", lambda e: (None if running["flag"] else cmd()))
+        cv.bind("<Enter>", lambda e: (st.update(hover=True), draw()))
+        cv.bind("<Leave>", lambda e: (st.update(hover=False), draw()))
+        return cv
+
+    # ---- header: rounded app icon + wordmark, status pills on the right ----
     root._imgs = {}
     try:
         root._imgs["icon"] = tk.PhotoImage(file=str(ASSETS / "djai_icon.png"))
@@ -567,124 +611,269 @@ def build_gui():
     except Exception:
         pass
     head = tk.Frame(root, bg=C_BG)
-    head.pack(fill="x")
-    banner_ok = False
+    head.pack(fill="x", padx=PAD, pady=(22, 10))
     try:
-        root._imgs["banner"] = tk.PhotoImage(file=str(ASSETS / "djai_banner.png"))
-        tk.Label(head, image=root._imgs["banner"], bg=C_BG, bd=0).pack(fill="x")
-        banner_ok = True
+        root._imgs["logo"] = tk.PhotoImage(file=str(ASSETS / "djai_logo.png"))
+        tk.Label(head, image=root._imgs["logo"], bg=C_BG, bd=0).pack(
+            side="left", padx=(0, 14))
     except Exception:
         pass
-    if not banner_ok:
-        hb = tk.Frame(head, bg=C_BG)
-        hb.pack(fill="x", padx=22, pady=(18, 2))
-        tk.Label(hb, text="djAI", font=f_h1, fg=C_ACCENT, bg=C_BG).pack(side="left")
-    tk.Label(head, text="Installer" + ("   — DEMO" if DEMO else ""),
-             font=f_sub, fg=C_MUTED, bg=C_BG).pack(anchor="w", padx=24, pady=(6, 2))
+    ttl = tk.Frame(head, bg=C_BG)
+    ttl.pack(side="left")
+    tk.Label(ttl, text="djAI", font=f_h1, fg=C_TEXT, bg=C_BG).pack(anchor="w")
+    tk.Label(ttl, text="Analog FPV for Goggles 3" + ("   ·   DEMO" if DEMO else ""),
+             font=f_sub, fg=C_MUTED, bg=C_BG).pack(anchor="w")
 
-    # ---- status chips -----------------------------------------------------
-    chips = tk.Frame(root, bg=C_BG)
-    chips.pack(fill="x", padx=22, pady=(0, 8))
+    # ---- status pills -------------------------------------------------------
+    chips = tk.Frame(head, bg=C_BG)
+    chips.pack(side="right")
     chip_lbls = {}
+
+    def make_chip(key, txt):
+        cv = tk.Canvas(chips, height=30, width=10, bg=C_BG,
+                       highlightthickness=0, bd=0)
+        cv._st = {"text": txt, "color": C_DIM}
+
+        def draw():
+            cv.delete("all")
+            w = f_chip.measure(cv._st["text"]) + 42
+            cv.config(width=w)
+            rrect(cv, 1, 1, w - 1, 29, 15, fill=C_PANEL, outline=C_LINE)
+            cv.create_oval(12, 10, 22, 20, fill=cv._st["color"], outline="")
+            cv.create_text(30, 15, text=cv._st["text"], font=f_chip,
+                           fill=C_TEXT, anchor="w")
+        cv._draw = draw
+        draw()
+        cv.pack(side="left", padx=(8, 0))
+        chip_lbls[key] = cv
+
     for key, txt in (("adb", "ADB: ?"), ("selinux", "SELinux: ?"),
                      ("install", "Install: ?")):
-        l = tk.Label(chips, text=txt, font=f_chip, fg=C_MUTED, bg=C_PANEL2,
-                     padx=12, pady=5)
-        l.pack(side="left", padx=(0, 8))
-        chip_lbls[key] = l
+        make_chip(key, txt)
 
     def set_chip(key, txt, color):
-        chip_lbls[key].config(text=txt, fg=color)
+        cv = chip_lbls[key]
+        cv._st.update(text=txt, color=C_DIM if color == C_MUTED else color)
+        cv._draw()
+
+    # ---- activity bar: moves while a step is running -----------------------
+    bar = tk.Canvas(root, height=3, bg=C_PANEL, highlightthickness=0, bd=0)
+    bar.pack(fill="x", padx=PAD, pady=(0, 14))
+    bar_st = {"x": 0.0}
+
+    def bar_tick():
+        bar.delete("all")
+        if running["flag"]:
+            w = max(bar.winfo_width(), 1)
+            seg = w * 0.22
+            x = (bar_st["x"] % (w + seg)) - seg
+            bar.create_rectangle(x, 0, x + seg, 3, fill=C_ACCENT, outline="")
+            bar_st["x"] += max(6, w / 90)
+        else:
+            bar_st["x"] = 0.0
+        root.after(33, bar_tick)
 
     # ---- action / recovery card (hidden until needed) ---------------------
-    card_fr = tk.Frame(root, bg=C_PANEL, highlightthickness=2)
-    card_title = tk.Label(card_fr, font=f_cardt, bg=C_PANEL, anchor="w",
+    card_fr = tk.Frame(root, bg=C_PANEL, highlightthickness=1,
+                       highlightbackground=C_LINE)
+    card_bar = tk.Frame(card_fr, bg=C_ACTION, width=6)
+    card_bar.pack(side="left", fill="y")
+    card_in = tk.Frame(card_fr, bg=C_PANEL)
+    card_in.pack(side="left", fill="both", expand=True)
+    card_title = tk.Label(card_in, font=f_cardt, bg=C_PANEL, anchor="w",
                            justify="left")
-    card_body = tk.Label(card_fr, font=f_card, bg=C_PANEL, fg=C_TEXT,
+    card_body = tk.Label(card_in, font=f_card, bg=C_PANEL, fg=C_TEXT,
                          anchor="w", justify="left")
-    card_btns = tk.Frame(card_fr, bg=C_PANEL)
-    card_title.pack(fill="x", padx=16, pady=(12, 2))
-    card_body.pack(fill="x", padx=16, pady=(0, 8))
-    card_btns.pack(fill="x", padx=12, pady=(0, 12))
+    card_btns = tk.Frame(card_in, bg=C_PANEL)
+    card_title.pack(fill="x", padx=18, pady=(14, 4))
+    card_body.pack(fill="x", padx=18, pady=(0, 10))
+    card_btns.pack(fill="x", padx=14, pady=(0, 14))
 
     def hide_card():
         card_fr.pack_forget()
+        if not hero_cv.winfo_ismapped():      # the big start button comes back
+            hero_fr.config(height=96)
+            hero_cv.pack(fill="x")
 
     def show_card(c):
         if not c:
             hide_card(); return
         card_fr.config(highlightbackground=c["color"], highlightcolor=c["color"])
+        card_bar.config(bg=c["color"])
         card_title.config(text=c["title"], fg=c["color"])
         card_body.config(text="\n".join(c["body"]))
         for w in card_btns.winfo_children():
             w.destroy()
-        for (label, actkey) in c["buttons"]:
-            b = clickable(card_btns, label, "#06161b", c["color"], c["color"],
-                          lambda a=actkey: card_action(a),
-                          anchor="center", padx=18, pady=7)
+        for i, (label, actkey) in enumerate(c["buttons"]):
+            if i == 0:
+                b = clickable(card_btns, label, C_INK, c["color"], C_TEXT,
+                              lambda a=actkey: card_action(a),
+                              anchor="center", padx=20, pady=7)
+            else:
+                b = clickable(card_btns, label, C_TEXT, C_PANEL2, "#27505b",
+                              lambda a=actkey: card_action(a),
+                              anchor="center", padx=20, pady=7)
+            # card buttons must work while a step runs (Cancel / Stop)
+            b.bind("<Button-1>", lambda e, a=actkey: card_action(a))
             b.pack(side="left", padx=(4, 6))
-        card_fr.pack(fill="x", padx=22, pady=(4, 8), before=log_fr)
+        # the card is "what to do now": it takes the place of the start button
+        hero_cv.pack_forget()
+        hero_fr.config(height=1)
+        card_fr.pack(fill="x", padx=PAD, pady=(0, 0), before=btns_fr)
 
-    # ---- step buttons -----------------------------------------------------
+    # ---- step tiles ----------------------------------------------------------
     btns_fr = tk.Frame(root, bg=C_BG)
-    btns_fr.pack(fill="x", padx=22, pady=(2, 6))
+    btns_fr.pack(fill="x", padx=PAD)
     step_buttons = {}
 
-    def make_step_button(parent, key, primary=True):
-        s = STEPS[key]
-        fg = "#06161b" if primary else C_TEXT
-        bg = C_ACCENT if primary else C_PANEL2
-        hv = C_ACCENT2 if primary else "#27505b"
-        b = clickable(parent, s["label"], fg, bg, hv,
-                      lambda k=key: run_step(k), anchor="w", padx=16, pady=9)
-        b.pack(fill="x", pady=3)
-        step_buttons[key] = b
-        return b
+    # key -> (badge, title). The description comes from STEPS[key]["desc"].
+    TILE_UI = {
+        "auto_connect": ("▶", "Start analog"),
+        "status":       ("1", "Connect & status"),
+        "ramtest":      ("2", "Test analog"),
+        "install":      ("3", "Install djAI"),
+        "reinstall":    ("↻", "Repair / reinstall"),
+        "uninstall":    ("✕", "Uninstall"),
+        "video_live":   ("◉", "Watch live"),
+        "video_pull":   ("↓", "Get recordings"),
+        "video_screen": ("→", "Screen to goggles"),
+    }
+    HERO_DESC = "Guided: connects the goggles and loads djAI. Nothing permanent."
+    SHORT_DESC = {
+        "video_live": "Mirror the goggle display to this computer.",
+        "video_pull": "Download your DVR clips as MP4 or AVI.",
+        "video_screen": "Show this computer's screen in the goggles.",
+    }
 
-    for k in ("auto_connect", "status", "ramtest", "install"):
-        make_step_button(btns_fr, k, primary=True)
-    sec = tk.Frame(btns_fr, bg=C_BG)
-    sec.pack(fill="x", pady=(2, 0))
-    for k in ("reinstall", "uninstall"):
-        make_step_button(sec, k, primary=False)
+    def is_active(key):
+        if not running["flag"]:
+            return False
+        s = running["step"]
+        return s == key or (key == "auto_connect" and s == "auto_deploy")
 
-    tk.Label(btns_fr, text="  Video  (goggles ↔ PC)", font=f_chip,
-             fg=C_ACCENT, bg=C_BG, anchor="w").pack(fill="x", pady=(12, 2))
-    vid = tk.Frame(btns_fr, bg=C_BG)
-    vid.pack(fill="x")
-    for k in ("video_live", "video_pull", "video_screen"):
-        make_step_button(vid, k, primary=False)
+    def make_tile(parent, key, kind="tile"):
+        badge, title = TILE_UI.get(key, ("•", STEPS[key]["label"].strip()))
+        desc = HERO_DESC if kind == "hero" else SHORT_DESC.get(
+            key, STEPS[key].get("desc", ""))
+        h = {"hero": 96, "tile": 106, "mini": 54}[kind]
+        cv = tk.Canvas(parent, height=h, bg=_bg_of(parent),
+                       highlightthickness=0, bd=0, cursor="hand2")
+        st = {"hover": False}
+
+        def draw(_e=None):
+            cv.delete("all")
+            w = cv.winfo_width()
+            if w < 20:
+                return
+            busy = running["flag"]
+            act = is_active(key)
+            hov = st["hover"] and not busy
+            danger = key == "uninstall"
+            if kind == "hero":
+                fill = C_PANEL2 if busy and not act else (
+                    "#8fe3f4" if hov else C_ACCENT)
+                rrect(cv, 1, 1, w - 1, h - 1, 22, fill=fill, outline="")
+                ink = C_DIM if busy and not act else C_INK
+                rrect(cv, 20, 22, 72, h - 22, 16, fill=ink, outline="")
+                cv.create_text(47, h / 2, text="…" if act else badge,
+                               font=f_hero, fill=fill)
+                cv.create_text(92, h / 2 - 13, anchor="w", font=f_hero, fill=ink,
+                               text="Working…" if act else title)
+                cv.create_text(92, h / 2 + 16, anchor="w", font=f_desc, fill=ink,
+                               text=desc)
+                if not busy:
+                    cv.create_text(w - 34, h / 2, text="›", font=f_h1, fill=ink)
+                return
+            fill = C_PANEL2 if hov else C_PANEL
+            line = (C_ACCENT if act else (C_ERR if danger and hov else
+                    (C_ACCENT2 if hov else C_LINE)))
+            rrect(cv, 1, 1, w - 1, h - 1, 18, fill=fill, outline=line,
+                  width=2 if act else 1)
+            fg = C_DIM if busy and not act else C_TEXT
+            acc = C_DIM if busy and not act else (C_ERR if danger else C_ACCENT)
+            if kind == "mini":
+                cv.create_text(24, h / 2, text=badge, font=f_glyph, fill=acc)
+                cv.create_text(46, h / 2, anchor="w", font=f_btn, fill=fg,
+                               text="Working…" if act else title)
+                if desc:
+                    x0 = 46 + f_btn.measure(title) + 16
+                    if w - x0 > 160:
+                        cv.create_text(x0, h / 2 + 1, anchor="w", font=f_desc,
+                                       fill=C_DIM if busy else C_MUTED,
+                                       text=desc, width=w - x0 - 14)
+                return
+            rrect(cv, 16, 16, 52, 52, 11, fill=C_DEEP, outline="")
+            cv.create_text(34, 34, text="…" if act else badge, font=f_glyph,
+                           fill=acc)
+            cv.create_text(64, 34, anchor="w", font=f_btn, fill=fg,
+                           text="Working…" if act else title)
+            cv.create_text(18, 64, anchor="nw", font=f_desc,
+                           fill=C_DIM if busy and not act else C_MUTED,
+                           text=desc, width=w - 34)
+
+        cv._draw = draw
+        cv.bind("<Configure>", draw)
+        cv.bind("<Button-1>",
+                lambda e: (None if running["flag"] else run_step(key)))
+        cv.bind("<Enter>", lambda e: (st.update(hover=True), draw()))
+        cv.bind("<Leave>", lambda e: (st.update(hover=False), draw()))
+        step_buttons[key] = cv
+        return cv
+
+    def section(text):
+        tk.Label(btns_fr, text=text.upper(), font=f_sect, fg=C_ACCENT2,
+                 bg=C_BG, anchor="w").pack(fill="x", pady=(16, 6))
+
+    def tile_row(keys, kind="tile"):
+        row = tk.Frame(btns_fr, bg=C_BG)
+        row.pack(fill="x")
+        for i, k in enumerate(keys):
+            row.columnconfigure(i, weight=1, uniform="t")
+            make_tile(row, k, kind).grid(
+                row=0, column=i, sticky="ew",
+                padx=(0 if i == 0 else 6, 0 if i == len(keys) - 1 else 6))
+        return row
+
+    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=96)
+    hero_fr.pack(fill="x")
+    hero_cv = make_tile(hero_fr, "auto_connect", "hero")
+    hero_cv.pack(fill="x")
+    section("Step by step")
+    tile_row(("status", "ramtest", "install"))
+    tk.Frame(btns_fr, bg=C_BG, height=10).pack()
+    tile_row(("reinstall", "uninstall"), "mini")
+    section("Video")
+    tile_row(("video_live", "video_pull", "video_screen"))
 
     # ---- log --------------------------------------------------------------
     log_fr = tk.Frame(root, bg=C_BG)
-    log_fr.pack(fill="both", expand=True, padx=22, pady=(6, 16))
+    log_fr.pack(fill="both", expand=True, padx=PAD, pady=(4, 22))
     loghdr = tk.Frame(log_fr, bg=C_BG)
-    loghdr.pack(fill="x", pady=(0, 2))
-    tk.Label(loghdr, text="Log", font=f_chip, fg=C_ACCENT,
+    loghdr.pack(fill="x", pady=(12, 6))
+    tk.Label(loghdr, text="ACTIVITY", font=f_sect, fg=C_ACCENT2,
              bg=C_BG, anchor="w").pack(side="left")
     def copy_log():
         try:
             root.clipboard_clear()
             root.clipboard_append(log_txt.get("1.0", "end-1c"))
-            copy_btn.config(text="Copied ✓")
-            root.after(1200, lambda: copy_btn.config(text="Copy log"))
+            copy_btn.set_text("Copied ✓")
+            root.after(1200, lambda: copy_btn.set_text("Copy log"))
         except Exception:
             pass
-    copy_btn = tk.Label(loghdr, text="Copy log", font=f_chip,
-                        fg="#06161b", bg=C_ACCENT, padx=12, pady=2,
-                        cursor="hand2")
-    copy_btn.bind("<Button-1>", lambda e: copy_log())
-    copy_btn.bind("<Enter>", lambda e: copy_btn.config(bg=C_ACCENT2))
-    copy_btn.bind("<Leave>", lambda e: copy_btn.config(bg=C_ACCENT))
+    copy_btn = clickable(loghdr, "Copy log", C_TEXT, C_PANEL2, "#27505b",
+                         copy_log, font=f_chip, anchor="center",
+                         padx=14, pady=4)
+    copy_btn.bind("<Button-1>", lambda e: copy_log())   # works while running
     copy_btn.pack(side="right")
-    log_txt = tk.Text(log_fr, bg="#0e2027", fg=C_TEXT, font=f_mono,
-                      relief="flat", wrap="word", height=11,
-                      insertbackground=C_TEXT, padx=12, pady=10,
-                      spacing1=1, spacing3=1)
-    log_txt.pack(fill="both", expand=True, side="left")
-    sb = tk.Scrollbar(log_fr, command=log_txt.yview)
-    sb.pack(side="right", fill="y")
-    log_txt.config(yscrollcommand=sb.set, state="disabled")
+    log_box = tk.Frame(log_fr, bg=C_DEEP, highlightthickness=1,
+                       highlightbackground=C_LINE)
+    log_box.pack(fill="both", expand=True)
+    log_txt = tk.Text(log_box, bg=C_DEEP, fg=C_TEXT, font=f_mono,
+                      relief="flat", wrap="word", height=8,
+                      insertbackground=C_TEXT, padx=16, pady=12,
+                      spacing1=2, spacing3=2, highlightthickness=0, bd=0)
+    log_txt.pack(fill="both", expand=True)
+    log_txt.config(state="disabled")
     log_txt.tag_config("ok", foreground=C_OK)
     log_txt.tag_config("warn", foreground=C_WARN)
     log_txt.tag_config("err", foreground=C_ERR)
@@ -816,10 +1005,8 @@ def build_gui():
 
     def set_buttons_enabled(enabled):
         for b in step_buttons.values():
-            if enabled:
-                b.config(fg=b._base_fg, cursor="hand2")
-            else:
-                b.config(fg="#5f8089", cursor="watch")
+            b.config(cursor="hand2" if enabled else "watch")
+            b._draw()
 
     def ask_download_format():
         """Small modal: MP4 (re-encoded) or AVI (original).
@@ -1087,7 +1274,7 @@ def build_gui():
 
     # intro
     log("Welcome to the djAI installer.", "ok")
-    log("Connect the goggles over USB-C and click \"1  Connect & status\".",
+    log("Connect the goggles over USB-C and click \"Start analog\".",
         "info")
     if DEMO:
         log("DEMO mode: nothing is actually run; the steps show simulated "
@@ -1098,6 +1285,7 @@ def build_gui():
             "(Android platform-tools).", "warn")
 
     root.after(120, pump)
+    bar_tick()
     return root
 
 

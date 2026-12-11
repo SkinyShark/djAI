@@ -17,7 +17,8 @@ APP="$HOME/Desktop/djAI.app"
 # Icon source: prefer the high-res djAI sharkskin wallpaper for a crisp icon,
 # fall back to the small app-icon png.
 ICON_SRC=""
-for c in "$REPO/installer/payload/bg/djai_sharkskin_3d.jpg" \
+for c in "$REPO/installer/assets/djai_icon.png" \
+         "$REPO/installer/payload/bg/djai_sharkskin_3d.jpg" \
          "$REPO/mods/mods/analog-menu/wallpapers/djai_sharkskin_3d.jpg" \
          "$REPO/installer/payload/bg/djai_sharkskin.jpg" \
          "$REPO/installer/assets/djai_icon.png"; do
@@ -64,7 +65,15 @@ if [ -n "$ICON_SRC" ] && "$PY" -c "import PIL" >/dev/null 2>&1; then
 import sys
 from PIL import Image, ImageDraw
 src_path, iconset = sys.argv[1], sys.argv[2]
-im = Image.open(src_path).convert("RGB")
+raw = Image.open(src_path)
+SIZE = 1024
+if raw.mode == "RGBA":                         # ready-made rounded icon: use as is,
+    canvas = raw.resize((SIZE, SIZE), Image.LANCZOS)   # same picture as the running app
+    for px in (16, 32, 128, 256, 512):
+        canvas.resize((px, px), Image.LANCZOS).save(f"{iconset}/icon_{px}x{px}.png")
+        canvas.resize((px*2, px*2), Image.LANCZOS).save(f"{iconset}/icon_{px}x{px}@2x.png")
+    sys.exit(0)
+im = raw.convert("RGB")
 w, h = im.size
 s = min(w, h)                                  # center square crop
 im = im.crop(((w-s)//2, (h-s)//2, (w-s)//2+s, (h-s)//2+s))
