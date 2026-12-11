@@ -300,32 +300,45 @@ STEPS = {
     },
     "video_pull": {
         "label": "Get recordings   (goggles → PC)",
-        "desc":  "Fetch DVR clips — straight as djAI_*.avi into a \"djAI_<date>\" folder.",
+        "desc":  "Fetch DVR clips as djAI_*.mp4 or djAI_*.avi into a \"djAI_<date>\" folder.",
         "pick": "dir",
-        # Pull each clip INDIVIDUALLY straight to its final djAI_NNNN.avi name. We do
+        # Pull each clip INDIVIDUALLY straight to its final djAI_NNNN name. We do
         # NOT 'adb pull <dir>' because that first creates a DCIM-named subfolder
         # (AnalG3N/) on the PC and fills it over ~hundreds of MB before any rename
         # could run -- so the user would see an AnalG3N folder appear mid-download.
         # Listing + per-file pull means no intermediate subfolder ever exists, not
         # for a second. Legacy AnalG3N_ clips get the djAI_ name on the way in.
-        "shell": 'DST="{PICK}/djAI_$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
-                 'echo "[i] Target folder: $DST" && GOT=0; '
+        # {FMT} is 'avi' (keep the original MJPEG recording as-is) or 'mp4'
+        # (re-encode to H.264 with ffmpeg for easy playback). For mp4 we pull to a
+        # hidden temp .avi and transcode into $DST, so no stray subfolder appears.
+        "shell": 'FMT="{FMT}"; [ -n "$FMT" ] || FMT=avi; '
+                 'DST="{PICK}/djAI_$(date +%Y-%m-%d)"; mkdir -p "$DST" && '
+                 'echo "[i] Target folder: $DST  (format: $FMT)" && GOT=0; '
                  'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /mnt/media_rw/sdcard0/DCIM/AnalG3N '
                  '/sdcard/DCIM/djAI /sdcard/DCIM/AnalG3N; do '
                  'for name in $(adb shell ls "$SRC" 2>/dev/null | tr -d "\\r"); do '
                  'case "$name" in *.avi) '
-                 'out=$(printf "%s" "$name" | sed "s/^AnalG3N_/djAI_/"); '
-                 'adb pull "$SRC/$name" "$DST/$out" >/dev/null 2>&1 && { '
-                 'GOT=1; echo "[i]   $name -> $out"; } ;; esac; '
+                 'base=$(printf "%s" "$name" | sed "s/^AnalG3N_/djAI_/; s/\\.avi$//"); '
+                 'if [ "$FMT" = mp4 ]; then '
+                 'tmp="$DST/.$base.src.avi"; '
+                 'adb pull "$SRC/$name" "$tmp" >/dev/null 2>&1 && '
+                 'ffmpeg -nostdin -loglevel error -y -i "$tmp" -c:v libx264 '
+                 '-preset veryfast -pix_fmt yuv420p -crf 20 "$DST/$base.mp4" >/dev/null 2>&1 && '
+                 '{ GOT=1; echo "[i]   $name -> $base.mp4"; } '
+                 '|| echo "[!]   $name: conversion failed"; rm -f "$tmp"; '
+                 'else '
+                 'adb pull "$SRC/$name" "$DST/$base.avi" >/dev/null 2>&1 && '
+                 '{ GOT=1; echo "[i]   $name -> $base.avi"; }; '
+                 'fi ;; esac; '
                  'done; done; '
-                 'n=$(ls "$DST"/*.avi 2>/dev/null | wc -l | tr -d " "); '
-                 '[ "$GOT" = 1 ] && echo "[ok] $n clips straight as djAI_*.avi in $DST" '
+                 'n=$(ls "$DST"/*."$FMT" 2>/dev/null | wc -l | tr -d " "); '
+                 '[ "$GOT" = 1 ] && echo "[ok] $n clips as djAI_*.$FMT in $DST" '
                  '|| echo "[i] no recordings found on the goggles"',
         "success": ["[ok]", "no recordings"],
         "on_success": card(
             "Recordings fetched",
-            ["The clips are stored as djAI_*.avi directly in the \"djAI_<date>\" folder.",
-             "No AnalG3N subfolder — at any point."],
+            ["The clips are in the \"djAI_<date>\" folder, as djAI_*.mp4 or",
+             "djAI_*.avi — whichever format you chose. No AnalG3N subfolder."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
     "video_screen": {
@@ -710,7 +723,8 @@ def build_gui():
         pick = running.get("pick") or ""
         tmp = os.path.join(tempfile.gettempdir(), "djai_import.avi")
         return (s.replace("{PICK}", pick).replace("{TMP}", tmp)
-                 .replace("{TOOLYA}", toolya_path).replace("{PY}", PY))
+                 .replace("{TOOLYA}", toolya_path).replace("{PY}", PY)
+                 .replace("{FMT}", running.get("fmt") or "avi"))
 
     def worker(step_key):
         buf = []
@@ -757,6 +771,45 @@ def build_gui():
                 b.config(fg=b._base_fg, cursor="hand2")
             else:
                 b.config(fg="#5f8089", cursor="watch")
+
+    def ask_download_format():
+        """Small modal: MP4 (re-encoded) or AVI (original).
+        Returns 'mp4', 'avi', or None if the user cancelled."""
+        dlg = tk.Toplevel(root)
+        dlg.title("Download format")
+        dlg.configure(bg=C_PANEL)
+        dlg.transient(root)
+        dlg.resizable(False, False)
+        choice = {"v": None}
+        tk.Label(dlg, text="Download clips as", font=f_cardt, fg=C_ACCENT,
+                 bg=C_PANEL).pack(padx=26, pady=(20, 4))
+        tk.Label(dlg, text="MP4 — re-encoded (H.264) for easy playback everywhere.\n"
+                           "AVI — the original MJPEG recording, unchanged.",
+                 font=f_card, fg=C_MUTED, bg=C_PANEL, justify="center").pack(
+                     padx=26, pady=(0, 14))
+        row = tk.Frame(dlg, bg=C_PANEL)
+        row.pack(padx=22, pady=(0, 20))
+
+        def choose(v):
+            choice["v"] = v
+            dlg.destroy()
+
+        for lbl, v, primary in (("MP4", "mp4", True),
+                                ("AVI (original)", "avi", False)):
+            fg = "#06161b" if primary else C_TEXT
+            bg = C_ACCENT if primary else C_PANEL2
+            hv = C_ACCENT2 if primary else "#27505b"
+            b = clickable(row, lbl, fg, bg, hv, lambda vv=v: choose(vv),
+                          anchor="center", padx=24, pady=8)
+            b.pack(side="left", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - dlg.winfo_width()) // 2
+        y = root.winfo_rooty() + 130
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        dlg.grab_set()
+        root.wait_window(dlg)
+        return choice["v"]
 
     def run_step(step_key):
         if running["flag"]:
@@ -815,6 +868,24 @@ def build_gui():
                 if not p:
                     return  # cancelled
                 running["pick"] = p
+        # Download format choice (MP4 re-encode vs original AVI).
+        running["fmt"] = "avi"
+        if step_key == "video_pull" and not DEMO:
+            fmt = ask_download_format()
+            if fmt is None:
+                return  # cancelled
+            running["fmt"] = fmt
+            if fmt == "mp4" and shutil.which("ffmpeg") is None:
+                show_card(card(
+                    "ffmpeg missing",
+                    ["MP4 download re-encodes with ffmpeg (H.264), which isn't",
+                     "installed. Pick AVI instead, or install ffmpeg:",
+                     "",
+                     "  macOS:   brew install ffmpeg",
+                     "  Ubuntu:  sudo apt install ffmpeg",
+                     "  Windows: ffmpeg.org/download  (ffmpeg.exe in PATH)"],
+                    color=C_WARN, buttons=(("OK", "dismiss"),)))
+                return
         hide_card()
         running["flag"] = True
         running["step"] = step_key
