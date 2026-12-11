@@ -541,6 +541,12 @@ static void (*g_set_sdr_pre_push)(void (*)(void)) = NULL;
 static void (*g_notify_analog_present)(uint64_t, int, int, int) = NULL;
 static uint32_t *(*g_get_active_surf)(void) = NULL;
 static uint32_t *g_last_blit_surf = NULL;
+/* Per-surface dirty accumulation for the direct (flying) blit path: each DMA-BUF
+ * remembers which source rows it still owes so we paint only the changed band
+ * instead of the whole frame on every compositor flip. See sv_sync_direct_cb. */
+static uint32_t *g_surf_done[SV_MAX_SURF];   /* exact surface ptr last brought current (NULL = needs full) */
+static int g_surf_acc_y0[SV_MAX_SURF];
+static int g_surf_acc_y1[SV_MAX_SURF];
 static unsigned long (*g_menu_ver)(void) = NULL;
 static int (*g_menu_composite)(uint32_t *fb, int stride) = NULL;
 static int (*g_menu_composite_rect)(uint32_t *fb, int stride, int *rx, int *ry, int *rw, int *rh) = NULL;
@@ -808,6 +814,10 @@ static void sv_copy_par_slice(int y0, int y1, void *arg)
 static void sv_sync_copy_cb(void *arg)
 {
     sv_copy_ctx_t *c = (sv_copy_ctx_t *)arg;
+    /* This path (menu / full composite) writes the surfaces outside the direct
+     * path's dirty bookkeeping, so force each surface a clean full repaint the
+     * next time the flying direct path touches it. */
+    for (int i = 0; i < SV_MAX_SURF; i++) g_surf_done[i] = NULL;
     uint32_t *act = sv_get_verified_active_surf();
     uint32_t *one[1];
     int y0 = c->y0, y1 = c->y1;
@@ -854,27 +864,59 @@ typedef struct {
     long blit_end_us;
 } sv_direct_ctx_t;
 
+/* The compositor flips between g_nsurf DMA-BUFs every present, so the "active"
+ * surface alternates A/B/A/B. Repainting the full 1920x1080 frame on every flip
+ * wastes ~4-7 ms of uncached DMA-BUF writes on the critical path. Instead each
+ * surface remembers the source rows it still owes (g_surf_acc_[y0,y1)); on blit
+ * we paint only (owed U current band) and mark the current band owed on every
+ * OTHER surface. Over-approximated to one contiguous range: always a superset of
+ * what changed -> never stale, never out of bounds. */
 static void sv_sync_direct_cb(void *arg)
 {
     sv_direct_ctx_t *c = (sv_direct_ctx_t *)arg;
     uint32_t *act = sv_get_verified_active_surf();
     if (act) {
-        int dy0 = c->dirty_y0, dy1 = c->dirty_y1;
-        int ey0 = c->extra_y0, ey1 = c->extra_y1;
-        if (act != g_last_blit_surf) {
-            /* Surface switched (or first frame): repaint full frame cleanly once */
-            dy0 = 0;
-            dy1 = (int)SV_CANVAS_H;
-            ey0 = ey1 = 0;
-            if (c->pillar_cleared) *c->pillar_cleared = 0;
-            g_last_blit_surf = act;
+        /* Current source-dirty band (merge the wrapped tail band, if any). */
+        int cd0 = c->dirty_y0, cd1 = c->dirty_y1;
+        if (c->extra_y1 > c->extra_y0) {
+            if (c->extra_y0 < cd0) cd0 = c->extra_y0;
+            if (c->extra_y1 > cd1) cd1 = c->extra_y1;
         }
+        if (cd1 <= cd0 || cd0 < 0 || cd1 > (int)SV_CANVAS_H) { cd0 = 0; cd1 = (int)SV_CANVAS_H; }
+
+        int idx = -1;
+        for (int i = 0; i < g_nsurf; i++) { if (g_surfs[i] == act) { idx = i; break; } }
+
+        int bl0, bl1;
+        if (idx < 0 || g_surf_done[idx] != act) {
+            /* First paint into this surface (or the compositor handed us a fresh
+             * buffer at this slot): one clean full repaint. */
+            bl0 = 0; bl1 = (int)SV_CANVAS_H;
+        } else {
+            bl0 = cd0; bl1 = cd1;
+            if (g_surf_acc_y1[idx] > g_surf_acc_y0[idx]) {
+                if (g_surf_acc_y0[idx] < bl0) bl0 = g_surf_acc_y0[idx];
+                if (g_surf_acc_y1[idx] > bl1) bl1 = g_surf_acc_y1[idx];
+            }
+        }
+        if (c->pillar_cleared && bl0 == 0 && bl1 == (int)SV_CANVAS_H) *c->pillar_cleared = 0;
+
         uint32_t *one[1] = { act };
         c->used_single = 1;
-        if (ey1 > ey0) {
-            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, c->pillar_cleared);
+        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, bl0, bl1, c->shm_flags, c->pillar_cleared);
+
+        /* This surface is now current; every other surface owes the current band. */
+        if (idx >= 0) {
+            g_surf_done[idx] = act;
+            g_surf_acc_y0[idx] = 0; g_surf_acc_y1[idx] = 0;
+            for (int j = 0; j < g_nsurf; j++) {
+                if (j == idx) continue;
+                if (g_surf_acc_y1[j] <= g_surf_acc_y0[j]) { g_surf_acc_y0[j] = cd0; g_surf_acc_y1[j] = cd1; }
+                else { if (cd0 < g_surf_acc_y0[j]) g_surf_acc_y0[j] = cd0;
+                       if (cd1 > g_surf_acc_y1[j]) g_surf_acc_y1[j] = cd1; }
+            }
         }
-        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, c->pillar_cleared);
+        g_last_blit_surf = act;
     } else {
         c->used_single = 0;
         g_last_blit_surf = NULL;
