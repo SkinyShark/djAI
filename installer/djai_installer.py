@@ -243,9 +243,32 @@ def _pick_usb_py():
 
 
 USB_PY = _pick_usb_py()
+
+
+def _tool_py_cmd():
+    """Command prefix for helper tools that load native extensions (g3_mirror ->
+    PIL). The universal framework python may have been launched under Rosetta
+    (x86_64) from the Desktop .app, and would then inherit x86_64 and fail to
+    import an arm64-only PIL. Force the Mac's NATIVE arch so the tool runs it.
+    hw.optional.arm64 is 1 on Apple Silicon even under Rosetta, so this is right
+    regardless of how the GUI itself was launched."""
+    if sys.platform != "darwin":
+        return PY
+    try:
+        import subprocess as _sp
+        if _sp.run(["sysctl", "-n", "hw.optional.arm64"], timeout=3,
+                   capture_output=True, text=True).stdout.strip() == "1":
+            return "arch -arm64 " + PY
+    except Exception:
+        pass
+    return PY
+
+
+TOOLPY_CMD = _tool_py_cmd()
 if _LOGF is not None:
     try:
-        _LOGF.write("# GUI python : %s\n# USB  python : %s\n" % (PY, USB_PY))
+        _LOGF.write("# GUI python : %s\n# USB  python : %s\n# tool python: %s\n"
+                    % (PY, USB_PY, TOOLPY_CMD))
     except Exception:
         pass
 
@@ -1126,7 +1149,7 @@ def build_gui():
         tmp = os.path.join(tempfile.gettempdir(), "djai_import.avi")
         return (s.replace("{PICK}", pick).replace("{TMP}", tmp)
                  .replace("{TOOLYA}", toolya_path)
-                 .replace("{TOOLPY}", PY)      # GUI python: has PIL/tkinter (g3_mirror)
+                 .replace("{TOOLPY}", TOOLPY_CMD)  # native-arch python: PIL (g3_mirror)
                  .replace("{PY}", USB_PY)       # libusb python: installer.py / DUML
                  .replace("{FMT}", running.get("fmt") or "avi"))
 
