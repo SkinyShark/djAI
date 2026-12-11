@@ -556,7 +556,7 @@ STEPS = {
              "a video feed is actually running on the goggles right now:",
              "",
              "• O4 (digital):  power on your DJI drone/air unit and let it bind —",
-             "  the feed then shows by itself in the goggles.",
+             "  the DJI feed then appears automatically in the goggles.",
              "• Analog:  on the goggles open the normal DJI menu (top) and go to",
              "  Status → Switch Aircraft → \"Analog FPV\" to start the analog feed.",
              "  The djAI menu (hold the stick UP ~0.7 s) then picks band/channel.",
