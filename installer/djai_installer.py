@@ -312,12 +312,15 @@ STEPS = {
                  'for SRC in /mnt/media_rw/sdcard0/DCIM/djAI /sdcard/DCIM/djAI '
                  '/mnt/media_rw/sdcard0/DCIM/AnalG3N /sdcard/DCIM/AnalG3N; do '
                  'adb pull "$SRC" "$DST" 2>/dev/null && GOT=1; done; '
-                 'for d in djAI AnalG3N; do if [ -d "$DST/$d" ]; then '
-                 'mv "$DST/$d/"* "$DST/" 2>/dev/null; rmdir "$DST/$d" 2>/dev/null; fi; done; '
-                 'for f in "$DST"/AnalG3N_*; do [ -e "$f" ] || continue; '
+                 # Flatten every .avi (from any pulled subdir) into $DST and rename
+                 # AnalG3N_* -> djAI_*, then hard-remove the leftover subfolders so
+                 # no AnalG3N (or djAI) subdir and no thumbnail/playlist junk remain.
+                 'find "$DST" -type f -name "*.avi" | while IFS= read -r f; do '
                  'nn=$(basename "$f" | sed "s/^AnalG3N_/djAI_/"); '
-                 'mv -f "$f" "$DST/$nn"; done; '
-                 '[ "$GOT" = 1 ] && echo "[ok] Aufnahmen in $DST (als djAI_*.avi)" '
+                 '[ "$f" = "$DST/$nn" ] || mv -f "$f" "$DST/$nn" 2>/dev/null; done; '
+                 'rm -rf "$DST/djAI" "$DST/AnalG3N" 2>/dev/null; '
+                 'n=$(ls "$DST"/*.avi 2>/dev/null | wc -l | tr -d " "); '
+                 '[ "$GOT" = 1 ] && echo "[ok] $n Clips in $DST (als djAI_*.avi)" '
                  '|| echo "[i] keine Aufnahmen auf der Brille gefunden"',
         "success": ["[ok] Aufnahmen", "keine Aufnahmen", "pulled"],
         "on_success": card(
