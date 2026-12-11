@@ -197,6 +197,36 @@ REASSURE = ("usberror", "A brief USB error/reconnect here is NORMAL — "
 # ----------------------------------------------------------------------------
 PY = sys.executable or "python3"
 
+
+def _pick_usb_py():
+    """installer.py talks to the goggles over libusb/pyusb to enable ADB (the
+    DUML handshake). The python.org framework Python runs this tkinter GUI, but
+    when the app is launched from the Desktop .app (Finder/LaunchServices) its
+    libusb backend fails to come up -- so DUML never runs and the app just waits
+    forever. A Homebrew (or other non-framework) python with pyusb loads libusb
+    reliably in that same context, so run the USB work with it when it's there;
+    fall back to our own interpreter otherwise. Chosen once, at startup."""
+    probe = ("import usb.backend.libusb1 as _l,sys;"
+             "sys.exit(0 if _l.get_backend() else 3)")
+    for cand in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3"):
+        if cand != PY and os.path.exists(cand):
+            try:
+                import subprocess as _sp
+                if _sp.run([cand, "-c", probe], timeout=12,
+                           stdout=_sp.DEVNULL, stderr=_sp.DEVNULL).returncode == 0:
+                    return cand
+            except Exception:
+                pass
+    return PY
+
+
+USB_PY = _pick_usb_py()
+if _LOGF is not None:
+    try:
+        _LOGF.write("# GUI python : %s\n# USB  python : %s\n" % (PY, USB_PY))
+    except Exception:
+        pass
+
 # Readiness preflight for every device feature: each button first checks the
 # goggle state and then does only what's missing, so the user never has to run a
 # connect/activate step by hand.
@@ -270,7 +300,7 @@ STEPS = {
     "status": {
         "label": "1  Connect & status",
         "desc":  "Connect the goggles over USB-C, enable ADB, show the state.",
-        "cmd":   [PY, str(INSTALLER_PY), "--status", "--yes"],
+        "cmd":   [USB_PY, str(INSTALLER_PY), "--status", "--yes"],
         "success": ["status", "firmware", "rf-state", "stock", "installed"],
         "on_success": card(
             "Connected",
@@ -294,7 +324,7 @@ STEPS = {
     "install": {
         "label": "3  Install djAI  (permanent)",
         "desc":  "Write permanently to /vendor. Survives a restart.",
-        "cmd":   [PY, str(INSTALLER_PY), "--yes"],
+        "cmd":   [USB_PY, str(INSTALLER_PY), "--yes"],
         "success": ["installation complete", "installed", "success"],
         "on_success": card(
             "Installed — now restart",
@@ -311,7 +341,7 @@ STEPS = {
     "reinstall": {
         "label": "Repair / reinstall",
         "desc":  "Cleanly reset files, SELinux and crash protection.",
-        "cmd":   [PY, str(INSTALLER_PY), "--reinstall", "--yes"],
+        "cmd":   [USB_PY, str(INSTALLER_PY), "--reinstall", "--yes"],
         "success": ["complete", "installed", "success", "repair"],
         "on_success": card(
             "Repaired — restart",
@@ -322,7 +352,7 @@ STEPS = {
     "uninstall": {
         "label": "Uninstall  (100% stock)",
         "desc":  "Remove djAI, restore the original /vendor.",
-        "cmd":   [PY, str(INSTALLER_PY), "--uninstall", "--yes"],
+        "cmd":   [USB_PY, str(INSTALLER_PY), "--uninstall", "--yes"],
         "success": ["stock", "restored", "uninstall", "complete"],
         "on_success": card(
             "Uninstalled — restart",
@@ -979,6 +1009,13 @@ def build_gui():
     run_env = dict(os.environ)
     if toolya_path:
         run_env["ODJI_TOOLYA"] = toolya_path
+    # Extra safety for libusb discovery (used if USB_PY falls back to the
+    # framework python): point the dynamic loader at the usual libusb locations.
+    _dyld = [p for p in ("/opt/homebrew/lib", "/usr/local/lib") if os.path.isdir(p)]
+    if _dyld:
+        prev = run_env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+        run_env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(
+            _dyld + ([prev] if prev else []))
 
     def _run_one(spec, is_shell, buf):
         """Run one command (list or shell string), stream it, return rc.
@@ -1003,7 +1040,7 @@ def build_gui():
         pick = running.get("pick") or ""
         tmp = os.path.join(tempfile.gettempdir(), "djai_import.avi")
         return (s.replace("{PICK}", pick).replace("{TMP}", tmp)
-                 .replace("{TOOLYA}", toolya_path).replace("{PY}", PY)
+                 .replace("{TOOLYA}", toolya_path).replace("{PY}", USB_PY)
                  .replace("{FMT}", running.get("fmt") or "avi"))
 
     def worker(step_key):
