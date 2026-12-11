@@ -219,12 +219,22 @@ STEPS = {
             "perl -e 'alarm 130; exec @ARGV' {PY} installer/installer.py --status --yes",
             'adb kill-server >/dev/null 2>&1; "{TOOLYA}" selinux permissive --yes; '
             'adb start-server >/dev/null 2>&1; sleep 2',
+            # If ADB survived permissive, start djAI right away -- no replug, no
+            # second DUML handshake (the fragile Mac+DJI step). Only if ADB really
+            # dropped do we ask for the one replug (-> auto_deploy re-enables it).
+            'adb reconnect >/dev/null 2>&1; sleep 1; '
+            'if [ "$(adb get-state 2>/dev/null)" = "device" ]; then '
+            'echo "[i] ADB still up after permissive - starting djAI directly '
+            '(no replug needed)."; /bin/sh sdr/odji_analog_start.sh; '
+            'echo "[djai-active-now]"; '
+            'else echo "[need-replug] ADB dropped after permissive - '
+            'one USB replug needed."; fi',
         ],
         "success": ["permissive"],
         "on_success": card(
-            "ADB + permissive set — now replug USB once",
-            ["SELinux is now permissive. On these goggles the USB \"sticks\"",
-             "once after this step — that's normal, not an error.",
+            "ADB dropped after permissive — one replug needed",
+            ["On these goggles the USB connection \"sticks\" once after this",
+             "step — that's normal, not an error.",
              "",
              "→ Briefly unplug the goggles' USB cable and plug it back in,",
              "   then click \"Next: start djAI\" below."],
@@ -1216,6 +1226,27 @@ def build_gui():
                 "activating it first, then continuing automatically.", "warn")
             hide_card()
             root.after(400, lambda: run_step("auto_connect"))
+            return
+        # ---- Activation without replug --------------------------------------
+        # auto_connect found ADB still alive after permissive and started djAI
+        # directly. No replug, no second DUML handshake -> continue straight on.
+        if (step_key == "auto_connect" and not running.get("stopped")
+                and "[djai-active-now]" in output):
+            done = card(
+                "djAI is running",
+                ["djAI is active on the goggles — no replug was needed.",
+                 "Set the analog source in the djAI menu."],
+                color=C_OK, buttons=(("OK", "dismiss"),))
+            if running.get("resume"):
+                r = running["resume"]
+                running["resume"] = None
+                log(f"✓ djAI active (no replug) — continuing to: "
+                    f"{STEPS[r]['label'].strip()}", "ok")
+                show_card(done)
+                root.after(1200, lambda rr=r: run_step(rr))
+                return
+            log("✓ djAI active (no replug needed)", "ok")
+            show_card(done)
             return
         ok, c = classify(step_key, output, returncode)
         step = STEPS.get(step_key, {})
