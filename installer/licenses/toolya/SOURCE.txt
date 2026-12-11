@@ -1,0 +1,11 @@
+toolya — https://toolya.dev
+Copyright (c) 2026 grom-labs — AGPL-3.0 (see LICENSE) + attribution term (see NOTICE)
+
+The djAI installer ships the "toolya" binary (used only to set SELinux permissive
+on the goggles). toolya is free software under the AGPL-3.0. The complete,
+corresponding source for exactly this binary — grom-labs' toolya plus a small
+"autoroot" change, documented in MODIFICATIONS.txt — is published here:
+
+    https://github.com/SkinyShark/toolya
+
+You may download, study, modify and redistribute it under the AGPL-3.0.

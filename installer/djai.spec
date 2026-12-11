@@ -44,6 +44,9 @@ datas += collect("sdr", "sdr")
 # the overlay can supply the .so the GitHub tarball lacks, and so a test build
 # (DJAI_REPO_ONLY) can deploy everything straight from the app.
 datas += collect("mods", "mods")
+# AGPL: the app ships the toolya binary, so it must carry toolya's LICENSE/NOTICE
+# and a pointer to its published corresponding source (SkinyShark/toolya).
+datas += collect("installer/licenses", "installer/licenses")
 
 # libusb backend dylib (resolve the Homebrew symlink to the real file).
 _libusb = os.path.realpath("/opt/homebrew/lib/libusb-1.0.0.dylib")
