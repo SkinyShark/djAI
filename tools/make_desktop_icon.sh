@@ -11,9 +11,18 @@ set -eu
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 GUI="$REPO/installer/djai_installer.py"
-ICON_SRC="$REPO/installer/assets/djai_icon.png"
 PY="$(command -v python3 || echo /usr/bin/python3)"
 APP="$HOME/Desktop/djAI.app"
+
+# Icon source: prefer the high-res djAI sharkskin wallpaper for a crisp icon,
+# fall back to the small app-icon png.
+ICON_SRC=""
+for c in "$REPO/installer/payload/bg/djai_sharkskin_3d.jpg" \
+         "$REPO/mods/mods/analog-menu/wallpapers/djai_sharkskin_3d.jpg" \
+         "$REPO/installer/payload/bg/djai_sharkskin.jpg" \
+         "$REPO/installer/assets/djai_icon.png"; do
+    [ -f "$c" ] && { ICON_SRC="$c"; break; }
+done
 
 [ -f "$GUI" ] || { echo "error: $GUI not found — run this from inside the repo." >&2; exit 1; }
 
@@ -45,10 +54,36 @@ exec "$PY" "installer/djai_installer.py"
 LAUNCH
 chmod +x "$APP/Contents/MacOS/djAI"
 
-# Icon (png -> icns). Non-fatal if it fails; the app still runs.
-if [ -f "$ICON_SRC" ]; then
-  sips -s format icns "$ICON_SRC" --out "$APP/Contents/Resources/djAI.icns" >/dev/null 2>&1 || true
+# Icon: build a proper macOS squircle (rounded square with a safe-area margin)
+# so it looks native in the Dock -- macOS does NOT round icons for you. Uses PIL
+# + iconutil; falls back to a plain square via sips if PIL is unavailable.
+ICNS="$APP/Contents/Resources/djAI.icns"
+if [ -n "$ICON_SRC" ] && "$PY" -c "import PIL" >/dev/null 2>&1; then
+  ICONSET="$(mktemp -d)/djAI.iconset"; mkdir -p "$ICONSET"
+  "$PY" - "$ICON_SRC" "$ICONSET" <<'PYICON'
+import sys
+from PIL import Image, ImageDraw
+src_path, iconset = sys.argv[1], sys.argv[2]
+im = Image.open(src_path).convert("RGB")
+w, h = im.size
+s = min(w, h)                                  # center square crop
+im = im.crop(((w-s)//2, (h-s)//2, (w-s)//2+s, (h-s)//2+s))
+SIZE, INSET, R = 1024, 100, 185                # macOS-ish safe area + squircle
+content = SIZE - 2*INSET
+im = im.resize((content, content), Image.LANCZOS)
+mask = Image.new("L", (content, content), 0)
+ImageDraw.Draw(mask).rounded_rectangle([0, 0, content-1, content-1], radius=R, fill=255)
+canvas = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+canvas.paste(im, (INSET, INSET), mask)
+for px in (16, 32, 128, 256, 512):
+    canvas.resize((px, px), Image.LANCZOS).save(f"{iconset}/icon_{px}x{px}.png")
+    canvas.resize((px*2, px*2), Image.LANCZOS).save(f"{iconset}/icon_{px}x{px}@2x.png")
+PYICON
+  iconutil -c icns "$ICONSET" -o "$ICNS" >/dev/null 2>&1 || true
+  rm -rf "$(dirname "$ICONSET")"
 fi
+# Fallback (or if PIL route produced nothing): plain square icns.
+[ -f "$ICNS" ] || { [ -n "$ICON_SRC" ] && sips -s format icns "$ICON_SRC" --out "$ICNS" >/dev/null 2>&1 || true; }
 
 # Nudge Finder/LaunchServices to pick up the new bundle + icon.
 touch "$APP"
