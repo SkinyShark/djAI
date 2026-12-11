@@ -1209,6 +1209,12 @@ def build_gui():
     # Extra safety for libusb discovery (used if USB_PY falls back to the
     # framework python): point the dynamic loader at the usual libusb locations.
     _dyld = [p for p in ("/opt/homebrew/lib", "/usr/local/lib") if os.path.isdir(p)]
+    # Frozen bundle: the libusb dylib sits at the top of _MEIPASS -- let the
+    # dynamic loader (and pyusb's find_library) see it for the --run-py subprocess.
+    if getattr(sys, "frozen", False):
+        _mei = getattr(sys, "_MEIPASS", "")
+        if _mei and os.path.isdir(_mei):
+            _dyld.insert(0, _mei)
     # Prefer binaries we ship (adb, ffmpeg, ffplay, git, toolya) and our libusb,
     # so a bundled / turnkey install works even when the user has none of them on
     # PATH. Looks in the frozen app bundle (PyInstaller _MEIPASS/bin) and in the

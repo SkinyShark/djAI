@@ -1,0 +1,77 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for the djAI turnkey app (macOS, arm64).
+
+Builds a self-contained djAI.app: its own Python + tkinter + PIL + pyusb/libusb
++ certifi, plus the PC-side scripts (tools/) and the GUI assets. The on-goggles
+code (installer.py, sdr/) is NOT bundled -- the app downloads it from main at
+install time (STAGE_FROM_MAIN). Helper binaries (adb/ffmpeg/toolya) are
+downloaded + SHA-256-verified on first use (installer/deps.py).
+
+Build:  pyinstaller --clean --noconfirm installer/djai.spec
+"""
+import os
+from pathlib import Path
+
+SPEC_DIR = Path(SPECPATH).resolve()          # installer/
+REPO = SPEC_DIR.parent
+
+
+def collect(src_rel, dest_prefix):
+    """(file, dest-dir) tuples for every file under REPO/src_rel, skipping
+    binaries/caches we don't want in the app."""
+    out, base = [], REPO / src_rel
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs
+                   if d not in ("__pycache__", "bin", ".git")]
+        for f in files:
+            if f.endswith((".pyc", ".pyo")) or f == ".DS_Store":
+                continue
+            full = Path(root) / f
+            rel = full.relative_to(base)
+            dest = str((Path(dest_prefix) / rel).parent)
+            out.append((str(full), dest))
+    return out
+
+
+datas = collect("tools", "tools") + collect("installer/assets", "installer/assets")
+
+# libusb backend dylib (resolve the Homebrew symlink to the real file).
+_libusb = os.path.realpath("/opt/homebrew/lib/libusb-1.0.0.dylib")
+binaries = [(_libusb, ".")] if os.path.exists(_libusb) else []
+
+a = Analysis(
+    ["djai_app.py"],
+    pathex=[str(SPEC_DIR)],          # find djai_installer, deps
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=[
+        "usb.backend.libusb1", "usb.backend.libusb0", "usb.backend.openusb",
+        "PIL._tkinter_finder", "PIL.Image", "PIL.ImageTk", "certifi",
+    ],
+    hookspath=[], runtime_hooks=[], excludes=["numpy", "pytest"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz, a.scripts, [], exclude_binaries=True,
+    name="djAI", console=False, target_arch="arm64",
+    codesign_identity=None, entitlements_file=None,
+)
+coll = COLLECT(exe, a.binaries, a.datas, name="djAI")
+
+app = BUNDLE(
+    coll,
+    name="djAI.app",
+    icon=str(REPO / "installer" / "assets" / "djai.icns"),
+    bundle_identifier="net.skinyshark.djai",
+    info_plist={
+        "CFBundleName": "djAI",
+        "CFBundleDisplayName": "djAI",
+        "CFBundleShortVersionString": "0.1.0",
+        "NSHighResolutionCapable": True,
+        "LSMinimumSystemVersion": "11.0",
+        # The app asks for Screen Recording at runtime (screen cast to goggles).
+        "NSCameraUsageDescription": "djAI mirrors your screen to the goggles.",
+    },
+)
