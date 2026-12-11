@@ -370,25 +370,29 @@ ENSURE_READY = (
 # checkout of that ref. {PY} is substituted to the libusb python at runtime.
 def STAGE_FROM_MAIN(run_cmd):
     return (
-        'set -e; STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; '
+        'set -e; STAGE="$(mktemp -d)/djai"; mkdir -p "$STAGE"; OK=0; '
         # Developer / source checkout: use git (fast, offline-capable, any ref).
         'if git rev-parse --git-dir >/dev/null 2>&1; then '
         'REF="${DJAI_REF:-origin/main}"; '
         'echo "[i] getting the goggles code ($REF) from the repo..."; '
         'git fetch origin >/dev/null 2>&1 || echo "[i] fetch skipped - using cached $REF"; '
-        'git rev-parse --verify "$REF^{commit}" >/dev/null 2>&1 || '
-        '{ echo "[djai-stage-failed] ref $REF not found in the repo"; exit 9; }; '
-        'git archive "$REF" | tar -x -C "$STAGE" || '
-        '{ echo "[djai-stage-failed] could not export $REF"; exit 9; }; '
-        'echo "[i] using $REF @ $(git rev-parse --short "$REF")"; '
+        'if git rev-parse --verify "$REF^{commit}" >/dev/null 2>&1 && '
+        'git archive "$REF" | tar -x -C "$STAGE"; then '
+        'echo "[i] using $REF @ $(git rev-parse --short "$REF")"; OK=1; fi; '
         # Bundled / turnkey app (no git repo): download the branch tarball.
         'else BR="${DJAI_BRANCH:-main}"; '
-        'echo "[i] downloading the goggles code ($BR) from GitHub..."; '
+        'echo "[i] downloading the latest goggles code ($BR) from GitHub..."; '
         'curl -fsSL "https://codeload.github.com/SkinyShark/djAI/tar.gz/refs/heads/$BR" '
-        '| tar -xz -C "$STAGE" --strip-components=1 || '
-        '{ echo "[djai-stage-failed] could not download the goggles code"; exit 9; }; '
+        '| tar -xz -C "$STAGE" --strip-components=1 && OK=1; '
         'fi; '
-        'cd "$STAGE"; ' + run_cmd
+        # Use the fetched copy; else fall back to the code shipped in the app
+        # (DJAI_REPO) so install still works offline / if GitHub is unreachable.
+        'if [ "$OK" = 1 ]; then cd "$STAGE"; '
+        'elif [ -n "$DJAI_REPO" ] && [ -f "$DJAI_REPO/installer/installer.py" ]; then '
+        'echo "[i] GitHub unreachable - using the goggles code bundled in the app."; '
+        'cd "$DJAI_REPO"; '
+        'else echo "[djai-stage-failed] could not get the goggles code (and none bundled)"; '
+        'exit 9; fi; ' + run_cmd
     )
 
 
@@ -1204,6 +1208,9 @@ def build_gui():
         return shutil.which("toolya") or ""
     toolya_path = resolve_toolya()
     run_env = dict(os.environ)
+    # The goggles code shipped inside the app (bundle) / repo (dev): STAGE_FROM_MAIN
+    # falls back to it when GitHub can't be reached.
+    run_env["DJAI_REPO"] = str(REPO)
     if toolya_path:
         run_env["ODJI_TOOLYA"] = toolya_path
     # Extra safety for libusb discovery (used if USB_PY falls back to the

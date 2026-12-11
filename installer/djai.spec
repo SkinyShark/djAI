@@ -34,6 +34,12 @@ def collect(src_rel, dest_prefix):
 
 
 datas = collect("tools", "tools") + collect("installer/assets", "installer/assets")
+# On-goggles code: auto_connect runs installer.py + sdr/ from the app directly,
+# and STAGE_FROM_MAIN falls back to these when GitHub is unreachable. duml is
+# already under tools/. installer.py reaches tools/duml via REPO/tools.
+datas += [(str(REPO / "installer" / "installer.py"), "installer")]
+datas += collect("installer/payload", "installer/payload")
+datas += collect("sdr", "sdr")
 
 # libusb backend dylib (resolve the Homebrew symlink to the real file).
 _libusb = os.path.realpath("/opt/homebrew/lib/libusb-1.0.0.dylib")
