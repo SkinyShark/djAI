@@ -17,6 +17,10 @@
  *       * Long-press BACK (>1.2 s): open/close ODJI Analog Source menu (analog-on)
  *       * Short-press BACK while watching live Analog video: cancel out & revert
  *         to stock DJI O4 digital RF ("set-mode digital" -> revert popup)
+ *       * Short-press BACK while a recording is playing: stop & reopen the gallery
+ *   - 5D controls while a recording is playing (SV_PLAYING present):
+ *       * OK (Center): pause / resume. (Switching clips is done from the gallery,
+ *         not from inside a playing video.)
  *
  * License: MIT. Original code for OpenDJI.
  */
@@ -63,6 +67,8 @@
 #define SV_SHM_PATH     "/tmp/odji-sdr-shm.bin"
 #define SV_POPUP_PATH   "/tmp/odji-rf-popup.txt"
 #define SV_ANALOG_ON    SV_DIR "/analog-on"
+#define SV_PLAYING      SV_DIR "/playing"       /* daemon: a recorded clip is playing */
+#define SV_OPEN_GALLERY SV_DIR "/open-gallery"  /* analog-menu: open on the recordings gallery */
 #define SV_ANALOG_CMD   SV_DIR "/analog.cmd"
 #define SV_DISABLE_FLAG SV_DIR "/sdr-view-off"
 #define SV_LOG_PATH     SV_DIR "/sdr-view.log"
@@ -326,7 +332,7 @@ void sv_draw_popup(uint32_t *dst_fb, int dst_w, int dst_h, const sv_popup_t *pop
     sv_fill_rect(dst_fb, dst_w, dst_h, x + 1, y + 48, w - 2, 1, 0xff1f3b52u);
 
     /* Header title & right badge */
-    sv_draw_text(dst_fb, dst_w, dst_h, x + 28, y + 17, "AnalG3N ANALOG SOURCE", 2, accent, x + w - 220);
+    sv_draw_text(dst_fb, dst_w, dst_h, x + 28, y + 17, "djAI ANALOG SOURCE", 2, accent, x + w - 220);
     int badge_w = (int)strlen(badge) * 12;
     sv_draw_text(dst_fb, dst_w, dst_h, x + w - 28 - badge_w, y + 17, badge, 2, 0xff8ec5e8u, x + w - 12);
 
@@ -535,6 +541,12 @@ static void (*g_set_sdr_pre_push)(void (*)(void)) = NULL;
 static void (*g_notify_analog_present)(uint64_t, int, int, int) = NULL;
 static uint32_t *(*g_get_active_surf)(void) = NULL;
 static uint32_t *g_last_blit_surf = NULL;
+/* Per-surface dirty accumulation for the direct (flying) blit path: each DMA-BUF
+ * remembers which source rows it still owes so we paint only the changed band
+ * instead of the whole frame on every compositor flip. See sv_sync_direct_cb. */
+static uint32_t *g_surf_done[SV_MAX_SURF];   /* exact surface ptr last brought current (NULL = needs full) */
+static int g_surf_acc_y0[SV_MAX_SURF];
+static int g_surf_acc_y1[SV_MAX_SURF];
 static unsigned long (*g_menu_ver)(void) = NULL;
 static int (*g_menu_composite)(uint32_t *fb, int stride) = NULL;
 static int (*g_menu_composite_rect)(uint32_t *fb, int stride, int *rx, int *ry, int *rw, int *rh) = NULL;
@@ -553,7 +565,8 @@ static volatile int g_fb_direct_live = 0;  /* 1 = live video active in menu-clos
 static volatile int g_popup_front = 0;
 static volatile int g_popup_ready = 0;
 static volatile unsigned long g_stock_push_gen = 0;
-static const sv_shm_buf_t *g_shm = NULL;
+static const sv_shm_buf_t *g_shm = NULL;   /* mapped and unmapped by the worker thread only */
+static int g_shm_readers;                  /* compositor thread is inside its SHM blit */
 static long g_shm_last_stat_ms = 0;
 
 static void sv_log(const char *fmt, ...);
@@ -801,6 +814,10 @@ static void sv_copy_par_slice(int y0, int y1, void *arg)
 static void sv_sync_copy_cb(void *arg)
 {
     sv_copy_ctx_t *c = (sv_copy_ctx_t *)arg;
+    /* This path (menu / full composite) writes the surfaces outside the direct
+     * path's dirty bookkeeping, so force each surface a clean full repaint the
+     * next time the flying direct path touches it. */
+    for (int i = 0; i < SV_MAX_SURF; i++) g_surf_done[i] = NULL;
     uint32_t *act = sv_get_verified_active_surf();
     uint32_t *one[1];
     int y0 = c->y0, y1 = c->y1;
@@ -847,27 +864,59 @@ typedef struct {
     long blit_end_us;
 } sv_direct_ctx_t;
 
+/* The compositor flips between g_nsurf DMA-BUFs every present, so the "active"
+ * surface alternates A/B/A/B. Repainting the full 1920x1080 frame on every flip
+ * wastes ~4-7 ms of uncached DMA-BUF writes on the critical path. Instead each
+ * surface remembers the source rows it still owes (g_surf_acc_[y0,y1)); on blit
+ * we paint only (owed U current band) and mark the current band owed on every
+ * OTHER surface. Over-approximated to one contiguous range: always a superset of
+ * what changed -> never stale, never out of bounds. */
 static void sv_sync_direct_cb(void *arg)
 {
     sv_direct_ctx_t *c = (sv_direct_ctx_t *)arg;
     uint32_t *act = sv_get_verified_active_surf();
     if (act) {
-        int dy0 = c->dirty_y0, dy1 = c->dirty_y1;
-        int ey0 = c->extra_y0, ey1 = c->extra_y1;
-        if (act != g_last_blit_surf) {
-            /* Surface switched (or first frame): repaint full frame cleanly once */
-            dy0 = 0;
-            dy1 = (int)SV_CANVAS_H;
-            ey0 = ey1 = 0;
-            if (c->pillar_cleared) *c->pillar_cleared = 0;
-            g_last_blit_surf = act;
+        /* Current source-dirty band (merge the wrapped tail band, if any). */
+        int cd0 = c->dirty_y0, cd1 = c->dirty_y1;
+        if (c->extra_y1 > c->extra_y0) {
+            if (c->extra_y0 < cd0) cd0 = c->extra_y0;
+            if (c->extra_y1 > cd1) cd1 = c->extra_y1;
         }
+        if (cd1 <= cd0 || cd0 < 0 || cd1 > (int)SV_CANVAS_H) { cd0 = 0; cd1 = (int)SV_CANVAS_H; }
+
+        int idx = -1;
+        for (int i = 0; i < g_nsurf; i++) { if (g_surfs[i] == act) { idx = i; break; } }
+
+        int bl0, bl1;
+        if (idx < 0 || g_surf_done[idx] != act) {
+            /* First paint into this surface (or the compositor handed us a fresh
+             * buffer at this slot): one clean full repaint. */
+            bl0 = 0; bl1 = (int)SV_CANVAS_H;
+        } else {
+            bl0 = cd0; bl1 = cd1;
+            if (g_surf_acc_y1[idx] > g_surf_acc_y0[idx]) {
+                if (g_surf_acc_y0[idx] < bl0) bl0 = g_surf_acc_y0[idx];
+                if (g_surf_acc_y1[idx] > bl1) bl1 = g_surf_acc_y1[idx];
+            }
+        }
+        if (c->pillar_cleared && bl0 == 0 && bl1 == (int)SV_CANVAS_H) *c->pillar_cleared = 0;
+
         uint32_t *one[1] = { act };
         c->used_single = 1;
-        if (ey1 > ey0) {
-            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, c->pillar_cleared);
+        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, bl0, bl1, c->shm_flags, c->pillar_cleared);
+
+        /* This surface is now current; every other surface owes the current band. */
+        if (idx >= 0) {
+            g_surf_done[idx] = act;
+            g_surf_acc_y0[idx] = 0; g_surf_acc_y1[idx] = 0;
+            for (int j = 0; j < g_nsurf; j++) {
+                if (j == idx) continue;
+                if (g_surf_acc_y1[j] <= g_surf_acc_y0[j]) { g_surf_acc_y0[j] = cd0; g_surf_acc_y1[j] = cd1; }
+                else { if (cd0 < g_surf_acc_y0[j]) g_surf_acc_y0[j] = cd0;
+                       if (cd1 > g_surf_acc_y1[j]) g_surf_acc_y1[j] = cd1; }
+            }
         }
-        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, c->pillar_cleared);
+        g_last_blit_surf = act;
     } else {
         c->used_single = 0;
         g_last_blit_surf = NULL;
@@ -921,13 +970,24 @@ static void sv_pre_push(void)
     }
 
     /* Case 2: Live Analog video in menu-closed fast path -> direct L1-row SHM full blit */
-    if (direct_live && g_shm && g_shm->magic == SV_SHM_MAGIC &&
-        (g_shm->mode == 1u || g_shm->mode == 2u)) {
-        int dummy = 0;
-        uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, g_shm->flags, &dummy);
-        if (act) g_last_blit_surf = act;
-        return;
+    if (direct_live) {
+        /* This runs on the compositor thread while the worker may unmap the SHM (the daemon
+         * drops it when Analog mode ends). Announce the read first, then take the pointer:
+         * sv_unmap_shm() clears the pointer and waits for readers before it unmaps. */
+        int blitted = 0;
+        __atomic_add_fetch(&g_shm_readers, 1, __ATOMIC_SEQ_CST);
+        const sv_shm_buf_t *shm = __atomic_load_n(&g_shm, __ATOMIC_SEQ_CST);
+        if (shm && shm->magic == SV_SHM_MAGIC && (shm->mode == 1u || shm->mode == 2u)) {
+            int dummy = 0;
+            uint32_t idx = __atomic_load_n(&shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
+            sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, shm->pixels[idx], 0, (int)SV_CANVAS_H, shm->flags, &dummy);
+            blitted = 1;
+        }
+        __atomic_sub_fetch(&g_shm_readers, 1, __ATOMIC_SEQ_CST);
+        if (blitted) {
+            if (act) g_last_blit_surf = act;
+            return;
+        }
     }
 
     /* Case 3: Modal RF setup / revert status popup */
@@ -970,10 +1030,13 @@ static struct {
 
 static void sv_unmap_shm(void)
 {
-    if (g_shm) {
-        munmap((void *)g_shm, sizeof(sv_shm_buf_t));
-        g_shm = NULL;
-    }
+    const sv_shm_buf_t *old = g_shm;
+    if (!old) return;
+    __atomic_store_n(&g_shm, (const sv_shm_buf_t *)NULL, __ATOMIC_SEQ_CST);
+    /* sv_pre_push() may still be blitting from the mapping on the compositor thread. */
+    for (int w = 0; w < 200 && __atomic_load_n(&g_shm_readers, __ATOMIC_SEQ_CST); w++) usleep(1000);
+    if (__atomic_load_n(&g_shm_readers, __ATOMIC_SEQ_CST) == 0)
+        munmap((void *)old, sizeof(sv_shm_buf_t));
 }
 
 static long sv_now_ms(void);
@@ -999,7 +1062,7 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
             if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sv_shm_buf_t)) {
                 void *m = mmap(NULL, sizeof(sv_shm_buf_t), PROT_READ, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
-                    g_shm = (const sv_shm_buf_t *)m;
+                    __atomic_store_n(&g_shm, (const sv_shm_buf_t *)m, __ATOMIC_SEQ_CST);
                     g_shm_last_stat_ms = now;
                     sv_log("mapped zero-copy SHM %s (%zu B)", SV_SHM_PATH, sizeof(sv_shm_buf_t));
                 }
@@ -1268,19 +1331,36 @@ static void sv_poll_buttons(int *fds, int nfds,
             /* Short-press 5D Center (KEY_ENTER = 28) while watching unobstructed live
              * Analog video immediately opens the Analog Quick HUD (zero delay!). */
             if (ev.code == 28u && ev.value == 1) {
-                int cooled_down = (menu_closed_ms == 0L) || ((now - menu_closed_ms) >= 350L);
-                if (video_active && !popup_active && !menu_open && cooled_down &&
-                    !sv_file_exists(SV_ANALOG_ON)) {
-                    int fd = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-                    if (fd >= 0) close(fd);
-                    sv_log("5D OK press in live analog view -> opened analog-on");
+                if (sv_file_exists(SV_PLAYING)) {
+                    /* During clip playback the 5D Center toggles pause / resume. */
+                    sv_append_cmd("play-pause");
+                    sv_log("5D OK during clip playback -> play-pause");
+                } else {
+                    int cooled_down = (menu_closed_ms == 0L) || ((now - menu_closed_ms) >= 350L);
+                    if (video_active && !popup_active && !menu_open && cooled_down &&
+                        !sv_file_exists(SV_ANALOG_ON)) {
+                        int fd = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                        if (fd >= 0) close(fd);
+                        sv_log("5D OK press in live analog view -> opened analog-on");
+                    }
+                }
+            }
+            /* LEFT (106) / RIGHT (105) on the 5D stick while a clip plays: seek -/+ 5 s. */
+            if ((ev.code == 105u || ev.code == 106u) && ev.value == 1) {
+                if (sv_file_exists(SV_PLAYING)) {
+                    sv_append_cmd(ev.code == 105u ? "play-seek-rel 5" : "play-seek-rel -5");
+                    sv_log("5D %s during clip playback -> seek", ev.code == 105u ? "RIGHT" : "LEFT");
                 }
             }
             /* Verified on Goggles 3 hardware: physical 5D stick UP emits Linux code 108 */
             if (ev.code == 108u) {
                 if (ev.value == 1) {
-                    *up_down_ms = now;
-                    *up_trig = 0;
+                    /* While a clip is playing, UP does nothing: switching clips is a
+                     * gallery action, not something you do from inside a video. */
+                    if (!sv_file_exists(SV_PLAYING)) {
+                        *up_down_ms = now;
+                        *up_trig = 0;
+                    }
                 } else if (ev.value == 0) {
                     *up_down_ms = 0;
                     *up_trig = 0;
@@ -1302,8 +1382,20 @@ static void sv_poll_buttons(int *fds, int nfds,
                     if (!*back_trig && !*back_in_menu && cooled_down &&
                         held > 20L && held < 800L &&
                         video_active && !popup_active && !menu_open && !sv_file_exists(SV_ANALOG_ON)) {
-                        sv_append_cmd("set-mode digital");
-                        sv_log("short-press BACK in live analog view -> set-mode digital (revert RF)");
+                        if (sv_file_exists(SV_PLAYING)) {
+                            /* A recording is playing: stop it and reopen the analog menu on its
+                             * recordings gallery instead of leaving Analog mode. */
+                            int gf = open(SV_OPEN_GALLERY, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                            if (gf >= 0) close(gf);
+                            sv_append_cmd("play-stop");
+                            unlink(SV_PLAYING);
+                            gf = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                            if (gf >= 0) close(gf);
+                            sv_log("short-press BACK during clip playback -> stop, back to the recordings gallery");
+                        } else {
+                            sv_append_cmd("set-mode digital");
+                            sv_log("short-press BACK in live analog view -> set-mode digital (revert RF)");
+                        }
                     }
                     *back_down_ms = 0;
                     *back_trig = 0;

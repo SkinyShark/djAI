@@ -625,8 +625,8 @@ static void dvr_build_avi_header(dvr_u8 hdr[DVR_AVI_HDR_SIZE],
     /* 212..227: JUNK (8 bytes payload -> aligns movi cleanly) */
     dvr_fourcc(hdr + 212, 'J','U','N','K');
     dvr_le32(hdr + 216, 8u);
-    dvr_fourcc(hdr + 220, 'A','n','a','l');
-    dvr_fourcc(hdr + 224, 'G','3','N',' ');
+    dvr_fourcc(hdr + 220, 'd','j','A','I');
+    dvr_fourcc(hdr + 224, ' ',' ',' ',' ');
 
     /* 228..239: LIST <movi_list_size> movi */
     dvr_fourcc(hdr + 228, 'L','I','S','T');

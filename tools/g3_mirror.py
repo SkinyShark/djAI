@@ -45,6 +45,7 @@ import os
 import platform
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1294,6 +1295,16 @@ def main() -> int:
                     help="Auto-stop recording after N seconds (headless mode)")
     ap.add_argument("--selftest", action="store_true", help="Run offline end-to-end selftest")
     args = ap.parse_args()
+
+    # The djAI GUI stops the mirror with SIGTERM (Stop button). Turn that into a
+    # KeyboardInterrupt so the run loop's `finally` runs ctrl.shutdown() and the
+    # goggles' proximity auto-sleep is restored -- same clean exit as Q.
+    def _on_term(signum, frame):
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+    except (ValueError, OSError):
+        pass
 
     args.fps = max(1, min(60, args.fps))
     args.quality = max(30, min(95, args.quality))

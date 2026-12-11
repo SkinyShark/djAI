@@ -36,3 +36,13 @@ bootarea_goggles_*
 !installer/payload/**
 installer/backups/*
 !installer/backups/.gitkeep
+
+# Bundled/downloaded binaries (adb, ffmpeg, ffplay, libusb, toolya).
+# Not committed: fetched at build/install time or hosted as release assets.
+# toolya is AGPL-3.0 (grom-labs) + locally modified; its source must be
+# published before any binary is distributed.
+tools/bin/
+
+# PyInstaller build output
+build-out/
+*.dmg

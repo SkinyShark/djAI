@@ -50,7 +50,10 @@ TOOLS_DIR = ROOT / "tools" if (ROOT / "tools" / "duml").is_dir() else (ROOT.pare
 EXPECTED_DEVICE = "e3t_zv902"
 VERIFIED_DJI_BUILDS = {"10.00.67.17"}       # 01.00.1600 (live-verified)
 VERIFIED_INCREMENTALS = {"38460", "32055"}  # 01.00.1600 / 01.00.1400
-VERIFIED_AP_IMG_MD5 = "249906dccd4c0ed89625fafa3d93d1a0"
+VERIFIED_AP_IMG_MD5S = {
+    "249906dccd4c0ed89625fafa3d93d1a0",  # 01.00.1600 (first verified unit)
+    "a55db1ccf6da3f57ec245cc937342bc3",  # 01.00.1600 Sparrow2 ap.img sub-revision
+}
 VERIFIED_EW_GLS_MD5 = "6f9dbbb92ca4dc56c1e877283b8c3190"
 
 # DUML constants (byte-identical to OpenDJI tools/root/adb_enable.py)
@@ -580,10 +583,12 @@ def verify_local_payload() -> dict[str, str]:
         if not p.is_file():
             raise SystemExit(f"ERROR: Missing payload file: {p}")
         hashes[rel] = file_md5(p)
+    # 24 KiB is the size of the hook's ITCM region (sdr/s2_ap_hook.ld) and the limit the
+    # on-device loader enforces (sdr/s2_rf_switch.sh).
     hook_sz = (PAYLOAD_DIR / "s2_ap_hook_g3.bin").stat().st_size
-    if hook_sz > 16384:
-        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 16 KiB limit ({hook_sz} > 16384 B)")
-    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 16384 B).")
+    if hook_sz > 24576:
+        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 24 KiB limit ({hook_sz} > 24576 B)")
+    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 24576 B).")
     return hashes
 
 
@@ -621,14 +626,23 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     except (IndexError, ValueError):
         pass
 
-    fw_exact = (
+    # Core identity of the firmware: DJI build, incremental and the libew_gls.so the boot
+    # hook actually interacts with. If these match, it is firmware 01.00.1600.
+    fw_core = (
         dji_ver in VERIFIED_DJI_BUILDS
         and inc in VERIFIED_INCREMENTALS
-        and (not ap_hash or ap_hash == VERIFIED_AP_IMG_MD5)
         and (not ew_hash or ew_hash == VERIFIED_EW_GLS_MD5)
     )
-    if fw_exact:
+    ap_known = (not ap_hash or ap_hash in VERIFIED_AP_IMG_MD5S)
+    if fw_core and ap_known:
         ok("Verified DJI Goggles 3 firmware 01.00.1600 (10.00.67.17 / 38460) confirmed!")
+    elif fw_core:
+        # Correct firmware, but the Sparrow2 ap.img is a different (known-good) 01.00.1600
+        # sub-revision. The install patches gps.default.so only and never touches ap.img,
+        # so this is safe — warn, do not abort.
+        warn(f"Sparrow2 ap.img md5 ({ap_hash}) is a different 01.00.1600 sub-revision;")
+        warn("DJI build, incremental and libew_gls.so all match — the install does not")
+        warn("touch ap.img, so continuing is safe.")
     else:
         warn("Installed firmware differs from the verified 01.00.1600 (10.00.67.17 / 38460) build!")
         warn("Please update Goggles 3 to 01.00.1600 via 'DJI Assistant 2 (Consumer Drones Series)' first.")

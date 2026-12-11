@@ -73,7 +73,7 @@
 #define AM_BG_DIR       AM_DIR "/bg"
 #define AM_THEME_DIR    AM_DIR "/themes"
 #define AM_DEFAULT_THEME "dji-dark"
-#define AM_DEFAULT_BG   "analg3n_topo.jpg"
+#define AM_DEFAULT_BG   "djai_sharkskin.jpg"
 #define AM_VERSION      "9.1"
 
 /* Cascade geometry on 1920x1080 OLED */
@@ -202,6 +202,10 @@ typedef struct {
     int pick_orig_theme;  /* saved theme_idx for BACK undo during live theme preview */
 
     int channel_panel;    /* 1 = full 11x8 Channel Grid overlay */
+    int clip_panel;       /* 1 = recordings gallery overlay (thumbnail grid) */
+    int clip_sel;         /* gallery cursor: index into g_play_clips[] */
+    int clip_menu;        /* 1 = per-clip dropdown (Open/Delete/Cancel) open over the gallery */
+    int clip_menu_sel;    /* dropdown cursor: 0=Open 1=Delete 2=Cancel */
     int stats;            /* 1 = Live Telemetry & Pipeline Stats overlay */
     int chan_band, chan_ch;
 
@@ -248,6 +252,37 @@ static char g_theme_names[16][64] = { "dji-dark" };
 static uint32_t g_theme_swatches[16] = { 0xFF00D1C1u };
 
 static int  g_bg_count = 1;
+/* Clip playback: AnalG3N_*.avi numbers on the SD card, read from playlist.txt. */
+static int  g_play_clips[256];
+static int  g_play_clip_n = 0;
+static int  g_play_sel_idx = 0;
+#ifndef ODJI_ANALOG_TEST
+static void am_append_cmd(const char *fmt, ...);
+static void am_refresh_clips(void);
+#else
+/* Host tests have no daemon: the clip list is whatever the test put into g_play_clips[]. */
+static void am_refresh_clips(void) {}
+#endif
+
+/* Recordings gallery: one 240x135 RGB565 preview per clip, written by the SDR daemon to
+ * AM_DIR/thumbs/NNNN.thm (file layout: sdr/dvr_thumb.h). Only the visible page is cached. */
+#define AM_THM_W        240
+#define AM_THM_H        135
+#define AM_THM_HDR      16
+#define AM_CLIP_COLS    4
+#define AM_CLIP_ROWS    3
+#define AM_CLIP_PAGE    (AM_CLIP_COLS * AM_CLIP_ROWS)
+#define AM_FLAG_GALLERY AM_DIR "/open-gallery"  /* sdr-view asks for the gallery on the next menu open */
+typedef struct {
+    int      clip;      /* clip number, 0 = slot unused */
+    int      ok;        /* pixels loaded */
+    unsigned dur_ms;    /* 0 = unknown */
+    uint16_t px[AM_THM_W * AM_THM_H];
+} am_thumb_t;
+static am_thumb_t g_thumbs[AM_CLIP_PAGE];
+static int        g_thumbs_missing;   /* visible clips whose preview is not on disk yet */
+static long       g_last_thumb_poll;
+static const char *g_thumb_dir = AM_DIR "/thumbs";   /* host tests point this elsewhere */
 static char g_bg_names[AM_MAX_BGS][64] = { "stock" };
 
 /* Hardware capability flag: 1 ONLY on DJI Goggles 3 (e3t_zv902, 100 Hz OLED);
@@ -993,7 +1028,7 @@ static int am_scan_found(const am_status_t *st, int band, int ch)
 
 enum {
     /* Analog FPV */
-    R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
+    R_MODE = 0, R_DVR_REC, R_PLAY_CLIP, R_PLAY_STOP, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
     R_ANTENNA, R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID,
     /* Audio & Beeps */
     R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET,
@@ -1033,13 +1068,14 @@ static const char *const AM_CAT_NAMES[AM_CAT_COUNT] = {
 };
 
 static const int AM_CAT_ANALOG_G3[20] = {
-    R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
-    R_ANTENNA, R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1
+    R_MODE, R_DVR_REC, R_PLAY_CLIP, R_PLAY_STOP, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE,
+    R_ASPECT, R_OLED_HZ, R_ANTENNA, R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH,
+    R_CH_GRID, -1
 };
 
 static const int AM_CAT_ROWS[AM_CAT_COUNT][20] = {
-    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_ANTENNA,
-      R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
+    { R_MODE, R_DVR_REC, R_PLAY_CLIP, R_PLAY_STOP, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE,
+      R_ASPECT, R_ANTENNA, R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
     { R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET, -1 },
     { R_THEME, R_NIGHT_STOCK, R_MENU_SIDE, R_HOME_BG, R_IDLE_BG, R_BRIGHT, -1 },
     { R_HIDE_CAL, R_CAL_CRIT_INFO, R_CAL_STAT_INFO, R_STARTUP, -1 },
@@ -1068,6 +1104,8 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     switch (id) {
     case R_MODE:          return (am_row_meta_t){ s->mode ? "EXIT TO DJI O4" : "START ANALOG FPV", AM_RK_ACTION, s->mode ? 1 : 0 };
     case R_DVR_REC:       return (am_row_meta_t){ "ANALOG DVR", AM_RK_ACTION, (st && st->recording) ? 1 : 0 };
+    case R_PLAY_CLIP:     return (am_row_meta_t){ "PLAY RECORDING", AM_RK_ACTION, 0 };
+    case R_PLAY_STOP:     return (am_row_meta_t){ "STOP PLAYBACK", AM_RK_ACTION, 0 };
     case R_BAND:          return (am_row_meta_t){ "BAND", AM_RK_CHOICE, 0 };
     case R_CHANNEL:       return (am_row_meta_t){ "CHANNEL", AM_RK_CHOICE, 0 };
     case R_VIDEO_MODE:    return (am_row_meta_t){ "VIDEO MODE", AM_RK_CHOICE, 0 };
@@ -1085,7 +1123,7 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
 
     case R_DJI_BEEPS:     return (am_row_meta_t){ "DJI MENU BEEPS", AM_RK_TOGGLE, 0 };
     case R_DJI_WARNS:     return (am_row_meta_t){ "DJI WARNING TONES", AM_RK_TOGGLE, 0 };
-    case R_ODJI_BEEPS:    return (am_row_meta_t){ "AnalG3N MENU BEEPS", AM_RK_TOGGLE, 0 };
+    case R_ODJI_BEEPS:    return (am_row_meta_t){ "djAI MENU BEEPS", AM_RK_TOGGLE, 0 };
     case R_VOL_SLIDER:    return (am_row_meta_t){ "BUZZER VOLUME", AM_RK_SLIDER, 0 };
     case R_SOUND_PACK:    return (am_row_meta_t){ "MENU SOUND PACK", AM_RK_CHOICE, 0 };
     case R_SILENT_PRESET: return (am_row_meta_t){ "SILENT FLIGHT PRESET", AM_RK_ACTION, 0 };
@@ -1187,6 +1225,8 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     switch (id) {
     case R_MODE:          snprintf(buf, n, "%s", s->mode ? "REVERT" : "LAUNCH"); return;
     case R_DVR_REC:       snprintf(buf, n, "%s", (st && st->recording) ? "STOP REC" : "RECORD"); return;
+    case R_PLAY_CLIP:     snprintf(buf, n, "BROWSE SD"); return;
+    case R_PLAY_STOP:     snprintf(buf, n, "TO LIVE"); return;
     case R_BAND:          snprintf(buf, n, "%s (%s)", AM_BANDS[s->band], AM_BAND_FULL[s->band]); return;
     case R_CHANNEL:       snprintf(buf, n, "CH %d (%dM)", s->channel + 1, s->freq_mhz); return;
     case R_VIDEO_MODE:    snprintf(buf, n, "%s", vmode[am_clampi(s->video_mode, 0, 2)]); return;
@@ -1252,7 +1292,7 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_STATS:         snprintf(buf, n, "SHOW"); return;
     case R_DIAG:          snprintf(buf, n, "CAPTURE"); return;
     case R_SD_SAFE_INFO:  snprintf(buf, n, "NEVER TOUCHED"); return;
-    case R_ABOUT:         snprintf(buf, n, "AnalG3N v" AM_VERSION); return;
+    case R_ABOUT:         snprintf(buf, n, "djAI v" AM_VERSION); return;
     }
     snprintf(buf, n, "-");
 }
@@ -1518,7 +1558,7 @@ static am_rect_t am_effective_cascade_rect(const am_settings_t *s,
                                            const am_ui_t *ui, int theme_count)
 {
     am_rect_t r;
-    if (ui->channel_panel || ui->stats) {
+    if (ui->channel_panel || ui->stats || ui->clip_panel) {
         r = am_grid_rect(s);
     } else {
         r = am_rail_rect(s);
@@ -1574,6 +1614,143 @@ static void am_draw_glass_box(uint32_t *fb, int stride, am_rect_t r,
     am_blend_rect(fb, stride, r.x + 12, r.y + 1, r.w - 24, 1, rim_hi, 84);
     if (hdr_h > 0)
         am_blend_rect(fb, stride, r.x + 16, r.y + hdr_h + 2, r.w - 32, 1, t->line, 190);
+}
+
+static int am_thumb_load(am_thumb_t *th, int clip)
+{
+    char p[256];
+    unsigned char h[AM_THM_HDR];
+    snprintf(p, sizeof p, "%s/%04d.thm", g_thumb_dir, clip);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    int ok = fread(h, 1, sizeof h, f) == sizeof h &&
+             h[0] == 'T' && h[1] == 'H' && h[2] == 'M' && h[3] == '1' &&
+             (h[4] | (h[5] << 8)) == AM_THM_W && (h[6] | (h[7] << 8)) == AM_THM_H &&
+             fread(th->px, sizeof th->px[0], AM_THM_W * AM_THM_H, f) == (size_t)(AM_THM_W * AM_THM_H);
+    fclose(f);
+    if (!ok) return 0;
+    th->dur_ms = (unsigned)h[12] | ((unsigned)h[13] << 8) | ((unsigned)h[14] << 16) | ((unsigned)h[15] << 24);
+    th->ok = 1;
+    return 1;
+}
+
+/* Bring the preview cache in line with the page that holds clip index `sel`.
+ * Returns how many previews this call loaded. */
+static int am_thumbs_sync(int sel)
+{
+    int n = g_play_clip_n;
+    int first = (am_clampi(sel, 0, n > 0 ? n - 1 : 0) / AM_CLIP_PAGE) * AM_CLIP_PAGE;
+    int loaded = 0, missing = 0;
+    for (int i = 0; i < AM_CLIP_PAGE; i++) {
+        int clip = (first + i < n) ? g_play_clips[first + i] : 0;
+        am_thumb_t *th = &g_thumbs[i];
+        if (th->clip != clip) { th->clip = clip; th->ok = 0; th->dur_ms = 0; }
+        if (clip && !th->ok) {
+            if (am_thumb_load(th, clip)) loaded++;
+            else missing++;
+        }
+    }
+    g_thumbs_missing = missing;
+    return loaded;
+}
+
+/* Open the recordings gallery (g_play_clips[] must be fresh and not empty). */
+static void am_open_clip_gallery(am_ui_t *ui)
+{
+    for (int i = 0; i < AM_CLIP_PAGE; i++) g_thumbs[i].clip = 0;   /* reload from disk */
+    ui->clip_sel = am_clampi(g_play_sel_idx, 0, g_play_clip_n > 0 ? g_play_clip_n - 1 : 0);
+    ui->clip_panel = 1;
+    ui->clip_menu = 0;             /* always open the gallery without a stale dropdown */
+    am_thumbs_sync(ui->clip_sel);
+}
+
+static void am_draw_clip_gallery(uint32_t *fb, int stride, const am_theme_t *t,
+                                 const am_settings_t *s, const am_ui_t *ui)
+{
+    am_rect_t r = am_grid_rect(s);
+    int alpha = am_clampi(t->bg_alpha + s->brightness, 150, 250);
+    am_draw_glass_box(fb, stride, r, t, alpha, t->border, 58);
+
+    am_text(fb, stride, r.x + 24, r.y + 22, "RECORDINGS", 2, t->text);
+    const char *hint = "ARROWS MOVE   OK OPTIONS   BACK RETURN";
+    am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
+
+    int n = g_play_clip_n;
+    int sel = am_clampi(ui->clip_sel, 0, n > 0 ? n - 1 : 0);
+    int first = (sel / AM_CLIP_PAGE) * AM_CLIP_PAGE;
+    const int gap = 24, pitch_y = AM_THM_H + 38;
+    int x0 = r.x + (r.w - (AM_CLIP_COLS * AM_THM_W + (AM_CLIP_COLS - 1) * gap)) / 2;
+    int y0 = r.y + 78;
+    for (int i = 0; i < AM_CLIP_PAGE && first + i < n; i++) {
+        int clip = g_play_clips[first + i];
+        int cx = x0 + (i % AM_CLIP_COLS) * (AM_THM_W + gap);
+        int cy = y0 + (i / AM_CLIP_COLS) * pitch_y;
+        const am_thumb_t *th = &g_thumbs[i];
+        int have = th->ok && th->clip == clip;
+        int is_sel = (first + i == sel);
+        if (have) {
+            for (int y = 0; y < AM_THM_H; y++) {
+                if (cy + y < 0 || cy + y >= AM_FRAME_H) continue;
+                uint32_t *d = fb + (long)(cy + y) * stride + cx;
+                const uint16_t *sp = th->px + y * AM_THM_W;
+                for (int x = 0; x < AM_THM_W; x++) {
+                    if (cx + x < 0 || cx + x >= AM_FRAME_W) continue;
+                    uint32_t v = sp[x];
+                    uint32_t r5 = v >> 11, g6 = (v >> 5) & 63u, b5 = v & 31u;
+                    d[x] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) |
+                           (((g6 << 2) | (g6 >> 4)) << 8) | ((b5 << 3) | (b5 >> 2));
+                }
+            }
+        } else {
+            const char *ph = "NO PREVIEW";
+            am_round_blend_rect(fb, stride, cx, cy, AM_THM_W, AM_THM_H, 5, t->line, 96);
+            am_text(fb, stride, cx + (AM_THM_W - am_text_w(ph, 1)) / 2, cy + AM_THM_H / 2 - 4,
+                    ph, 1, t->quiet);
+        }
+        if (is_sel)
+            am_round_frame_rect(fb, stride, cx - 5, cy - 5, AM_THM_W + 10, AM_THM_H + 10, 6, 3, t->accent);
+        else
+            am_round_frame_rect(fb, stride, cx - 1, cy - 1, AM_THM_W + 2, AM_THM_H + 2, 2, 1, t->line);
+        char lab[24], dur[16];
+        snprintf(lab, sizeof lab, "CLIP %04d", clip);
+        if (have && th->dur_ms) {
+            unsigned sec = (th->dur_ms + 500u) / 1000u;
+            snprintf(dur, sizeof dur, "%u:%02u", sec / 60u, sec % 60u);
+        } else {
+            snprintf(dur, sizeof dur, "--:--");
+        }
+        am_text(fb, stride, cx, cy + AM_THM_H + 10, lab, 2, is_sel ? t->text : t->data);
+        am_text(fb, stride, cx + AM_THM_W - am_text_w(dur, 2), cy + AM_THM_H + 10, dur, 2,
+                is_sel ? t->accent : t->quiet);
+    }
+    am_blend_rect(fb, stride, r.x + 20, r.y + r.h - 56, r.w - 40, 1, t->line, 180);
+    int pages = (n + AM_CLIP_PAGE - 1) / AM_CLIP_PAGE;
+    char foot[96];
+    snprintf(foot, sizeof foot, "CLIP %04d    %d OF %d    PAGE %d/%d",
+             n > 0 ? g_play_clips[sel] : 0, n > 0 ? sel + 1 : 0, n,
+             sel / AM_CLIP_PAGE + 1, pages > 0 ? pages : 1);
+    am_text(fb, stride, r.x + 26, r.y + r.h - 36, foot, 2, t->data);
+
+    if (ui->clip_menu) {
+        int bw = 280, bh2 = 172;
+        int bx = r.x + (r.w - bw) / 2;
+        int by2 = r.y + (r.h - bh2) / 2;
+        am_rect_t mb = { .x = bx, .y = by2, .w = bw, .h = bh2 };
+        am_draw_glass_box(fb, stride, mb, t, am_clampi(t->bg_alpha + 50, 190, 255), t->accent, 64);
+        char ttl[24];
+        snprintf(ttl, sizeof ttl, "CLIP %04d", n > 0 ? g_play_clips[sel] : 0);
+        am_text(fb, stride, bx + 22, by2 + 20, ttl, 2, t->text);
+        static const char *opt[3] = { "OPEN", "DELETE", "CANCEL" };
+        for (int o = 0; o < 3; o++) {
+            int oy = by2 + 56 + o * 34;
+            int on = (o == ui->clip_menu_sel);
+            if (on) am_round_blend_rect(fb, stride, bx + 14, oy - 6, bw - 28, 30, 6, t->accent, 96);
+            am_text(fb, stride, bx + 30, oy, opt[o], 2,
+                    on ? t->text : (o == 1 ? t->data : t->quiet));
+        }
+        const char *mh = "UP/DOWN   OK SELECT   BACK CANCEL";
+        am_text(fb, stride, bx + (bw - am_text_w(mh, 1)) / 2, by2 + bh2 - 22, mh, 1, t->quiet);
+    }
 }
 
 static void am_draw_channel_grid(uint32_t *fb, int stride, const am_theme_t *t,
@@ -1632,7 +1809,7 @@ static void am_draw_stats_card(uint32_t *fb, int stride, const am_theme_t *t,
     int alpha = am_clampi(t->bg_alpha + s->brightness, 150, 250);
     am_draw_glass_box(fb, stride, r, t, alpha, t->border, 58);
 
-    am_text(fb, stride, r.x + 24, r.y + 22, "AnalG3N LIVE TELEMETRY", 2, t->text);
+    am_text(fb, stride, r.x + 24, r.y + 22, "djAI LIVE TELEMETRY", 2, t->text);
     const char *hint = "BACK RETURN";
     am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
 
@@ -1701,7 +1878,7 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
     am_draw_glass_box(fb, stride, rail, t, rail_alpha,
                       rail_focused ? t->border : t->line, 58);
 
-    am_text(fb, stride, rail.x + 22, rail.y + 21, "AnalG3N", 2, t->text);
+    am_text(fb, stride, rail.x + 22, rail.y + 21, "djAI", 2, t->text);
     {
         const char *ver = "v" AM_VERSION;
         int vw = am_text_w(ver, 1) + 20;
@@ -1949,6 +2126,10 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
                     const am_ui_t *ui, const am_image_t *bg, long now_ms)
 {
     (void)bg; (void)now_ms;
+    if (ui->clip_panel) {
+        am_draw_clip_gallery(fb, stride, t, s, ui);
+        return;
+    }
     if (ui->channel_panel) {
         am_draw_channel_grid(fb, stride, t, s, st, ui);
         return;
@@ -2124,6 +2305,11 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             ui->stats = 0;
             return AM_RES_NONE;
         }
+        if (ui->clip_panel) {
+            if (ui->clip_menu) { ui->clip_menu = 0; return AM_RES_NONE; }
+            ui->clip_panel = 0;
+            return AM_RES_NONE;
+        }
         if (ui->channel_panel) {
             ui->channel_panel = 0;
             return AM_RES_NONE;
@@ -2145,6 +2331,60 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             return AM_RES_NONE;
         }
         return AM_RES_CLOSE;
+    }
+
+    /* ---- Recordings gallery overlay (4x3 thumbnails per page) ---- */
+    if (ui->clip_panel) {
+        int n = g_play_clip_n;
+        if (n <= 0) { ui->clip_panel = 0; ui->clip_menu = 0; return AM_RES_NONE; }
+        int sel = am_clampi(ui->clip_sel, 0, n - 1);
+        if (ui->clip_menu) {
+            /* Per-clip dropdown: 0=Open 1=Delete 2=Cancel. OK on Open = "second click plays". */
+            if (key == 108)      { ui->clip_menu_sel = (ui->clip_menu_sel + 2) % 3; ui->tick_kind = 1; }
+            else if (key == 103) { ui->clip_menu_sel = (ui->clip_menu_sel + 1) % 3; ui->tick_kind = 1; }
+            else if (key == 28) {
+                if (ui->clip_menu_sel == 0) {            /* Open / Play */
+                    g_play_sel_idx = sel; ui->clip_sel = sel;
+                    ui->clip_panel = 0; ui->clip_menu = 0; ui->tick_kind = 2;
+                    snprintf(ui->action, sizeof ui->action, "play %d", g_play_clips[sel]);
+                    am_toast(ui, "PLAYING RECORDING...");
+                    return AM_RES_APPLY_CLOSE;
+                } else if (ui->clip_menu_sel == 1) {     /* Delete */
+                    snprintf(ui->action, sizeof ui->action, "play-del %d", g_play_clips[sel]);
+                    for (int k = sel; k < n - 1; k++) g_play_clips[k] = g_play_clips[k + 1];
+                    g_play_clip_n = n - 1;
+                    ui->clip_menu = 0; ui->tick_kind = 2;
+                    am_toast(ui, "RECORDING DELETED");
+                    if (g_play_clip_n <= 0) { ui->clip_panel = 0; g_play_sel_idx = 0; ui->clip_sel = 0; }
+                    else {
+                        if (sel >= g_play_clip_n) sel = g_play_clip_n - 1;
+                        ui->clip_sel = sel; g_play_sel_idx = sel; am_thumbs_sync(sel);
+                    }
+                    return AM_RES_APPLY;                 /* send play-del, keep gallery open */
+                } else {                                 /* Cancel */
+                    ui->clip_menu = 0; ui->tick_kind = 3;
+                }
+            }
+            ui->clip_sel = sel;
+            return AM_RES_NONE;
+        }
+        if (key == 106)      { sel = (sel + n - 1) % n; ui->tick_kind = 1; }
+        else if (key == 105) { sel = (sel + 1) % n;     ui->tick_kind = 1; }
+        else if (key == 108) { if (sel >= AM_CLIP_COLS) sel -= AM_CLIP_COLS; ui->tick_kind = 1; }
+        else if (key == 103) {
+            if (sel + AM_CLIP_COLS < n) sel += AM_CLIP_COLS;
+            else if (sel / AM_CLIP_COLS < (n - 1) / AM_CLIP_COLS) sel = n - 1; /* short last row */
+            ui->tick_kind = 1;
+        } else if (key == 28) {
+            g_play_sel_idx = sel;
+            ui->clip_sel = sel;
+            ui->clip_menu = 1; ui->clip_menu_sel = 0;    /* OK opens the per-clip dropdown */
+            ui->tick_kind = 2;
+            return AM_RES_NONE;
+        }
+        ui->clip_sel = sel;
+        am_thumbs_sync(sel);
+        return AM_RES_NONE;
     }
 
     /* ---- 2D 11x8 Channel Grid overlay ---- */
@@ -2264,7 +2504,7 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
                 case R_ODJI_BEEPS:
                     s->odji_menu_beeps ^= 1;
                     ui->dirty = 1; ui->qol_dirty = 1;
-                    am_toast(ui, s->odji_menu_beeps ? "AnalG3N BEEPS: ON" : "AnalG3N BEEPS: MUTED");
+                    am_toast(ui, s->odji_menu_beeps ? "djAI BEEPS: ON" : "djAI BEEPS: MUTED");
                     return AM_RES_APPLY;
                 case R_NIGHT_STOCK:
                     s->night_stock_ui ^= 1;
@@ -2307,6 +2547,15 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
                 snprintf(ui->action, sizeof ui->action, "record-toggle");
                 am_toast(ui, st->recording ? "DVR STOPPED (SAVED AVI)" : "DVR RECORDING TO SD...");
                 return AM_RES_APPLY;
+            case R_PLAY_CLIP:
+                am_refresh_clips();
+                if (g_play_clip_n <= 0) { am_toast(ui, "NO RECORDINGS ON SD"); return AM_RES_NONE; }
+                am_open_clip_gallery(ui);
+                return AM_RES_NONE;
+            case R_PLAY_STOP:
+                snprintf(ui->action, sizeof ui->action, "play-stop");
+                am_toast(ui, "PLAYBACK STOPPED");
+                return AM_RES_APPLY_CLOSE;
             case R_SEARCH:
                 ui->scan_running = 1;
                 ui->scan_start = now_ms;
@@ -2675,6 +2924,34 @@ static void am_append_cmd(const char *fmt, ...)
     va_end(ap);
     fputc('\n', f);
     fclose(f);
+}
+
+/* Ask the daemon for a fresh clip list and wait for it (it replaces playlist.txt in one
+ * step). The old list is removed first, so a clip recorded a moment ago is not missed. */
+static void am_refresh_clips(void)
+{
+    int nn = 0;
+    unlink(AM_DIR "/playlist.txt");
+    am_append_cmd("play-list");
+    for (int tries = 0; tries < 200; tries++) {
+        FILE *f = fopen(AM_DIR "/playlist.txt", "r");
+        if (f) {
+            int v;
+            while (nn < 256 && fscanf(f, "%d", &v) == 1) g_play_clips[nn++] = v;
+            fclose(f);
+            break;
+        }
+        usleep(5000);
+    }
+    /* Newest first: higher AnalG3N_NNNN numbers are more recent, so sort
+     * descending -> the latest recordings sit at the top of the gallery. */
+    for (int a = 0; a < nn - 1; a++)
+        for (int b = a + 1; b < nn; b++)
+            if (g_play_clips[b] > g_play_clips[a]) {
+                int t = g_play_clips[a]; g_play_clips[a] = g_play_clips[b]; g_play_clips[b] = t;
+            }
+    g_play_clip_n = nn;
+    if (g_play_sel_idx >= g_play_clip_n) g_play_sel_idx = g_play_clip_n > 0 ? g_play_clip_n - 1 : 0;
 }
 
 static void am_apply_actions(void)
@@ -3153,8 +3430,18 @@ static void *am_worker(void *arg)
             g_ui.cat = AM_CAT_ANALOG;
             g_ui.depth = live_analog ? AM_DEPTH_SUB : AM_DEPTH_RAIL;
             g_ui.channel_panel = 0;
+            g_ui.clip_panel = 0;
             g_ui.stats = 0;
             g_ui.toast[0] = 0;
+            if (access(AM_FLAG_GALLERY, F_OK) == 0) {
+                /* sdr-view: BACK while a clip was playing -> straight back into the gallery */
+                unlink(AM_FLAG_GALLERY);
+                am_refresh_clips();
+                if (g_play_clip_n > 0) {
+                    g_ui.depth = AM_DEPTH_SUB;
+                    am_open_clip_gallery(&g_ui);
+                }
+            }
             g_menu_rev++;
             g_on = 1;
             pthread_mutex_unlock(&g_state_mtx);
@@ -3213,6 +3500,12 @@ static void *am_worker(void *arg)
             pthread_mutex_lock(&g_state_mtx);
             g_ui.scan_running = 0;
             g_menu_rev++;
+            pthread_mutex_unlock(&g_state_mtx);
+        }
+        if (on && g_ui.clip_panel && g_thumbs_missing > 0 && ms - g_last_thumb_poll > 300) {
+            g_last_thumb_poll = ms;
+            pthread_mutex_lock(&g_state_mtx);
+            if (am_thumbs_sync(g_ui.clip_sel) > 0) g_menu_rev++;
             pthread_mutex_unlock(&g_state_mtx);
         }
         am_paint(on, was_on);

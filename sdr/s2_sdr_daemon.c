@@ -33,6 +33,8 @@ typedef unsigned long      size_t;
 
 #include "fm_cvbs_demod.h"
 #include "dvr_mjpeg.h"
+#include "dvr_mjdec.h"
+#include "dvr_thumb.h"
 
 /* ---- Linux aarch64 syscall numbers ---- */
 #define SYS_mkdirat       34
@@ -179,6 +181,7 @@ struct __attribute__((packed)) odji_rsp {
 #define PATH_ANALOG_ST   ODJI_DIR "/analog.status"
 #define PATH_ANALOG_TMP  ODJI_DIR "/analog.status.tmp"
 #define PATH_MENU_CMD    ODJI_DIR "/menu.cmd"
+#define PATH_PLAYING     ODJI_DIR "/playing"   /* a clip is playing: sdr-view BACK returns to the gallery */
 #define PATH_SCAN_TXT    ODJI_DIR "/scan-results.txt"
 #define PATH_ANALOG_CONF ODJI_DIR "/analog.conf"
 #define PATH_RF_SWITCH   ODJI_DIR "/s2_rf_switch.sh"
@@ -864,6 +867,8 @@ static struct {
 
 static struct sdr_shm_buf *g_shm = NULL;
 static u32 g_shm_slot = 0u;
+static volatile int g_play_want;        /* clip playback active */
+static volatile int g_play_busy;        /* the playback thread holds a shm buffer */
 
 static int shm_ensure_mapped(void)
 {
@@ -896,6 +901,11 @@ static int shm_ensure_mapped(void)
 
 static void shm_close_digital(void)
 {
+    /* Clip playback draws into this mapping from its own thread. Stop it and wait until it
+     * has left the buffer, or its next pixel store hits an unmapped page (SIGSEGV). */
+    __atomic_store_n(&g_play_want, 0, __ATOMIC_SEQ_CST);
+    sys_unlink(PATH_PLAYING);
+    for (int w = 0; w < 250 && __atomic_load_n(&g_play_busy, __ATOMIC_SEQ_CST); w++) sleep_ms(2);
     if (g_shm) {
         g_shm->mode = 0u;
         g_shm->dirty_y0 = 0u;
@@ -929,10 +939,14 @@ static u32 *shm_acquire_draw_buf(u32 *out_slot)
     return g_canvas.pixels;
 }
 
+static volatile int g_play_committing;  /* the playback thread is inside a commit */
+static volatile u64 g_play_last_commit_us; /* when playback last published a frame */
 static void shm_commit_draw_buf_band(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
                                      u32 ant_sel, u32 hsync_score, u32 seq,
                                      u32 dirty_y0, u32 dirty_y1, u32 flags)
 {
+    if (!g_play_committing && __atomic_load_n(&g_play_want, __ATOMIC_ACQUIRE) &&
+        (now_us() - g_play_last_commit_us) < 400000ull) return;
     if (g_shm) {
         g_shm->magic       = SDR_SHM_MAGIC;
         g_shm->w           = CANVAS_W;
@@ -1050,6 +1064,69 @@ static void px_text_buf(u32 *dst, u32 x, u32 y, const char *s, u32 col)
     }
 }
 
+/* Playback position & state globals (used by the transport bar and the play worker). */
+static volatile int g_play_paused;
+static volatile s32 g_play_seek_f = -1;
+static volatile u32 g_play_nframes;
+static volatile u32 g_play_uspf = 33333u;
+static volatile u32 g_play_num  = 1u;
+static volatile u32 g_play_cur_f;        /* current frame index, for the timeline + relative seek */
+
+/* M:SS formatter for the transport bar's time readout. Returns the end pointer. */
+static char *fmt_mmss(char *p, u32 sec)
+{
+    u32 m = sec / 60u, s = sec % 60u;
+    if (m >= 10u) *p++ = (char)('0' + (m / 10u) % 10u);
+    *p++ = (char)('0' + m % 10u);
+    *p++ = ':';
+    *p++ = (char)('0' + (s / 10u) % 10u);
+    *p++ = (char)('0' + s % 10u);
+    return p;
+}
+
+/* On-screen player transport drawn onto a decoded playback frame (640x360 ARGB8888):
+ * a timeline/progress bar with play|pause + stop icons and an elapsed/total readout.
+ * OK = play/pause, LEFT/RIGHT = seek -/+ 5 s, BACK = stop & back to the gallery. */
+static void play_draw_transport(u32 *buf)
+{
+    const u32 col_bar   = 0xff0a1119u;   /* control bar background */
+    const u32 col_track = 0xff203842u;   /* timeline track         */
+    const u32 col_fill  = 0xff53b9cfu;   /* elapsed fill (cyan)    */
+    const u32 col_knob  = 0xffd8f0f4u;   /* playhead knob          */
+    const u32 col_ico   = 0xffe6f4f6u;   /* play/pause/stop icons  */
+    const u32 col_txt   = 0xffbfe0e6u;   /* time readout           */
+    const u32 y0 = CANVAS_H - 40u, bh = 40u;
+    px_fill_buf(buf, 0u, y0, CANVAS_W, bh, col_bar);
+
+    const u32 icy = y0 + 12u;            /* icon block: 16 px tall */
+    if (g_play_paused) {                 /* play triangle (points right) */
+        for (u32 r = 0u; r < 16u; r++) {
+            u32 dd = (r < 8u) ? r : (15u - r);
+            px_fill_buf(buf, 22u, icy + r, (dd * 14u) / 8u + 1u, 1u, col_ico);
+        }
+    } else {                             /* pause: two vertical bars */
+        px_fill_buf(buf, 22u, icy, 5u, 16u, col_ico);
+        px_fill_buf(buf, 31u, icy, 5u, 16u, col_ico);
+    }
+    px_fill_buf(buf, 50u, icy + 1u, 14u, 14u, col_ico);   /* stop square */
+
+    const u32 tx = 84u, ty = y0 + 18u, th = 4u;
+    const u32 tw = CANVAS_W - tx - 120u;                  /* room for the time readout */
+    px_fill_buf(buf, tx, ty, tw, th, col_track);
+    u32 den = g_play_nframes ? g_play_nframes : 1u;
+    u32 num = g_play_cur_f > den ? den : g_play_cur_f;
+    u32 fw  = (u32)(((u64)tw * num) / den);
+    px_fill_buf(buf, tx, ty, fw, th, col_fill);
+    px_fill_buf(buf, tx + (fw > 3u ? fw - 3u : 0u), ty - 3u, 6u, th + 6u, col_knob);
+
+    u32 uspf = g_play_uspf ? g_play_uspf : 33333u;
+    u32 cs = (u32)(((u64)g_play_cur_f * uspf) / 1000000u);
+    u32 ts = (u32)(((u64)den * uspf) / 1000000u);
+    char tb[20];
+    char *bp = fmt_mmss(tb, cs); *bp++ = '/'; bp = fmt_mmss(bp, ts); *bp = 0;
+    px_text_buf(buf, CANVAS_W - 108u, y0 + 14u, tb, col_txt);
+}
+
 static void px_fill(u32 x, u32 y, u32 w, u32 h, u32 col)
 {
     px_fill_buf(g_canvas.pixels, x, y, w, h, col);
@@ -1084,6 +1161,13 @@ static const char *ant_chain_name(u32 idx)
 static u32 g_live_fps = 0u;
 static u64 g_fps_win_us = 0ULL;
 static u32 g_fps_win_cnt = 0u;
+/* ---- Latency instrumentation: freshest-sample arrival (wake_ts) -> field publish.
+ * Measures OUR software pipeline (USB-in/demod/TBC/blit), NOT camera/VTX or the DJI
+ * panel. g_cap_wake_us is stamped at the window grab (loop ~3388); the per-field delta
+ * is accumulated over a 1 s window and published to analog status as lat_ms_avg/max. */
+static volatile u64 g_cap_wake_us = 0ULL;
+static u32 g_lat_ms_sum = 0u, g_lat_ms_n = 0u, g_lat_ms_max = 0u;
+static volatile u32 g_lat_ms_avg_pub = 0u, g_lat_ms_max_pub = 0u;
 static u32 g_auto_ant_idx = 3u; /* Start on RX1 (0x02), probe all 4 chains on lock */
 static s32 g_finetune_nf = 0;
 
@@ -1309,6 +1393,15 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
 
     u64 tnow = now_us();
     if (is_last) {
+        /* per-field software latency: freshest sample in hand -> publish */
+        u64 cw = g_cap_wake_us;
+        if (cw && tnow > cw) {
+            u32 ms = (u32)((tnow - cw) / 1000ULL);
+            if (ms < 2000u) {          /* ignore absurd outliers (startup / relock) */
+                g_lat_ms_sum += ms; g_lat_ms_n++;
+                if (ms > g_lat_ms_max) g_lat_ms_max = ms;
+            }
+        }
         if (g_fps_win_us == 0ULL) {
             g_fps_win_us = tnow;
             g_fps_win_cnt = 1u;
@@ -1317,6 +1410,9 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
             u64 dt = tnow - g_fps_win_us;
             if (dt >= 1000000ULL) {
                 g_live_fps = (u32)((g_fps_win_cnt * 1000000ULL + (dt >> 1)) / dt);
+                g_lat_ms_avg_pub = g_lat_ms_n ? (g_lat_ms_sum / g_lat_ms_n) : 0u;
+                g_lat_ms_max_pub = g_lat_ms_max;
+                g_lat_ms_sum = 0u; g_lat_ms_n = 0u; g_lat_ms_max = 0u;
                 g_fps_win_us = tnow;
                 g_fps_win_cnt = 0u;
             }
@@ -1636,6 +1732,9 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "\n");
     p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
+    p = buf_str(p, "live_fps=");  p = buf_u64(p, g_live_fps);          p = buf_str(p, "\n");
+    p = buf_str(p, "lat_ms_avg="); p = buf_u64(p, g_lat_ms_avg_pub);   p = buf_str(p, "\n");
+    p = buf_str(p, "lat_ms_max="); p = buf_u64(p, g_lat_ms_max_pub);   p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "recording="); p = buf_u64(p, (u64)(__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "die=");       p = buf_str(p, g_rf_hooked ? "Sparrow2-Analog-RX\n" : "Stock-O4-Digital\n");
@@ -2403,6 +2502,7 @@ static volatile u64   g_bb_wr             = 0ULL;
 static volatile u64   g_bb_epoch_start_wr = 0ULL;
 static volatile u64   g_bb_wake_target    = ~0ULL;
 static volatile u64   g_bb_wake_ts_us     = 0ULL;
+static volatile u64   g_bb_last_write_us  = 0ULL; /* unconditional: time of the most recent ring write (latency cap ref) */
 static volatile u32   g_bb_wake_seq       = 0u;
 static volatile u32   g_bb_epoch          = 0u;
 static volatile u32   g_bb_pk_iq          = 0u;
@@ -2590,6 +2690,7 @@ static void bb_ring_push(const u8 *src, u32 n)
         if (hpb[h] > hpa[h]) bb_ring_fill(wr + hpa[h], hpb[h] - hpa[h], (u8)(g_fill_byte & 0xffu));
     u64 nwr = wr + (u64)n;
     __atomic_store_n(&g_bb_wr, nwr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bb_last_write_us, now_us(), __ATOMIC_RELAXED); /* latency cap ref */
     u64 tgt = __atomic_load_n(&g_bb_wake_target, __ATOMIC_RELAXED);
     if (nwr >= tgt) {
         __atomic_store_n(&g_bb_wake_ts_us, now_us(), __ATOMIC_RELAXED);
@@ -3309,6 +3410,14 @@ static void demod_worker_main(void)
             }
 
             u64 wake_ts = __atomic_load_n(&g_bb_wake_ts_us, __ATOMIC_RELAXED);
+            {   /* latency cap: write-time of the freshest shown sample (win_end).
+                 * g_bb_last_write_us is the live-edge (g_bb_wr) write time; subtract the
+                 * small edge->win_end gap (samples @ 15.36 MSPS) to land on win_end. */
+                u64 lw  = __atomic_load_n(&g_bb_last_write_us, __ATOMIC_RELAXED);
+                u64 wrn = __atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED);
+                u64 lag_us = (wrn > win_end) ? ((wrn - win_end) * 1000ULL / 15360ULL) : 0ULL;
+                g_cap_wake_us = (lw > lag_us) ? (lw - lag_us) : lw;
+            }
             u64 t_dec0 = now_us();
             /* Pre-wake the parfor helpers: they slept while this thread waited for the strip's samples
              * and now spin (g_par_spin_us) through the serial head of the strip, so the render parfor
@@ -3784,8 +3893,8 @@ static u64 fs_free_bytes(const char *path)
  * logs) is a last resort with a large reserve, so a recording can never fill it. */
 #define DVR_MB(x) ((u64)(x) * 1048576ULL)
 static const struct { const char *base, *dcim, *dir; u64 reserve; } DVR_ROOTS[3] = {
-    { "/mnt/media_rw/sdcard0", "/mnt/media_rw/sdcard0/DCIM", "/mnt/media_rw/sdcard0/DCIM/AnalG3N", DVR_MB(256) },
-    { "/sdcard",               "/sdcard/DCIM",               "/sdcard/DCIM/AnalG3N",               DVR_MB(256) },
+    { "/mnt/media_rw/sdcard0", "/mnt/media_rw/sdcard0/DCIM", "/mnt/media_rw/sdcard0/DCIM/djAI", DVR_MB(256) },
+    { "/sdcard",               "/sdcard/DCIM",               "/sdcard/DCIM/djAI",               DVR_MB(256) },
     { ODJI_DIR,                (const char *)0,               ODJI_DIR "/dvr",                       DVR_MB(200) },
 };
 static int g_dvr_root = -1;   /* DVR thread only: root of the open clip */
@@ -3800,7 +3909,7 @@ static int dvr_open_clip(char path_out[128])
         for (u32 num = 1u; num <= 9999u; num++) {
             char *p = path_out;
             p = buf_str(p, DVR_ROOTS[ri].dir);
-            p = buf_str(p, "/AnalG3N_");
+            p = buf_str(p, "/djAI_");
             *p++ = (char)('0' + ((num / 1000u) % 10u));
             *p++ = (char)('0' + ((num / 100u)  % 10u));
             *p++ = (char)('0' + ((num / 10u)   % 10u));
@@ -3871,6 +3980,20 @@ static int live_open(void)
     return fd;
 }
 
+/* DVR thread priority while it encodes (analog.cmd: set-rt-dvr N, 0 = CFS nice only).
+ * One picture costs ~9 ms of JPEG encoding on a free core, but as a CFS thread the encoder loses
+ * the CPU to the live pipeline and drops pictures (measured: 40 fps recorded of 52 fps live at
+ * nice -10, 51 fps at SCHED_FIFO 5). FIFO below the decoder threads (prio 10) keeps the live
+ * picture first; cpu0 is left to the USB stream thread (pinned there, the recorder cost live fps). */
+static volatile s32 g_rt_dvr = 5;
+static s64 dvr_thread_prio(int on)
+{
+    int param = (on && g_rt_dvr > 0) ? (int)g_rt_dvr : 0;
+    sc6(SYS_sched_setscheduler, 0u, (u64)(param > 0 ? 1 : 0), (u64)&param, 0, 0, 0);
+    set_thread_affinity(0, (on && param > 0) ? (CPU_MASK_ALL & ~1ull) : CPU_MASK_ALL);
+    return set_thread_nice(0, on ? g_nice_dvr : 0);
+}
+
 static void dvr_worker_main(void)
 {
     /* A reader that goes away must end the live output, not the daemon */
@@ -3899,7 +4022,7 @@ static void dvr_worker_main(void)
                 g_dvr_frames = 0u;
                 __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
-                log_nice("dvr thread", g_nice_dvr, set_thread_nice(0, g_nice_dvr));
+                log_nice("dvr thread", g_nice_dvr, dvr_thread_prio(1));
                 char m[180], *mp = m;
                 mp = buf_str(mp, "[dvr] recording started: ");
                 mp = buf_str(mp, clip_path); *mp++ = '\n';
@@ -3911,7 +4034,7 @@ static void dvr_worker_main(void)
             }
         } else if (!want && dfd >= 0) {
             __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            set_thread_nice(0, 0);
+            dvr_thread_prio(0);
             dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
             sys_close(dfd);
             dfd = -1;
@@ -3928,7 +4051,7 @@ static void dvr_worker_main(void)
             if (lfd >= 0) {
                 if (dfd < 0) {
                     __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                    set_thread_nice(0, g_nice_dvr);
+                    dvr_thread_prio(1);
                 }
                 __atomic_store_n(&g_live_on, 1, __ATOMIC_RELEASE);
                 err_str("[dvr] live output: reader connected\n");
@@ -3937,7 +4060,7 @@ static void dvr_worker_main(void)
             __atomic_store_n(&g_live_on, 0, __ATOMIC_RELEASE);
             sys_close(lfd);
             lfd = -1;
-            if (dfd < 0) set_thread_nice(0, 0);
+            if (dfd < 0) dvr_thread_prio(0);
         }
 
         if (dfd < 0 && lfd < 0) {
@@ -3966,7 +4089,7 @@ static void dvr_worker_main(void)
                 __atomic_store_n(&g_live_on, 0, __ATOMIC_RELEASE);
                 sys_close(lfd);
                 lfd = -1;
-                if (dfd < 0) set_thread_nice(0, 0);
+                if (dfd < 0) dvr_thread_prio(0);
                 err_str("[dvr] live output: reader gone\n");
             }
         }
@@ -3995,7 +4118,7 @@ static void dvr_worker_main(void)
                     /* Storage reserve reached: close the clip cleanly and stop recording */
                     __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-                    set_thread_nice(0, 0);
+                    dvr_thread_prio(0);
                     dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
                     sys_close(dfd);
                     dfd = -1;
@@ -4018,10 +4141,279 @@ static void dvr_worker_main(void)
     }
 }
 
+/* ================= Clip playback ===============================================
+ * Decode a recorded MJPEG-in-AVI clip from the SD card back onto the goggles
+ * display, through the same shm the live analog path publishes to. The decoder
+ * (dvr_mjdec.h) is the inverse of the DVR encoder. Driven from analog.cmd:
+ *   play [n|/path]   play-stop   play-pause   play-next   play-prev
+ *   play-seek <sec>  play-list
+ * The display shows the frame exactly as recorded (OSD is burned in). */
+static mjd_u8  g_play_jpg[DVR_JPEG_CAP];
+static u32     g_play_off[DVR_MAX_FRAMES];
+static u32     g_play_siz[DVR_MAX_FRAMES];
+static u8      g_play_stack[131072] __attribute__((aligned(16)));
+static char    g_play_path[160];
+static volatile u32 g_play_gen;
+/* g_play_paused / g_play_seek_f / g_play_nframes / g_play_uspf / g_play_num / g_play_cur_f
+ * are declared above play_draw_transport so the transport bar can read them. */
+
+static const char *play_dir(void)
+{
+    for (int i = 0; i < 3; i++) {
+        s64 d = sys_open(DVR_ROOTS[i].dir, O_RDONLY | O_DIRECTORY, 0);
+        if (d >= 0) { sys_close((int)d); return DVR_ROOTS[i].dir; }
+    }
+    return DVR_ROOTS[0].dir;
+}
+
+static void play_build_path(char out[160], u32 num)
+{
+    char *q = out;
+    const char *d = play_dir();
+    while (*d) *q++ = *d++;
+    const char *s2 = "/djAI_";
+    while (*s2) *q++ = *s2++;
+    q[0] = (char)('0' + (num / 1000u) % 10u); q[1] = (char)('0' + (num / 100u) % 10u);
+    q[2] = (char)('0' + (num / 10u) % 10u);   q[3] = (char)('0' + num % 10u);
+    q += 4;
+    const char *e = ".avi";
+    while (*e) *q++ = *e++;
+    *q = 0;
+}
+
+/* Build the frame offset/size index by walking the movi chunks. 0 on success. */
+static int play_index(const char *path, u32 *uspf_out)
+{
+    s64 fd = sys_open(path, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    mjd_u8 h[240];
+    if (sys_read((int)fd, h, 240) != 240 || h[0] != 'R' || h[1] != 'I' || h[2] != 'F' || h[3] != 'F') {
+        sys_close((int)fd); return -1;
+    }
+    u32 uspf = (u32)h[32] | ((u32)h[33] << 8) | ((u32)h[34] << 16) | ((u32)h[35] << 24);
+    if (uspf < 4000u || uspf > 200000u) uspf = 33333u;
+    *uspf_out = uspf;
+    u64 off = 240u;
+    u32 n = 0u;
+    mjd_u8 ch[8];
+    for (;;) {
+        if (sys_lseek((int)fd, (s64)off, SEEK_SET) < 0) break;
+        if (sys_read((int)fd, ch, 8) != 8) break;
+        if (!(ch[0] == '0' && ch[1] == '0' && ch[2] == 'd' && ch[3] == 'c')) break;
+        u32 sz = (u32)ch[4] | ((u32)ch[5] << 8) | ((u32)ch[6] << 16) | ((u32)ch[7] << 24);
+        if (sz == 0u || sz > DVR_JPEG_CAP) break;
+        if (n < DVR_MAX_FRAMES) { g_play_off[n] = (u32)(off + 8u); g_play_siz[n] = sz; n++; }
+        off += 8u + sz + (sz & 1u);
+    }
+    sys_close((int)fd);
+    g_play_nframes = n;
+    return n > 0u ? 0 : -1;
+}
+
+/* List the djAI_NNNN.avi clip numbers to ODJI_DIR/playlist.txt (one per line). The file
+ * is replaced in one step, and written even when empty, so the menu never reads half a list. */
+static void play_write_list(void)
+{
+    static u8 dbuf[8192];
+    static char list[256 * 5];
+    size_t len = 0;
+    s64 dfd = sys_open(play_dir(), O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) { write_file_atomic(ODJI_DIR "/playlist.tmp", ODJI_DIR "/playlist.txt", list, 0); return; }
+    for (;;) {
+        s64 n = sys_getdents64((int)dfd, dbuf, sizeof(dbuf));
+        if (n <= 0) break;
+        s64 pos = 0;
+        while (pos < n) {
+            struct linux_dirent64 *de = (struct linux_dirent64 *)(dbuf + pos);
+            pos += de->d_reclen;
+            const char *nm = de->d_name;
+            if (!(nm[0]=='d'&&nm[1]=='j'&&nm[2]=='A'&&nm[3]=='I'&&nm[4]=='_')) continue;
+            int k = 5;
+            while (k < 9 && nm[k] >= '0' && nm[k] <= '9') k++;
+            if (k != 9 || nm[9] != '.' || len + 5 > sizeof(list)) continue;
+            for (int i = 5; i < 9; i++) list[len++] = nm[i];
+            list[len++] = '\n';
+        }
+    }
+    sys_close((int)dfd);
+    write_file_atomic(ODJI_DIR "/playlist.tmp", ODJI_DIR "/playlist.txt", list, len);
+}
+
+/* ---- Clip thumbnails for the recordings gallery (file format: dvr_thumb.h) ---- */
+static volatile int g_thumb_req;               /* analog.cmd play-list: build the missing thumbnails */
+static u32 g_thumb_full[CANVAS_W * CANVAS_H];  /* playback thread only */
+static u8  g_thumb_out[THM_BYTES];
+
+/* Decode frame `want` of an open clip (or the last frame before it) into g_thumb_full. */
+static int play_thumb_decode(int fd, u32 want)
+{
+    u64 off = 240u, best_off = 0u;
+    u32 best_sz = 0u;
+    mjd_u8 ch[8];
+    for (u32 k = 0u; k <= want; k++) {
+        if (sys_lseek(fd, (s64)off, SEEK_SET) < 0) break;
+        if (sys_read(fd, ch, 8) != 8) break;
+        if (!(ch[0] == '0' && ch[1] == '0' && ch[2] == 'd' && ch[3] == 'c')) break;
+        u32 sz = (u32)ch[4] | ((u32)ch[5] << 8) | ((u32)ch[6] << 16) | ((u32)ch[7] << 24);
+        if (sz == 0u || sz > DVR_JPEG_CAP) break;
+        best_off = off + 8u; best_sz = sz;
+        off += 8u + sz + (sz & 1u);
+    }
+    if (best_sz == 0u) return -1;
+    if (sys_lseek(fd, (s64)best_off, SEEK_SET) < 0) return -1;
+    u32 got = 0u;
+    while (got < best_sz) {
+        s64 r = sys_read(fd, g_play_jpg + got, best_sz - got);
+        if (r <= 0) return -1;
+        got += (u32)r;
+    }
+    return mjd_decode(g_play_jpg, best_sz, g_thumb_full, CANVAS_W, CANVAS_H) == 0 ? 0 : -1;
+}
+
+/* Build the thumbnail of clip `num` unless an up-to-date one is already there. */
+static void play_thumb_one(u32 num)
+{
+    char cpath[160], tpath[96];
+    play_build_path(cpath, num);
+    char *p = buf_str(tpath, ODJI_DIR "/thumbs/");
+    *p++ = (char)('0' + (num / 1000u) % 10u); *p++ = (char)('0' + (num / 100u) % 10u);
+    *p++ = (char)('0' + (num / 10u) % 10u);   *p++ = (char)('0' + num % 10u);
+    p = buf_str(p, ".thm");
+    *p = 0;
+    s64 fd = sys_open(cpath, O_RDONLY, 0);
+    if (fd < 0) return;
+    s64 end = sys_lseek((int)fd, 0, SEEK_END);
+    u32 clip_bytes = end > 0 ? (u32)end : 0u;
+    mjd_u8 h[64];
+    s64 tfd = sys_open(tpath, O_RDONLY, 0);
+    if (tfd >= 0) {
+        int fresh = sys_read((int)tfd, h, THM_HDR) == THM_HDR && thm_header_matches(h, clip_bytes);
+        sys_close((int)tfd);
+        if (fresh) { sys_close((int)fd); return; }
+    }
+    u32 dur_ms = 0u;                        /* stays 0 while the clip is still being recorded */
+    if (sys_lseek((int)fd, 0, SEEK_SET) >= 0 && sys_read((int)fd, h, 64) == 64) {
+        u32 uspf = thm_rd32(h + 32), frames = thm_rd32(h + 48);
+        if (uspf >= 4000u && uspf <= 200000u) dur_ms = (u32)(((u64)frames * uspf) / 1000u);
+    }
+    /* A few frames into the clip: the very first ones are often still locking. */
+    if (play_thumb_decode((int)fd, 20u) == 0 || play_thumb_decode((int)fd, 0u) == 0) {
+        thm_pack(g_thumb_out, g_thumb_full, (int)CANVAS_W, (int)CANVAS_H, clip_bytes, dur_ms);
+        write_file_atomic(ODJI_DIR "/thumbs/tmp.thm", tpath, g_thumb_out, THM_BYTES);
+    }
+    sys_close((int)fd);
+}
+
+static void play_make_thumbs(void)
+{
+    sys_mkdir(ODJI_DIR "/thumbs", 0777);
+    s64 dfd = sys_open(play_dir(), O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) return;
+    static u8 dbuf[8192];
+    for (;;) {
+        s64 n = sys_getdents64((int)dfd, dbuf, sizeof(dbuf));
+        if (n <= 0) break;
+        s64 pos = 0;
+        while (pos < n) {
+            struct linux_dirent64 *de = (struct linux_dirent64 *)(dbuf + pos);
+            pos += de->d_reclen;
+            const char *nm = de->d_name;
+            if (!(nm[0]=='A'&&nm[1]=='n'&&nm[2]=='a'&&nm[3]=='l'&&nm[4]=='G'&&nm[5]=='3'&&nm[6]=='N'&&nm[7]=='_')) continue;
+            u32 num = 0u;
+            int k = 8;
+            while (k < 12 && nm[k] >= '0' && nm[k] <= '9') { num = num * 10u + (u32)(nm[k] - '0'); k++; }
+            if (k != 12 || nm[12] != '.') continue;
+            play_thumb_one(num);
+        }
+    }
+    sys_close((int)dfd);
+}
+
+static void play_worker_main(void)
+{
+    u32 seen_gen = 0u;
+    for (;;) {
+        while (!(g_play_want && g_play_gen != seen_gen)) {
+            /* Idle: the decoder and its buffers are free, so thumbnails are built here. */
+            if (__atomic_load_n(&g_thumb_req, __ATOMIC_SEQ_CST)) {
+                __atomic_store_n(&g_thumb_req, 0, __ATOMIC_SEQ_CST); /* cleared first: a new request is kept */
+                play_make_thumbs();
+            }
+            sleep_ms(20);
+        }
+        seen_gen = g_play_gen;
+        u32 uspf = 33333u;
+        if (play_index(g_play_path, &uspf) != 0) { g_play_want = 0; continue; }
+        g_play_uspf = uspf;
+        s64 fd = sys_open(g_play_path, O_RDONLY, 0);
+        if (fd < 0) { g_play_want = 0; continue; }
+        u32 i = 0u;
+        u64 next_us = now_us();
+        while (g_play_want && g_play_gen == seen_gen) {
+            if (g_play_seek_f >= 0) {
+                i = (u32)g_play_seek_f; g_play_seek_f = -1;
+                if (i >= g_play_nframes) i = g_play_nframes - 1u;
+                next_us = now_us();
+            }
+            if (g_play_paused) {
+                __atomic_store_n(&g_play_busy, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_play_want, __ATOMIC_SEQ_CST)) {
+                    g_play_committing = 1;
+                    shm_commit_draw_buf_band(g_shm_slot, 1u, 0u, 0, 0u, 0u,
+                                             ++g_shm_seq_counter, 0u, CANVAS_H, 0u);
+                    g_play_last_commit_us = now_us();
+                    g_play_committing = 0;
+                }
+                __atomic_store_n(&g_play_busy, 0, __ATOMIC_SEQ_CST);
+                sleep_ms(150); next_us = now_us(); continue;
+            }
+            if (i >= g_play_nframes) i = 0u;              /* loop the clip */
+            g_play_cur_f = i;                             /* timeline position for the transport bar */
+            if (sys_lseek((int)fd, (s64)g_play_off[i], SEEK_SET) >= 0) {
+                u32 sz = g_play_siz[i], got = 0u;
+                while (got < sz) {
+                    s64 r = sys_read((int)fd, g_play_jpg + got, sz - got);
+                    if (r <= 0) break;
+                    got += (u32)r;
+                }
+                if (got == sz) {
+                    /* busy first, then re-check want: shm_close_digital() clears want and
+                     * waits for busy, so the mapping cannot vanish under the decode. */
+                    __atomic_store_n(&g_play_busy, 1, __ATOMIC_SEQ_CST);
+                    if (__atomic_load_n(&g_play_want, __ATOMIC_SEQ_CST)) {
+                        u32 slot; u32 *buf = shm_acquire_draw_buf(&slot);
+                        if (mjd_decode(g_play_jpg, sz, buf, CANVAS_W, CANVAS_H) == 0) {
+                            play_draw_transport(buf);
+                            g_play_committing = 1;
+                            shm_commit_draw_buf_band(slot, 1u, 0u, 0, 0u, 0u,
+                                                     ++g_shm_seq_counter, 0u, CANVAS_H, 0u);
+                            g_play_last_commit_us = now_us();
+                            g_play_committing = 0;
+                        }
+                    }
+                    __atomic_store_n(&g_play_busy, 0, __ATOMIC_SEQ_CST);
+                }
+            }
+            i++;
+            next_us += uspf;
+            u64 tn = now_us();
+            if (next_us > tn) {
+                u64 dus = next_us - tn;
+                if (dus > 1000000ull) { dus = uspf; next_us = tn + uspf; }
+                sleep_ms((u32)(dus / 1000u));
+            } else {
+                next_us = tn;
+            }
+        }
+        sys_close((int)fd);
+    }
+}
+
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
     sys_mkdir(ODJI_DIR, 0777);
+    sys_unlink(PATH_PLAYING);   /* stale marker of an earlier run */
     load_saved_scan_results();
 
     int mode_scan_once = 0;
@@ -4186,6 +4578,7 @@ int c_main(int argc, char **argv)
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
     int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
     g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
+    spawn_worker_thread(play_worker_main, g_play_stack + sizeof(g_play_stack), CLONE_THREAD_FLAGS);
     /* The USB stream thread (this one) must answer each epoch boundary within ~1 ms: the hook's DMA ring
      * holds only 2.1 ms (20 MHz) / 4.3 ms (10 MHz) of samples. Under the goggles' normal load (~17) a
      * SCHED_OTHER thread is regularly preempted for several ms -> samples lost -> TBC loses lock.
@@ -4528,6 +4921,9 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-parspin ")) {
                             s32 v = parse_dec(line + 12);
                             g_par_spin_us = (v < 0) ? 0u : (v > 5000 ? 5000u : (u32)v);
+                        } else if (starts_with(line, "set-rt-dvr ")) {
+                            s32 v = parse_dec(line + 11);
+                            g_rt_dvr = (v < 0) ? 0 : (v > 9 ? 9 : v);   /* next recording; stays below the decoders */
                         } else if (starts_with(line, "set-nice-dvr ")) {
                             g_nice_dvr = clamp_nice(parse_dec(line + 13));   /* next recording */
                         } else if (starts_with(line, "set-nice-usb ")) {
@@ -4580,6 +4976,63 @@ int c_main(int argc, char **argv)
                             if (cur_mode == 1) __atomic_store_n(&g_dvr_want, 1, __ATOMIC_RELEASE);
                         } else if (starts_with(line, "record-stop")) {
                             __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
+                        } else if (starts_with(line, "play-stop")) {
+                            __atomic_store_n(&g_play_want, 0, __ATOMIC_RELEASE);
+                            sys_unlink(PATH_PLAYING);
+                        } else if (starts_with(line, "play-pause")) {
+                            g_play_paused = !g_play_paused;
+                        } else if (starts_with(line, "play-next") || starts_with(line, "play-prev")) {
+                            s32 nn = (s32)g_play_num + (starts_with(line, "play-next") ? 1 : -1);
+                            if (nn < 1) nn = 1;
+                            g_play_num = (u32)nn;
+                            play_build_path(g_play_path, g_play_num);
+                            g_play_paused = 0; __atomic_store_n(&g_play_want, 1, __ATOMIC_RELEASE);
+                            { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
+                            g_play_gen++;
+                        } else if (starts_with(line, "play-seek ")) {
+                            s32 sec = parse_dec(line + 10);
+                            u32 fps = (g_play_uspf ? 1000000u / g_play_uspf : 30u);
+                            g_play_seek_f = (s32)((u32)(sec < 0 ? 0 : sec) * (fps ? fps : 30u));
+                        } else if (starts_with(line, "play-seek-rel ")) {
+                            s32 ds = parse_dec(line + 14);
+                            u32 fps = (g_play_uspf ? 1000000u / g_play_uspf : 30u);
+                            if (!fps) fps = 30u;
+                            s64 tgt = (s64)g_play_cur_f + (s64)ds * (s64)fps;
+                            if (tgt < 0) tgt = 0;
+                            if (g_play_nframes && tgt >= (s64)g_play_nframes) tgt = (s64)g_play_nframes - 1;
+                            g_play_seek_f = (s32)tgt;
+                        } else if (starts_with(line, "play-del ")) {
+                            u32 dn = (u32)parse_dec(line + 9);
+                            if (dn > 0u) {
+                                __atomic_store_n(&g_play_want, 0, __ATOMIC_RELEASE);
+                                sys_unlink(PATH_PLAYING);
+                                char dp[160]; play_build_path(dp, dn); sys_unlink(dp);
+                                char tp[96]; char *tq = buf_str(tp, ODJI_DIR "/thumbs/");
+                                *tq++ = (char)('0' + (dn / 1000u) % 10u); *tq++ = (char)('0' + (dn / 100u) % 10u);
+                                *tq++ = (char)('0' + (dn / 10u) % 10u);   *tq++ = (char)('0' + dn % 10u);
+                                tq = buf_str(tq, ".thm"); *tq = 0; sys_unlink(tp);
+                                play_write_list();
+                                __atomic_store_n(&g_thumb_req, 1, __ATOMIC_SEQ_CST);
+                            }
+                        } else if (starts_with(line, "play-list")) {
+                            play_write_list();
+                            __atomic_store_n(&g_thumb_req, 1, __ATOMIC_SEQ_CST);
+                        } else if (starts_with(line, "play")) {
+                            const char *a = line + 4;
+                            while (*a == ' ') a++;
+                            if (*a >= '0' && *a <= '9') {
+                                g_play_num = (u32)parse_dec(a);
+                                play_build_path(g_play_path, g_play_num);
+                            } else if (*a == '/') {
+                                char *q = g_play_path;
+                                while (*a && *a != '\n' && *a != '\r' && (q - g_play_path) < 159) *q++ = *a++;
+                                *q = 0;
+                            } else {
+                                play_build_path(g_play_path, g_play_num);
+                            }
+                            g_play_paused = 0; __atomic_store_n(&g_play_want, 1, __ATOMIC_RELEASE);
+                            { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
+                            g_play_gen++;
                         } else if (starts_with(line, "capture")) {
                             if (fd >= 0 && s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, 0x0cu, 0xffffu,
                                        &rsp, g_iq_buf, sizeof(g_iq_buf), 5000) == 0) {

@@ -48,8 +48,7 @@ fi
 for old_bg in "$STATE_DIR/bg"/*.jpg; do
     [ -f "$old_bg" ] || continue
     case "$(basename "$old_bg")" in
-        analg3n_*) ;;
-        *_topo.jpg|*_topo_clean.jpg|*_obsidian.jpg|*_radar.jpg|*_night_grid.jpg|*_carbon.jpg|*_horizon.jpg)
+        analg3n_*|*_topo.jpg|*_topo_clean.jpg|*_obsidian.jpg|*_radar.jpg|*_night_grid.jpg|*_carbon.jpg|*_horizon.jpg)
             rm -f "$old_bg" 2>/dev/null || true
             ;;
     esac
@@ -61,22 +60,22 @@ if [ -d "$VENDOR_DIR/bg" ]; then
         cp "$bf" "$STATE_DIR/bg/$bname" 2>/dev/null || true
     done
 fi
-# Default Home Wallpaper on AnalG3N launch: branded AnalG3N Topo
+# Default Home Wallpaper on AnalG3N launch: branded djAI sharkskin
 # Seed on first launch, migrate legacy pre-wallpaper config, or heal a missing wallpaper path.
 # Explicit user selection of STOCK DJI (persisted with bg_rev=1) is always preserved.
-if [ -f "$STATE_DIR/bg/analg3n_topo.jpg" ]; then
+if [ -f "$STATE_DIR/bg/djai_sharkskin_3d.jpg" ]; then
     if [ ! -f "$STATE_DIR/bg.conf" ]; then
-        printf 'home=%s/bg/analg3n_topo.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+        printf 'home=%s/bg/djai_sharkskin_3d.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
     else
         HOME_VAL="$(grep '^home=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
         IDLE_VAL="$(grep '^idle=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
         [ -n "$IDLE_VAL" ] || IDLE_VAL="stock"
         REWRITE_BG=0
         if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
-            HOME_VAL="$STATE_DIR/bg/analg3n_topo.jpg"
+            HOME_VAL="$STATE_DIR/bg/djai_sharkskin_3d.jpg"
             REWRITE_BG=1
         elif ! grep -q '^bg_rev=1$' "$STATE_DIR/analog.conf" 2>/dev/null && [ "$HOME_VAL" = "stock" ]; then
-            HOME_VAL="$STATE_DIR/bg/analg3n_topo.jpg"
+            HOME_VAL="$STATE_DIR/bg/djai_sharkskin_3d.jpg"
             REWRITE_BG=1
         fi
         if [ "$IDLE_VAL" != "stock" ] && [ ! -f "$IDLE_VAL" ]; then
@@ -117,6 +116,19 @@ if [ -f "$STATE_DIR/DISABLED" ]; then
     log "DISABLED appeared -> staying stock"
     exit 0
 fi
+
+# One-time rebrand: move pre-rename AnalG3N recordings into the djAI DVR dir, so the
+# gallery (which now lists djAI_*.avi) still finds clips made before the rename.
+for CARD in /mnt/media_rw/sdcard0/DCIM /sdcard/DCIM; do
+    [ -d "$CARD/AnalG3N" ] || continue
+    mkdir -p "$CARD/djAI" 2>/dev/null || true
+    for f in "$CARD/AnalG3N"/AnalG3N_*.avi; do
+        [ -e "$f" ] || continue
+        nn="$(basename "$f" | sed 's/^AnalG3N_/djAI_/')"
+        mv "$f" "$CARD/djAI/$nn" 2>/dev/null || true
+    done
+    rmdir "$CARD/AnalG3N" 2>/dev/null || true
+done
 
 # 5. Start s2_sdr_daemon in STOCK DIGITAL idle mode (zero Sparrow2 touch until Analog FPV is chosen!)
 if ! pidof s2_sdr_daemon >/dev/null 2>&1; then

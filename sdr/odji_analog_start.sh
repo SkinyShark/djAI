@@ -84,7 +84,7 @@ fi
 # --- MODE: start ---
 PROD="$(adb_sh 'getprop ro.product.device' | tr -d '\r\n')"
 echo "[1/4] Detected goggles: ${PROD:-unknown}. Checking local builds..."
-for req in "$SCRIPT_DIR/s2_ap_hook_g3.bin" "$SCRIPT_DIR/s2_ap_hook.bin" "$SCRIPT_DIR/s2_usb3_ctl" "$SCRIPT_DIR/s2_sdr_daemon" "$SCRIPT_DIR/s2_rf_switch.sh"; do
+for req in "$SCRIPT_DIR/s2_ap_hook_g3.bin" "$SCRIPT_DIR/s2_ap_hook.bin" "$SCRIPT_DIR/s2_usb3_ctl" "$SCRIPT_DIR/s2_sdr_daemon" "$SCRIPT_DIR/s2_rf_switch.sh" "$SCRIPT_DIR/odji_ensure_live.sh"; do
     if [ ! -f "$req" ]; then
         echo "ERROR: Missing $req (compile SDR binaries first)" >&2
         exit 1
@@ -96,9 +96,10 @@ adb_sh "mkdir -p /data/local/tmp/odji/mods /data/local/tmp/odji/themes /data/loc
 $ADB push "$SCRIPT_DIR/s2_usb3_ctl" /data/local/tmp/s2_usb3_ctl >/dev/null
 $ADB push "$SCRIPT_DIR/s2_sdr_daemon" /data/local/tmp/s2_sdr_daemon >/dev/null
 $ADB push "$SCRIPT_DIR/s2_rf_switch.sh" /data/local/tmp/odji/s2_rf_switch.sh >/dev/null
+$ADB push "$SCRIPT_DIR/odji_ensure_live.sh" /data/local/tmp/odji/odji_ensure_live.sh >/dev/null
 $ADB push "$SCRIPT_DIR/s2_ap_hook_g3.bin" /data/local/tmp/odji/s2_ap_hook_g3.bin >/dev/null
 $ADB push "$SCRIPT_DIR/s2_ap_hook.bin" /data/local/tmp/odji/s2_ap_hook.bin >/dev/null
-adb_sh "chmod +x /data/local/tmp/s2_usb3_ctl /data/local/tmp/s2_sdr_daemon /data/local/tmp/odji/s2_rf_switch.sh"
+adb_sh "chmod +x /data/local/tmp/s2_usb3_ctl /data/local/tmp/s2_sdr_daemon /data/local/tmp/odji/s2_rf_switch.sh /data/local/tmp/odji/odji_ensure_live.sh"
 
 echo "[3/4] Deploying ODJI UI mods to /data/local/tmp/odji/ (zero /vendor writes)..."
 if [ -f "$REPO_ROOT/mods/build/libodji_loader.so" ]; then
@@ -132,25 +133,24 @@ if [ -d "$REPO_ROOT/mods/mods/analog-menu/wallpapers" ]; then
         for old_bg in "$STATE_DIR/bg"/*.jpg; do
             [ -f "$old_bg" ] || continue
             case "$(basename "$old_bg")" in
-                analg3n_*) ;;
-                *_topo.jpg|*_topo_clean.jpg|*_obsidian.jpg|*_radar.jpg|*_night_grid.jpg|*_carbon.jpg|*_horizon.jpg)
+                analg3n_*|*_topo.jpg|*_topo_clean.jpg|*_obsidian.jpg|*_radar.jpg|*_night_grid.jpg|*_carbon.jpg|*_horizon.jpg)
                     rm -f "$old_bg" 2>/dev/null || true
                     ;;
             esac
         done
-        if [ -f "$STATE_DIR/bg/analg3n_topo.jpg" ]; then
+        if [ -f "$STATE_DIR/bg/djai_sharkskin.jpg" ]; then
             if [ ! -f "$STATE_DIR/bg.conf" ]; then
-                printf "home=%s/bg/analg3n_topo.jpg\nidle=stock\n" "$STATE_DIR" > "$STATE_DIR/bg.conf"
+                printf "home=%s/bg/djai_sharkskin.jpg\nidle=stock\n" "$STATE_DIR" > "$STATE_DIR/bg.conf"
             else
                 HOME_VAL="$(grep "^home=" "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
                 IDLE_VAL="$(grep "^idle=" "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
                 [ -n "$IDLE_VAL" ] || IDLE_VAL="stock"
                 REWRITE_BG=0
                 if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
-                    HOME_VAL="$STATE_DIR/bg/analg3n_topo.jpg"
+                    HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
                     REWRITE_BG=1
                 elif ! grep -q "^bg_rev=1$" "$STATE_DIR/analog.conf" 2>/dev/null && [ "$HOME_VAL" = "stock" ]; then
-                    HOME_VAL="$STATE_DIR/bg/analg3n_topo.jpg"
+                    HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
                     REWRITE_BG=1
                 fi
                 if [ "$IDLE_VAL" != "stock" ] && [ ! -f "$IDLE_VAL" ]; then
@@ -170,6 +170,18 @@ adb_sh '
     pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true
     rm -f /data/local/tmp/odji/DISABLED /tmp/odji-rf-popup.txt
     sleep 0.2
+    # One-time rebrand: move pre-rename AnalG3N recordings into the djAI DVR dir, so the
+    # gallery (which now lists djAI_*.avi) still finds clips made before the rename.
+    for CARD in /mnt/media_rw/sdcard0/DCIM /sdcard/DCIM; do
+        [ -d "$CARD/AnalG3N" ] || continue
+        mkdir -p "$CARD/djAI" 2>/dev/null || true
+        for f in "$CARD/AnalG3N"/AnalG3N_*.avi; do
+            [ -e "$f" ] || continue
+            nn="$(basename "$f" | sed "s/^AnalG3N_/djAI_/")"
+            mv "$f" "$CARD/djAI/$nn" 2>/dev/null || true
+        done
+        rmdir "$CARD/AnalG3N" 2>/dev/null || true
+    done
     nohup /data/local/tmp/s2_sdr_daemon --daemon >/data/local/tmp/odji/sdr-daemon.log 2>&1 </dev/null &
     sleep 0.8
     cat /data/local/tmp/odji/sdr-daemon.log
@@ -182,6 +194,14 @@ if [ "$WITH_UI" -eq 1 ]; then
         sleep 0.6
         pkill -x dji_glasses 2>/dev/null || true
         sleep 0.4
+        # The loader loads mods from preload.<exe>.list; launched via nohup the
+        # exe basename is "nohup", so without this file it loads 0 mods (the UI
+        # stays stock, no analog view). List every mod .so; the per-mod enabled
+        # marker still decides what actually loads.
+        : > /data/local/tmp/odji/preload.nohup.list
+        for so in /data/local/tmp/odji/mods/*.so; do
+            [ -e "$so" ] && echo "${so##*/}" >> /data/local/tmp/odji/preload.nohup.list
+        done
         LD_PRELOAD=/data/local/tmp/odji/mods/mod_display_hook.so:/data/local/tmp/odji/mods/mod_input_guard.so:/data/local/tmp/odji/mods/mod_sounds.so:/data/local/tmp/odji/mods/mod_background.so:/data/local/tmp/odji/libodji_loader.so \
         ODJI_MODS_DIR=/data/local/tmp/odji/mods \
         ODJI_STATE_DIR=/data/local/tmp/odji \
@@ -191,6 +211,13 @@ if [ "$WITH_UI" -eq 1 ]; then
         tail -n 12 /data/local/tmp/odji/loader.log 2>/dev/null || true
     '
 fi
+
+# Make sure the pipeline is actually live before we report "ready": force analog
+# mode (never leave it in digital passthrough) and wait for frames to flow,
+# self-healing a stuck hook. Lets the user connect on every attempt without a
+# black screen. See sdr/odji_ensure_live.sh.
+echo "[5/5] Ensuring analog live pipeline..."
+adb_sh '/system/bin/sh /data/local/tmp/odji/odji_ensure_live.sh'
 
 cat <<'EOF'
 
