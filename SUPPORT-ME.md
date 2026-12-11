@@ -10,6 +10,7 @@ If djAI made you smile on your last flight and you would like to give something 
 |---|---|---|
 | **Bitcoin (BTC)** | Bitcoin | `bc1q7lgryumzug3ydhj6vf5qj86fzzgrsagk7ujskv` |
 | **USDC** | Avalanche C-Chain (AVAXC) | `0xA02f570a616f8deB63B6A8DEc8875d44af58Bbe7` |
+| **Tether (USDT)** | Ethereum (ETH) | `0xA02f570a616f8deB63B6A8DEc8875d44af58Bbe7` |
 
 Please send each coin **only on the network listed** — anything sent on another network can be lost.
 
