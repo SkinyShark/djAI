@@ -45,8 +45,15 @@ except Exception:
 # ----------------------------------------------------------------------------
 # Paths — the GUI lives in <repo>/installer/, scripts are siblings / one up.
 # ----------------------------------------------------------------------------
-HERE = Path(__file__).resolve().parent
-REPO = HERE.parent
+# In a PyInstaller bundle the scripts (installer/, tools/, sdr/) are unpacked
+# under _MEIPASS; in dev they sit around this file. _run_one runs steps with
+# cwd=REPO, so relative paths like "tools/g3_mirror.py" resolve either way.
+if getattr(sys, "frozen", False):
+    REPO = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    HERE = REPO / "installer"
+else:
+    HERE = Path(__file__).resolve().parent
+    REPO = HERE.parent
 INSTALLER_PY = HERE / "installer.py"
 RAM_SCRIPT = REPO / "sdr" / "odji_analog_start.sh"
 ASSETS = HERE / "assets"
@@ -284,6 +291,15 @@ def _tool_py_cmd():
 
 
 TOOLPY_CMD = _tool_py_cmd()
+
+# Frozen bundle: there is no external python. Re-invoke our own binary as the
+# interpreter (djai_app.py's --run-py), which carries pyusb/libusb + PIL. This
+# overrides the dev-machine choices above (USB probe / Rosetta arch), which a
+# self-contained native-arm64 bundle doesn't need.
+if getattr(sys, "frozen", False):
+    PY = '"%s" --run-py' % sys.executable
+    USB_PY = PY
+    TOOLPY_CMD = PY
 if _LOGF is not None:
     try:
         _LOGF.write("# GUI python : %s\n# USB  python : %s\n# tool python: %s\n"
