@@ -43,6 +43,17 @@ ASSETS = HERE / "assets"
 
 DEMO = "--demo" in sys.argv[1:]
 
+# A .app launched from Finder (the Desktop icon) inherits a minimal PATH that
+# does NOT include Homebrew — so ffmpeg/ffplay/adb would look "missing" even
+# when installed. Put the usual tool locations on PATH up front, for both the
+# shutil.which() checks and every subprocess we launch.
+_extra_path = ["/opt/homebrew/bin", "/opt/homebrew/sbin",
+               "/usr/local/bin", "/usr/local/sbin",
+               str(Path.home() / ".local" / "bin"), "/usr/bin", "/bin"]
+_cur = os.environ.get("PATH", "").split(os.pathsep)
+os.environ["PATH"] = os.pathsep.join(
+    [d for d in _extra_path if os.path.isdir(d) and d not in _cur] + _cur)
+
 # ----------------------------------------------------------------------------
 # djAI palette (same teal family as the home wallpaper / theme).
 # ----------------------------------------------------------------------------
