@@ -597,6 +597,7 @@ def build_gui():
     f_cardt= tkfont.Font(family=UI_F, size=16, weight="bold")
     f_icon = tkfont.Font(family=UI_F, size=58, weight="bold")
     f_chip = tkfont.Font(family=UI_F, size=12, weight="bold")
+    f_chipS = tkfont.Font(family=UI_F, size=10, weight="bold")
     f_sect = tkfont.Font(family=UI_F, size=11, weight="bold")
     f_glyph= tkfont.Font(family=UI_F, size=17, weight="bold")
 
@@ -692,21 +693,21 @@ def build_gui():
     chip_lbls = {}
 
     def make_chip(key, txt):
-        cv = tk.Canvas(chips, height=30, width=10, bg=C_BG,
+        cv = tk.Canvas(chips, height=22, width=10, bg=C_BG,
                        highlightthickness=0, bd=0)
         cv._st = {"text": txt, "color": C_DIM}
 
         def draw():
             cv.delete("all")
-            w = f_chip.measure(cv._st["text"]) + 42
+            w = f_chipS.measure(cv._st["text"]) + 30
             cv.config(width=w)
-            rrect(cv, 1, 1, w - 1, 29, 15, fill=C_PANEL, outline=C_LINE)
-            cv.create_oval(12, 10, 22, 20, fill=cv._st["color"], outline="")
-            cv.create_text(30, 15, text=cv._st["text"], font=f_chip,
+            rrect(cv, 1, 1, w - 1, 21, 10, fill=C_PANEL, outline=C_LINE)
+            cv.create_oval(9, 7, 16, 14, fill=cv._st["color"], outline="")
+            cv.create_text(23, 11, text=cv._st["text"], font=f_chipS,
                            fill=C_TEXT, anchor="w")
         cv._draw = draw
         draw()
-        cv.pack(side="left", padx=(8, 0))
+        cv.pack(side="left", padx=(6, 0))
         chip_lbls[key] = cv
 
     for key, txt in (("adb", "ADB: ?"), ("selinux", "SELinux: ?"),
@@ -805,8 +806,8 @@ def build_gui():
     TILE_UI = {
         "auto_connect": ("▶", "Start analog"),
         "status":       ("1", "Connect & status"),
-        "ramtest":      ("2", "Test analog"),
-        "install":      ("3", "Install djAI"),
+        "ramtest":      ("1", "Test analog"),
+        "install":      ("2", "Install djAI"),
         "reinstall":    ("↻", "Repair / reinstall"),
         "uninstall":    ("✕", "Uninstall"),
         "video_live":   ("◉", "Watch live"),
@@ -914,7 +915,7 @@ def build_gui():
     hero_cv = make_tile(hero_fr, "auto_connect", "hero")
     hero_cv.pack(fill="x")
     section("Step by step")
-    tile_row(("status", "ramtest", "install"))
+    tile_row(("ramtest", "install"))
     tk.Frame(btns_fr, bg=C_BG, height=10).pack()
     tile_row(("reinstall", "uninstall"), "mini")
     section("Video")
@@ -1445,17 +1446,18 @@ def build_gui():
                      "Click a feature; djAI starts by itself if needed."],
                     color=C_OK, buttons=(("OK", "dismiss"),), icon="✓"))
             elif now == "present":
-                set_chip("adb", "ADB: detected (not enabled)", C_WARN)
+                set_chip("adb", "ADB: connecting…", C_WARN)
                 if prev == "device":
-                    log("⚠ goggles link dropped (back in DUML mode)", "warn")
-                elif prev == "absent":
-                    log("• goggles plugged in — start a step and the app "
-                        "connects by itself", "info")
-                    show_card(card(
-                        "Goggles detected",
-                        ["Plugged in again (not on ADB yet). Click what you",
-                         "want — the app enables ADB itself."],
-                        color=C_ACTION, buttons=(("OK", "dismiss"),), icon="🔌"))
+                    log("⚠ link dropped — reconnecting automatically…", "warn")
+                else:
+                    log("• goggles detected — connecting automatically…", "info")
+                # Auto-connect: enable ADB by itself (no button needed). A small
+                # cooldown keeps a failing attempt from hammering the USB; it then
+                # retries on the next replug, or when a feature is clicked.
+                if (not running["flag"]
+                        and time.time() - conn_state.get("last_auto", 0) > 12):
+                    conn_state["last_auto"] = time.time()
+                    root.after(300, lambda: run_step("status"))
             else:  # absent
                 set_chip("adb", "ADB: disconnected", C_ERR)
                 if prev is not None:
