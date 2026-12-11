@@ -211,13 +211,14 @@ No PC or phone needed after install — everything runs natively on the goggles:
 
 ## Support
 
-If djAI is useful to you and you want to say thanks for the work that went into this fork, you can send a tip in Bitcoin:
+If djAI is useful to you and you want to say thanks for the work that went into this fork, you can send a tip:
 
-```
-bc1q7lgryumzug3ydhj6vf5qj86fzzgrsagk7ujskv
-```
+| Coin | Network | Address |
+|---|---|---|
+| **Bitcoin (BTC)** | Bitcoin | `bc1q7lgryumzug3ydhj6vf5qj86fzzgrsagk7ujskv` |
+| **USDC** | Avalanche C-Chain (AVAXC) | `0xA02f570a616f8deB63B6A8DEc8875d44af58Bbe7` |
 
-**BTC only** — please send nothing but Bitcoin to this address. Stars, test reports and bug reports help just as much.
+Please send each coin **only on the network listed** — anything sent on another network can be lost. Stars, test reports and bug reports help just as much.
 
 The core is upstream work — please support `yi5` (AnalG3N) and `LAP87` (OpenDJI) too.
 
