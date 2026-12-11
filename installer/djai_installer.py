@@ -186,18 +186,29 @@ REASSURE = ("usberror", "A brief USB error/reconnect here is NORMAL — "
 # ----------------------------------------------------------------------------
 PY = sys.executable or "python3"
 
-# Auto-preflight for the video features: make sure the goggles are reachable over
-# ADB first. After a reboot ADB is off (DJI resets it every boot), so a feature
-# would otherwise fail; instead we enable ADB over DUML automatically, then run
-# the feature. If the goggles can't be reached, this exits non-zero and the GUI
-# shows the usual replug/retry card (and the watchdog guarantees no hang).
-ENSURE_ADB = (
+# Readiness preflight for every device feature: each button first checks the
+# goggle state and then does only what's missing, so the user never has to run a
+# connect/activate step by hand.
+#   1. ADB off (DJI resets it every boot)  -> enable it over DUML automatically.
+#   2. djAI not active (SELinux still enforcing = goggles are stock after a
+#      reboot) -> print the [djai-need-activate] marker and exit 7. The GUI sees
+#      the marker and runs the guided activation (permissive + the one replug),
+#      then continues to what the user clicked (see the readiness gate in finish).
+#   3. Everything ready -> the feature runs straight away.
+# If the goggles can't be reached at all it exits 1 and the GUI shows the usual
+# replug/retry card. The watchdog guarantees no hang in any case.
+ENSURE_READY = (
     'if [ "$(adb get-state 2>/dev/null)" != "device" ]; then '
     'echo "[i] Goggles not on ADB yet - enabling over DUML..."; '
     'perl -e "alarm 90; exec @ARGV" {PY} installer/installer.py --status --yes; fi; '
     'adb get-state >/dev/null 2>&1 || { '
     'echo "[!] Goggles not reachable over ADB. Wake them and replug USB-C."; '
-    'exit 1; }'
+    'exit 1; }; '
+    'enf=$(adb shell getenforce 2>/dev/null | tr -d "\\r"); '
+    'if [ "$enf" != "Permissive" ]; then '
+    'echo "[djai-need-activate] goggles are stock (SELinux=$enf) - '
+    'djAI not active yet."; exit 7; fi; '
+    'echo "[i] djAI active (permissive) - continuing."'
 )
 
 STEPS = {
@@ -306,7 +317,7 @@ STEPS = {
         "desc":  "Mirrors the real goggle display to the computer — DJI O4 "
                  "(digital) as well as analog, incl. menus.",
         "needs": ["ffplay"],
-        "pre_shell": ENSURE_ADB,
+        "pre_shell": ENSURE_READY,
         # Mirror the goggles' DISPLAY through mod_display_hook.so's AG3N stream
         # (tools/g3_mirror.py), so it shows whatever is on screen: stock DJI O4
         # digital OR analog OR menus. Deliberately NOT ensure-live / live.mjpg
@@ -329,7 +340,7 @@ STEPS = {
         "label": "Get recordings   (goggles → PC)",
         "desc":  "Fetch DVR clips as djAI_*.mp4 or djAI_*.avi into a \"djAI_<date>\" folder.",
         "pick": "dir",
-        "pre_shell": ENSURE_ADB,
+        "pre_shell": ENSURE_READY,
         # Pull each clip INDIVIDUALLY straight to its final djAI_NNNN name. We do
         # NOT 'adb pull <dir>' because that first creates a DCIM-named subfolder
         # (AnalG3N/) on the PC and fills it over ~hundreds of MB before any rename
@@ -373,7 +384,7 @@ STEPS = {
         "label": "Computer screen to goggles  (PC → goggles, live)",
         "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
         "needs": ["ffmpeg"],
-        "pre_shell": ENSURE_ADB,
+        "pre_shell": ENSURE_READY,
         "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
         "trust_rc": True,
         "stoppable": True,
@@ -547,7 +558,7 @@ def build_gui():
     # shared run state
     q = queue.Queue()
     running = {"flag": False, "step": None, "buf": [], "proc": None,
-               "stopped": False, "timed_out": False}
+               "stopped": False, "timed_out": False, "resume": None}
 
     def _step_timeout(step_key):
         """Seconds after which a step is auto-stopped so nothing hangs forever
@@ -1128,6 +1139,10 @@ def build_gui():
         running["buf"] = []
         running["stopped"] = False
         running["timed_out"] = False
+        # A fresh user-initiated step clears any pending "resume after activate".
+        # The activation steps keep it so the feature can continue afterwards.
+        if step_key not in ("auto_connect", "auto_deploy"):
+            running["resume"] = None
         set_buttons_enabled(False)
         log("", None)
         log(f"▶ {STEPS[step_key]['label'].strip()}", "info")
@@ -1189,6 +1204,19 @@ def build_gui():
         output = "\n".join(running["buf"])
         step_key = running["step"]
         update_chips_from(output)
+        # ---- Readiness gate -------------------------------------------------
+        # A feature's preflight reported djAI isn't active yet (goggles are stock
+        # after a reboot). Don't fail: run the guided activation now, then come
+        # back to what the user clicked. The single USB replug is the only manual
+        # step -- everything else the app does by itself.
+        if ("[djai-need-activate]" in output and not running.get("stopped")
+                and step_key not in ("auto_connect", "auto_deploy")):
+            running["resume"] = step_key
+            log("djAI isn't active yet (goggles are stock after a reboot) — "
+                "activating it first, then continuing automatically.", "warn")
+            hide_card()
+            root.after(400, lambda: run_step("auto_connect"))
+            return
         ok, c = classify(step_key, output, returncode)
         step = STEPS.get(step_key, {})
         if running.get("stopped") and not step.get("end_is_success"):
@@ -1220,6 +1248,15 @@ def build_gui():
             # failures are the start-time checks (already surfaced by classify):
             # a non-zero exit just means the stream ended -> success.
             ok, c = True, step.get("on_success")
+        # ---- Continue to the originally requested feature after activation ---
+        if step_key == "auto_deploy" and ok and running.get("resume"):
+            r = running["resume"]
+            running["resume"] = None
+            log(f"djAI is active — continuing to: {STEPS[r]['label'].strip()}",
+                "ok")
+            show_card(c)                      # briefly show "djAI running"
+            root.after(1200, lambda rr=r: run_step(rr))
+            return
         if ok:
             log("✓ done", "ok")
         else:
