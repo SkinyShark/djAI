@@ -70,7 +70,16 @@ a = Analysis(
     datas=datas,
     hiddenimports=[
         "usb.backend.libusb1", "usb.backend.libusb0", "usb.backend.openusb",
-        "PIL._tkinter_finder", "PIL.Image", "PIL.ImageTk", "certifi",
+        "PIL._tkinter_finder", "PIL.Image", "PIL.ImageTk", "PIL.ImageDraw",
+        "PIL.ImageFont", "certifi",
+        # Modules the --run-py scripts (installer.py / g3_mirror.py / ep_send.py /
+        # duml) import but the GUI itself doesn't -- they run as data, so their
+        # imports aren't analysed. Without these: ModuleNotFoundError at runtime.
+        "json", "argparse", "binascii", "collections", "ctypes", "dataclasses",
+        "datetime", "hashlib", "importlib", "importlib.util", "io", "platform",
+        "re", "select", "socket", "struct", "termios", "tty", "webbrowser",
+        "http", "http.server", "urllib", "urllib.request", "urllib.parse",
+        "urllib.error", "fcntl", "pty", "array", "ipaddress", "secrets",
     ],
     hookspath=[], runtime_hooks=[], excludes=["numpy", "pytest"],
     noarchive=False,
