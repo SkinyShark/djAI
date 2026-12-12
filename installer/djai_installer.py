@@ -343,6 +343,33 @@ def py_argv(script, *args):
     return [exe, str(script), *args]
 
 
+# Hide the console window Windows would otherwise flash for a cleanup subprocess.
+_NOWIN = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+
+
+def _kill_proc_tree(proc, hard=False):
+    """Terminate a child process AND its descendants, cross-platform.
+    Windows: taskkill /T walks the whole tree, so a step's adb / --run-py /
+    media children die with it (os.killpg does not exist there). POSIX: kill the
+    process group the child leads (steps start with start_new_session=True)."""
+    if not proc:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           timeout=6, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, **_NOWIN)
+            return
+        import signal
+        os.killpg(os.getpgid(proc.pid),
+                  signal.SIGKILL if hard else signal.SIGTERM)
+    except Exception:
+        try:
+            proc.kill() if hard else proc.terminate()
+        except Exception:
+            pass
+
+
 if _LOGF is not None:
     try:
         _LOGF.write("# GUI python : %s\n# USB  python : %s\n# tool python: %s\n"
@@ -1460,7 +1487,7 @@ def build_gui():
         proc = subprocess.Popen(
             spec, shell=is_shell, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO),
-            env=run_env, start_new_session=new_session)
+            env=run_env, start_new_session=new_session, **_NOWIN)
         running["proc"] = proc
         try:
             for ln in proc.stdout:
@@ -1926,24 +1953,12 @@ def build_gui():
                 pass
             root.after(2500, lambda: _sweep("KILL"))  # harmless if already gone
             return
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        _kill_proc_tree(proc)
 
         def _hard():
             p = running.get("proc")
             if p and p.poll() is None:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except Exception:
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
+                _kill_proc_tree(p, hard=True)
         root.after(2500, _hard)
 
     # ---- card button actions ---------------------------------------------
@@ -2086,27 +2101,45 @@ def build_gui():
         # step's process group, then sweep this app's own video helpers and drop
         # its adb forwards. (A fresh launch's pre_clean also sweeps, so leftovers
         # can neither linger past close nor pile up across runs.)
+        proc = running.get("proc")
+        if proc and proc.poll() is None:
+            _kill_proc_tree(proc, hard=True)   # the running step + its children
         try:
-            proc = running.get("proc")
-            if proc and proc.poll() is None:
-                import signal
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            pass
-        try:
-            subprocess.run(
-                'pkill -f "g3_mirror.py"; pkill -f "ffplay -hide_banner"; '
-                'pkill -f "ep_send.py"; pkill -f "eyepiece_start.sh"; '
-                'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation"; '
-                'adb forward --remove-all',
-                shell=True, timeout=5, env=run_env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if sys.platform == "win32":
+                # Media helpers (if any) + drop adb forwards + stop the adb server
+                # this app started (it reparents, so taskkill /T above misses it).
+                for _img in ("ffplay.exe", "ffmpeg.exe"):
+                    subprocess.run(["taskkill", "/F", "/IM", _img], timeout=5,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, **_NOWIN)
+                for _args in (["forward", "--remove-all"], ["kill-server"]):
+                    subprocess.run(["adb", *_args], timeout=6, env=run_env,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, **_NOWIN)
+            else:
+                subprocess.run(
+                    'pkill -f "g3_mirror.py"; pkill -f "ffplay -hide_banner"; '
+                    'pkill -f "ep_send.py"; pkill -f "eyepiece_start.sh"; '
+                    'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation"; '
+                    'adb forward --remove-all',
+                    shell=True, timeout=5, env=run_env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
         try:
             root.destroy()
         except Exception:
             pass
+        # Guarantee the process itself exits so nothing lingers in Task Manager
+        # (a stray child handle or a tk after-callback can otherwise keep the
+        # frozen Windows app alive after the window closes).
+        if sys.platform == "win32":
+            try:
+                if _LOGF is not None:
+                    _LOGF.flush()
+            except Exception:
+                pass
+            os._exit(0)
 
     # Size the window to actually HOLD its content so nothing has to be scrolled
     # just to reveal the ACTIVITY log: grow the window by however much the content
