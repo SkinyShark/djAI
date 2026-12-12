@@ -59,7 +59,7 @@ def hdr(t, flags, length):
     return struct.pack("<BBBBI", ord('E'), ord('P'), t, flags, length)
 
 def reader(sock):
-    # Rückkanal (POSE/LOG/INFO/FRAME) nur leeren, LOG ausgeben
+    # back-channel (POSE/LOG/INFO/FRAME): drain it, print LOG lines
     buf = b""
     try:
         while True:
@@ -152,7 +152,7 @@ def main():
                 break
             data += chunk
             while True:
-                idx = data.find(AUD, 1)  # nächster AUD nach Position 0
+                idx = data.find(AUD, 1)  # next AUD after position 0
                 if idx < 0:
                     break
                 flush_au(data[:idx])
