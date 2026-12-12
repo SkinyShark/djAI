@@ -37,6 +37,9 @@ datas = collect("tools", "tools") + collect("installer/assets", "installer/asset
 # On-goggles code: auto_connect runs installer.py from the app directly, and
 # STAGE_FROM_MAIN falls back to these when GitHub is unreachable.
 datas += [(str(REPO / "installer" / "installer.py"), "installer")]
+# analog_deploy.py is launched as a --run-py subprocess (not imported), so it is
+# not pulled in by import analysis -- bundle it explicitly for the RAM deploy.
+datas += [(str(REPO / "installer" / "analog_deploy.py"), "installer")]
 datas += collect("installer/payload", "installer/payload")
 datas += collect("sdr", "sdr")
 datas += collect("mods", "mods")

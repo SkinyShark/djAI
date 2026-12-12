@@ -55,6 +55,7 @@ else:
     HERE = Path(__file__).resolve().parent
     REPO = HERE.parent
 INSTALLER_PY = HERE / "installer.py"
+ANALOG_DEPLOY = HERE / "analog_deploy.py"   # cross-platform RAM deploy (Py port)
 RAM_SCRIPT = REPO / "sdr" / "odji_analog_start.sh"
 ASSETS = HERE / "assets"
 
@@ -329,6 +330,19 @@ if getattr(sys, "frozen", False):
     PY = '"%s" --run-py' % sys.executable
     USB_PY = PY
     TOOLPY_CMD = PY
+
+
+def py_argv(script, *args):
+    """argv LIST to run a bundled Python script as a subprocess -- in a frozen
+    app (via djai_app.py's --run-py) or from a dev checkout. Unlike PY (a shell
+    STRING with the flag baked in), this is a proper list for cmd steps that run
+    with shell=False, so it needs no /bin/sh and works identically on Windows."""
+    exe = sys.executable or "python3"
+    if getattr(sys, "frozen", False):
+        return [exe, "--run-py", str(script), *args]
+    return [exe, str(script), *args]
+
+
 if _LOGF is not None:
     try:
         _LOGF.write("# GUI python : %s\n# USB  python : %s\n# tool python: %s\n"
@@ -511,14 +525,10 @@ STEPS = {
         # start uses -- so "Test analog" works on its own instead of silently
         # needing the guided button. Permissive is RAM-only; a reboot restores it.
         "needs_toolya": True,
-        "pre_shell": (
-            'adb kill-server >/dev/null 2>&1; "{TOOLYA}" selinux permissive --yes; '
-            'adb start-server >/dev/null 2>&1; sleep 2; adb reconnect >/dev/null 2>&1; sleep 1; '
-            'if [ "$(adb get-state 2>/dev/null)" != "device" ]; then '
-            'echo "[!] ADB dropped after setting SELinux Permissive (normal on these goggles)."; '
-            'echo "[!] Replug the USB-C cable once, then click Test analog again."; exit 7; fi'
-        ),
-        "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh"),
+        # Cross-platform: a Python driver (sets SELinux Permissive via toolya,
+        # then pushes the bundled payload + runs the goggles-side bring-up over
+        # adb). Replaces the old /bin/sh host script so it runs on Windows too.
+        "cmd": py_argv(ANALOG_DEPLOY, "start"),
         "success": ["session ready", "ready"],
         "on_success": card(
             "djAI is running (RAM)",
@@ -538,7 +548,7 @@ STEPS = {
         # stops the running daemon and reverts RF + UI right away without a reboot.
         # Harmless if nothing is running (pkill || true). Not for /vendor installs:
         # those use Uninstall.
-        "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh --stop"),
+        "cmd": py_argv(ANALOG_DEPLOY, "stop"),
         "success": ["restored", "stock", "done"],
         "on_success": card(
             "Reverted to stock O4",
@@ -1642,9 +1652,9 @@ def build_gui():
                                 "Launch this app from inside the djAI repo."],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
-            if step_key == "ramtest" and not RAM_SCRIPT.exists():
-                show_card(card("RAM script missing",
-                               [f"Expected: {RAM_SCRIPT}"],
+            if step_key == "ramtest" and not ANALOG_DEPLOY.exists():
+                show_card(card("RAM deploy missing",
+                               [f"Expected: {ANALOG_DEPLOY}"],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
             if step.get("needs_toolya") and not toolya_path \

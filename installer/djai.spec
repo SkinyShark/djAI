@@ -38,6 +38,9 @@ datas = collect("tools", "tools") + collect("installer/assets", "installer/asset
 # and STAGE_FROM_MAIN falls back to these when GitHub is unreachable. duml is
 # already under tools/. installer.py reaches tools/duml via REPO/tools.
 datas += [(str(REPO / "installer" / "installer.py"), "installer")]
+# analog_deploy.py is launched as a --run-py subprocess (not imported), so bundle
+# it explicitly -- the cross-platform RAM deploy used by "Test analog"/"Stop".
+datas += [(str(REPO / "installer" / "analog_deploy.py"), "installer")]
 datas += collect("installer/payload", "installer/payload")
 datas += collect("sdr", "sdr")
 # UI mods: compiled mods/build/*.so (gitignored) + themes/wallpapers. Shipped so
