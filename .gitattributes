@@ -1,0 +1,21 @@
+# This repo builds a cross-platform app whose scripts are pushed to the goggles
+# (Linux) and run by their /system/bin/sh. A Windows CI checkout with git's
+# default autocrlf=true would add CR to text files, which the goggles' shell
+# cannot parse (": not found", "syntax error: unmatched {"). Force LF on every
+# file that reaches the device so the bundle is correct on any build host.
+*.sh    text eol=lf
+*.conf  text eol=lf
+*.json  text eol=lf
+*.list  text eol=lf
+*.ld    text eol=lf
+
+# Committed on-goggles binaries: shipped byte-for-byte, never filtered.
+installer/payload/s2_sdr_daemon    binary
+installer/payload/s2_usb3_ctl      binary
+installer/payload/die_probe        binary
+installer/payload/test_dlopen_gps  binary
+*.so   binary
+*.bin  binary
+*.ppm  binary
+*.jpg  binary
+*.png  binary
