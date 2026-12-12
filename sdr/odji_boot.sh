@@ -172,6 +172,34 @@ ODJI_STATE_DIR="$STATE_DIR" \
 UI_PID=$!
 log "launched modded dji_glasses pid=$UI_PID"
 
+# 7b. Come back up in analog when the user asked for it.
+#     Menu setting STARTUP = REMEMBER (startup=1) and the last session ended in
+#     analog (mode=1). Default is ALWAYS DIGITAL, so nothing happens unless the
+#     user switched it on. Runs beside the UI in its own subshell: whatever goes
+#     wrong in here can neither block nor break the boot, and the goggles simply
+#     stay in stock digital.
+conf_val() { grep "^$1=" "$STATE_DIR/analog.conf" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '\r '; }
+if [ "$(conf_val startup)" = "1" ] && [ "$(conf_val mode)" = "1" ]; then
+    (
+        # The daemon publishes analog.status once it accepts commands.
+        n=0
+        while [ "$n" -lt 20 ]; do
+            if pidof s2_sdr_daemon >/dev/null 2>&1 && [ -f "$STATE_DIR/analog.status" ]; then
+                break
+            fi
+            sleep 1
+            n=$((n + 1))
+        done
+        # Let the UI finish its first screens before the radio changes hands.
+        sleep 6
+        [ -f "$STATE_DIR/DISABLED" ] && exit 0
+        pidof s2_sdr_daemon >/dev/null 2>&1 || exit 0
+        kill -0 "$UI_PID" 2>/dev/null || exit 0
+        log "startup=REMEMBER, last mode analog -> entering analog on the saved channel"
+        echo "set-mode analog" >> "$STATE_DIR/analog.cmd"
+    ) >/dev/null 2>&1 &
+fi
+
 # 8. Self-healing black-screen watchdog:
 #    If modded dji_glasses ever exits unexpectedly, immediately restore stock DJI UI!
 wait "$UI_PID"
