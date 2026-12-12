@@ -981,7 +981,7 @@ def build_gui():
     except Exception:
         pass
     head = tk.Frame(root, bg=C_BG)
-    head.pack(fill="x", padx=PAD, pady=(22, 10))
+    head.pack(fill="x", padx=PAD, pady=(12, 6))
     try:
         root._imgs["logo"] = tk.PhotoImage(file=str(ASSETS / "djai_logo.png"))
         tk.Label(head, image=root._imgs["logo"], bg=C_BG, bd=0).pack(
@@ -1028,7 +1028,7 @@ def build_gui():
 
     # ---- activity bar: moves while a step is running -----------------------
     bar = tk.Canvas(root, height=3, bg=C_PANEL, highlightthickness=0, bd=0)
-    bar.pack(fill="x", padx=PAD, pady=(0, 14))
+    bar.pack(fill="x", padx=PAD, pady=(0, 8))
     bar_st = {"x": 0.0}
 
     def bar_tick():
@@ -1100,7 +1100,7 @@ def build_gui():
     def hide_card():
         card_fr.pack_forget()
         if not hero_cv.winfo_ismapped():      # the big start button comes back
-            hero_fr.config(height=96)
+            hero_fr.config(height=76)
             hero_cv.pack(fill="x")
 
     def show_card(c):
@@ -1192,7 +1192,7 @@ def build_gui():
         badge, title = TILE_UI.get(key, ("•", STEPS[key]["label"].strip()))
         desc = HERO_DESC if kind == "hero" else SHORT_DESC.get(
             key, STEPS[key].get("desc", ""))
-        h = {"hero": 96, "tile": 106, "mini": 54}[kind]
+        h = {"hero": 76, "tile": 84, "mini": 48}[kind]
         cv = tk.Canvas(parent, height=h, bg=_bg_of(parent),
                        highlightthickness=0, bd=0, cursor="hand2")
         st = {"hover": False}
@@ -1292,7 +1292,7 @@ def build_gui():
                 padx=(0 if i == 0 else 6, 0 if i == len(keys) - 1 else 6))
         return row
 
-    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=96)
+    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=76)
     hero_fr.pack(fill="x")
     hero_cv = make_tile(hero_fr, "auto_connect", "hero")
     hero_cv.pack(fill="x")
@@ -1335,7 +1335,7 @@ def build_gui():
                        highlightbackground=C_LINE)
     log_box.pack(fill="both", expand=True)
     log_txt = tk.Text(log_box, bg=C_DEEP, fg=C_TEXT, font=f_mono,
-                      relief="flat", wrap="word", height=9,
+                      relief="flat", wrap="word", height=6,
                       insertbackground=C_TEXT, padx=16, pady=12,
                       spacing1=2, spacing3=2, highlightthickness=0, bd=0)
     log_txt.pack(fill="both", expand=True)
