@@ -2109,12 +2109,18 @@ def build_gui():
             if sys.platform == "win32":
                 # Media helpers (if any) + drop adb forwards + stop the adb server
                 # this app started (it reparents, so taskkill /T above misses it).
-                for _img in ("ffplay.exe", "ffmpeg.exe"):
-                    subprocess.run(["taskkill", "/F", "/IM", _img], timeout=5,
-                                   stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, **_NOWIN)
+                # Drop forwards + ask the adb server to stop gracefully first.
                 for _args in (["forward", "--remove-all"], ["kill-server"]):
                     subprocess.run(["adb", *_args], timeout=6, env=run_env,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, **_NOWIN)
+                # Then force-kill this app's video helpers AND the adb server
+                # daemon. `adb kill-server` can return before the adb.exe process
+                # is actually gone, and that process keeps AdbWinApi.dll /
+                # AdbWinUsbApi.dll loaded -- so adb.exe must really exit, or it
+                # (and the DLLs) linger after the window closes.
+                for _img in ("ffplay.exe", "ffmpeg.exe", "adb.exe"):
+                    subprocess.run(["taskkill", "/F", "/T", "/IM", _img], timeout=5,
                                    stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, **_NOWIN)
             else:
