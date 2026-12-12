@@ -1281,7 +1281,14 @@ def build_gui():
             set_chip("selinux", "SELinux: Permissive", C_OK)
         elif "enforcing" in low:
             set_chip("selinux", "SELinux: Enforcing", C_WARN)
-        if "install: stock" in low or ("stock" in low and "installed" not in low):
+        # Install state + video lock. Check removal/stock signals FIRST so an
+        # "installed" substring elsewhere in the output (the status line prints
+        # "not installed", and the uninstall banner mentions uninstall) can't
+        # wrongly keep djAI "present" and leave the video tiles unlocked.
+        if ("uninstall complete" in low or "factory stock" in low
+                or "nothing to uninstall" in low or "install: stock" in low
+                or "not installed" in low
+                or ("restored" in low and "stock" in low)):
             set_chip("install", "Install: Stock", C_MUTED)
             set_djai_present(False)
         elif "installed" in low or "installation complete" in low:
@@ -1289,7 +1296,7 @@ def build_gui():
             set_djai_present(True)
         # A live RAM session makes djAI usable for video even without a permanent
         # install -> unlock the video tiles on a Session-Ready / analog-RF signal.
-        if "session ready" in low or "rf-state: analog" in low:
+        elif "session ready" in low or "rf-state: analog" in low:
             set_djai_present(True)
 
     # ---- worker -----------------------------------------------------------
