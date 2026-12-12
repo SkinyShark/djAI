@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# odji_analog_start.sh — AnalG3N Standalone Volatile Launcher for DJI Goggles 3 & N3
-# https://codeberg.org/yi5/AnalG3N (Based on OpenDJI — https://github.com/LAP87/OpenDJI, MIT License)
+# odji_analog_start.sh — djAI Standalone Volatile Launcher for DJI Goggles 3 & N3
+# https://github.com/SkinyShark/djAI (Based on OpenDJI — https://github.com/LAP87/OpenDJI, MIT License)
 #
 # Deploys the 100% volatile Analog Source stack to /data/local/tmp/odji/ (ZERO /vendor or
 # /system writes — rebooting the goggles always restores 100% stock DJI O4 firmware):
@@ -90,6 +90,19 @@ for req in "$SCRIPT_DIR/s2_ap_hook_g3.bin" "$SCRIPT_DIR/s2_ap_hook.bin" "$SCRIPT
         exit 1
     fi
 done
+
+# Firmware notice: analog bring-up is verified only on DJI Goggles 3 build
+# 10.00.67.17 (01.00.1600). On other builds the deploy or analog RF setup may
+# fail -- warn clearly up front instead of leaving a cryptic error. This RAM test
+# writes nothing permanent (a reboot always restores stock), so it is NOT blocked;
+# set ODJI_SKIP_FW_CHECK=1 to silence this notice.
+DJI_VER="$(adb_sh 'getprop ro.dji.build.version' | tr -d '\r\n')"
+if [ "${ODJI_SKIP_FW_CHECK:-0}" != "1" ] && [ -n "$DJI_VER" ] && [ "$DJI_VER" != "10.00.67.17" ]; then
+    echo "[!] NOTE: goggles firmware is $DJI_VER — djAI analog is verified only on"
+    echo "[!] firmware 01.00.1600 (10.00.67.17). On other builds the deploy or the"
+    echo "[!] 'Analog RF Setup' may fail. If it does, update to 01.00.1600 via"
+    echo "[!] 'DJI Assistant 2 (Consumer Drones Series)'. (RAM-only — reboot restores stock.)"
+fi
 
 echo "[2/4] Deploying standalone SDR engine + volatile RF switcher to /data/local/tmp/odji/..."
 adb_sh "mkdir -p /data/local/tmp/odji/mods /data/local/tmp/odji/themes /data/local/tmp/odji/bg"
@@ -221,14 +234,14 @@ adb_sh '/system/bin/sh /data/local/tmp/odji/odji_ensure_live.sh'
 
 cat <<'EOF'
 
-=== AnalG3N Standalone Session Ready (100% Volatile RAM-Only | Based on OpenDJI) ===
+=== djAI Standalone Session Ready (100% Volatile RAM-Only | Based on OpenDJI) ===
 Controls directly on the goggles (no PC needed):
   - Status -> Switch Aircraft -> "Analog FPV"
       Native DJI Switch Aircraft entry! Loads volatile Analog RX image with
       "SETTING UP ANALOG RF..." popup and opens live full-screen Analog FPV.
       Selecting any DJI aircraft reverts automatically to stock DJI O4!
   - Hold Stick UP (~0.7 s)
-      Opens the AnalG3N DJI Native Cascade menu (pure 4-button navigation):
+      Opens the djAI DJI Native Cascade menu (pure 4-button navigation):
         UP / DOWN        : Move category / row / picker option
         OK (Press Stick) : Open submenu / flip toggle / open radio picker / apply
         BACK             : Step back one level (Picker -> Submenu -> Rail -> Close)

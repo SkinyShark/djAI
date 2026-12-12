@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# /vendor/odji/odji_boot.sh — AnalG3N Boot Launcher for DJI Goggles 3 (based on OpenDJI)
+# /vendor/odji/odji_boot.sh — djAI Boot Launcher for DJI Goggles 3 (based on OpenDJI)
 #
 # Runs once per normal boot inside u:r:dji_services:s0 (triggered by /vendor/lib64/libodji_boot.so).
 # Keeps Sparrow2 100% STOCK DJI O4 DIGITAL until the user chooses:
@@ -60,7 +60,7 @@ if [ -d "$VENDOR_DIR/bg" ]; then
         cp "$bf" "$STATE_DIR/bg/$bname" 2>/dev/null || true
     done
 fi
-# Default Home Wallpaper on AnalG3N launch: branded djAI sharkskin
+# Default Home Wallpaper on djAI launch: branded djAI sharkskin
 # Seed on first launch, migrate legacy pre-wallpaper config, or heal a missing wallpaper path.
 # Explicit user selection of STOCK DJI (persisted with bg_rev=1) is always preserved.
 if [ -f "$STATE_DIR/bg/djai_sharkskin.jpg" ]; then
