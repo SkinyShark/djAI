@@ -5,7 +5,7 @@ Windows sibling of djai.spec. Builds a self-contained onedir app
 (dist/djAI/djAI.exe) with its own Python + tkinter + PIL + pyusb + certifi,
 the PC-side scripts (tools/), the GUI assets, and libusb-1.0.dll for the DUML
 USB path. Helper binaries (adb.exe + DLLs, toolya.exe) are fetched/built in CI
-into tools/bin and bundled here; ffmpeg still downloads on first use (deps.py).
+into tools/bin and bundled here, ffmpeg.exe included (video features).
 
 Build (on Windows):  pyinstaller --clean --noconfirm installer/djai_win.spec
 """
@@ -59,6 +59,13 @@ for _abn in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
     _abp = REPO / "tools" / "bin" / _abn
     if _abp.exists():
         datas += [(str(_abp), "tools/bin")]
+
+# ffmpeg.exe is fetched in CI into tools/bin (collect() skips bin/). Bundle it so
+# the video features (recordings transcode, screen->goggles capture) work without
+# a first-use download, just like adb. deps.have("ffmpeg") then finds it on PATH.
+_ffmpeg_exe = REPO / "tools" / "bin" / "ffmpeg.exe"
+if _ffmpeg_exe.exists():
+    datas += [(str(_ffmpeg_exe), "tools/bin")]
 
 # TEST builds can bake installer/.stage_branch so the app pulls the goggles code
 # from that branch (e.g. develop) instead of main -- for a private test .exe.

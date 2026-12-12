@@ -127,6 +127,28 @@ jobs:
           PY
           ls -l tools/bin
 
+      # ffmpeg has no Homebrew fallback on Windows either; bundle a pinned static
+      # ffmpeg.exe (same ffmpeg-static release deps.py pins) so the video features
+      # work without a first-use download.
+      - name: Fetch ffmpeg.exe (ffmpeg-static, pinned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          python - <<'PY'
+          import hashlib, ssl, urllib.request, pathlib, certifi
+          URL = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64"
+          SHA = "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"
+          ctx = ssl.create_default_context(cafile=certifi.where())
+          req = urllib.request.Request(URL, headers={"User-Agent": "djAI-installer"})
+          data = urllib.request.urlopen(req, timeout=180, context=ctx).read()
+          got = hashlib.sha256(data).hexdigest()
+          assert got == SHA, "sha256 mismatch: %s" % got
+          out = pathlib.Path("tools/bin"); out.mkdir(parents=True, exist_ok=True)
+          (out / "ffmpeg.exe").write_bytes(data)
+          print("extracted ffmpeg.exe", (out / "ffmpeg.exe").stat().st_size)
+          PY
+          ls -l tools/bin
+
       - name: Build djAI.exe (PyInstaller)
         run: pyinstaller --clean --noconfirm installer/djai_win.spec
         env:
