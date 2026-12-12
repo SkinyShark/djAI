@@ -2081,12 +2081,26 @@ def build_gui():
         except Exception:
             pass
 
-    # macOS/Aqua ignores maxsize when the content requests more height, so clamp
-    # the window explicitly after the layout is built: an explicit geometry() at
-    # this point sticks and forces the content to compress, bringing the pinned
-    # ACTIVITY log into view at the bottom.
+    # Size the window to actually HOLD its content so nothing has to be scrolled
+    # just to reveal the ACTIVITY log: grow the window by however much the content
+    # overflows the scroll canvas, capped at the screen height. The scroll region
+    # then only engages on a screen too short to fit everything -- never on a
+    # normal display. (macOS/Aqua ignores maxsize, so we set geometry explicitly.)
     root.update_idletasks()
+    _cap_h = max(620, _scrh - 80)
+    for _ in range(3):
+        try:
+            _overflow = mid.winfo_reqheight() - mid_canvas.winfo_height()
+        except Exception:
+            _overflow = 0
+        if _overflow > 1 and _winh < _cap_h:
+            _winh = min(_cap_h, _winh + _overflow)
+            root.geometry(f"920x{_winh}+60+24")
+            root.update_idletasks()
+        else:
+            break
     root.geometry(f"920x{_winh}+60+24")
+    root.maxsize(3000, _winh)
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     return root
