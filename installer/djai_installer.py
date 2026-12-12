@@ -825,8 +825,16 @@ def build_gui():
     root = tk.Tk()
     root.title("djAI")
     root.configure(bg=C_BG)
-    root.geometry("920x940")
-    root.minsize(780, 720)
+    # Fit the window to the screen so the ACTIVITY log at the bottom is never
+    # pushed off-screen. maxsize is the key bit: without it tkinter grows the
+    # toplevel to its content's requested height (all tiles + a card), which runs
+    # off the bottom of the screen and takes the log with it. Capping the height
+    # forces the content to compress instead, keeping the pinned log visible.
+    _scrh = root.winfo_screenheight()
+    _winh = min(940, max(620, _scrh - 130))
+    root.geometry(f"920x{_winh}+60+24")
+    root.minsize(760, 560)
+    root.maxsize(3000, _winh)
 
     # Fonts: the system UI face when available (San Francisco on macOS).
     fams = set(tkfont.families())
@@ -985,8 +993,44 @@ def build_gui():
             bar_st["x"] = 0.0
         root.after(33, bar_tick)
 
+    # ---- scrollable content region -----------------------------------------
+    # The card + step tiles live in a scrollable frame so the ACTIVITY log can
+    # stay pinned below at a fixed height and always be visible, even when a
+    # recovery card is shown. mid_wrap is packed LATER (after the log) so the log
+    # keeps packing priority; a scrollbar appears only when the content overflows.
+    mid_wrap = tk.Frame(root, bg=C_BG)
+    mid_canvas = tk.Canvas(mid_wrap, bg=C_BG, highlightthickness=0, bd=0)
+    mid_vsb = tk.Scrollbar(mid_wrap, orient="vertical",
+                           command=mid_canvas.yview)
+    mid_canvas.configure(yscrollcommand=mid_vsb.set)
+    mid_canvas.pack(side="left", fill="both", expand=True)
+    mid = tk.Frame(mid_canvas, bg=C_BG)
+    _mid_win = mid_canvas.create_window((0, 0), window=mid, anchor="nw")
+
+    def _mid_sync(_=None):
+        mid_canvas.configure(scrollregion=mid_canvas.bbox("all"))
+        mid_canvas.itemconfig(_mid_win, width=mid_canvas.winfo_width())
+        need = mid.winfo_reqheight() > mid_canvas.winfo_height() + 1
+        if need and not mid_vsb.winfo_ismapped():
+            mid_vsb.pack(side="right", fill="y")
+        elif not need and mid_vsb.winfo_ismapped():
+            mid_vsb.pack_forget()
+    mid.bind("<Configure>", _mid_sync)
+    mid_canvas.bind("<Configure>", _mid_sync)
+
+    def _mid_wheel(e):
+        # don't hijack the wheel while the pointer is over the ACTIVITY log
+        w = root.winfo_containing(e.x_root, e.y_root)
+        while w is not None:
+            if w is log_fr:
+                return
+            w = getattr(w, "master", None)
+        if mid.winfo_reqheight() > mid_canvas.winfo_height():
+            mid_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+    mid_canvas.bind_all("<MouseWheel>", _mid_wheel)
+
     # ---- action / recovery card (hidden until needed) ---------------------
-    card_fr = tk.Frame(root, bg=C_PANEL, highlightthickness=1,
+    card_fr = tk.Frame(mid, bg=C_PANEL, highlightthickness=1,
                        highlightbackground=C_LINE)
     card_bar = tk.Frame(card_fr, bg=C_ACTION, width=6)
     card_bar.pack(side="left", fill="y")
@@ -1047,8 +1091,8 @@ def build_gui():
         card_fr.pack(fill="x", padx=PAD, pady=(0, 0), before=btns_fr)
 
     # ---- step tiles ----------------------------------------------------------
-    btns_fr = tk.Frame(root, bg=C_BG)
-    btns_fr.pack(fill="x", padx=PAD)
+    btns_fr = tk.Frame(mid, bg=C_BG)
+    btns_fr.pack(side="top", fill="x", padx=PAD)
     step_buttons = {}
 
     # key -> (badge, title). The description comes from STEPS[key]["desc"].
@@ -1213,7 +1257,13 @@ def build_gui():
 
     # ---- log --------------------------------------------------------------
     log_fr = tk.Frame(root, bg=C_BG)
-    log_fr.pack(fill="both", expand=True, padx=PAD, pady=(4, 22))
+    # Pin the ACTIVITY log as a fixed-height band at the very bottom so it is
+    # ALWAYS visible. btns_fr above it takes the remaining space and is squeezed
+    # first when a card appears; the log keeps its fixed height (log_txt height).
+    log_fr.pack(side="bottom", fill="x", expand=False, padx=PAD, pady=(4, 14))
+    # Now that the log has claimed the bottom, let the scrollable content fill
+    # the rest of the window above it.
+    mid_wrap.pack(side="top", fill="both", expand=True, padx=0, pady=(0, 0))
     loghdr = tk.Frame(log_fr, bg=C_BG)
     loghdr.pack(fill="x", pady=(12, 6))
     tk.Label(loghdr, text="ACTIVITY", font=f_sect, fg=C_ACCENT2,
@@ -1235,7 +1285,7 @@ def build_gui():
                        highlightbackground=C_LINE)
     log_box.pack(fill="both", expand=True)
     log_txt = tk.Text(log_box, bg=C_DEEP, fg=C_TEXT, font=f_mono,
-                      relief="flat", wrap="word", height=8,
+                      relief="flat", wrap="word", height=9,
                       insertbackground=C_TEXT, padx=16, pady=12,
                       spacing1=2, spacing3=2, highlightthickness=0, bd=0)
     log_txt.pack(fill="both", expand=True)
@@ -2026,6 +2076,13 @@ def build_gui():
             root.destroy()
         except Exception:
             pass
+
+    # macOS/Aqua ignores maxsize when the content requests more height, so clamp
+    # the window explicitly after the layout is built: an explicit geometry() at
+    # this point sticks and forces the content to compress, bringing the pinned
+    # ACTIVITY log into view at the bottom.
+    root.update_idletasks()
+    root.geometry(f"920x{_winh}+60+24")
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     return root
