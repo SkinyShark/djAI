@@ -56,6 +56,7 @@ else:
     REPO = HERE.parent
 INSTALLER_PY = HERE / "installer.py"
 ANALOG_DEPLOY = HERE / "analog_deploy.py"   # cross-platform RAM deploy (Py port)
+EP_RUN = REPO / "tools" / "eyepiece" / "ep_run.py"  # screen->goggles cast (Py port)
 RAM_SCRIPT = REPO / "sdr" / "odji_analog_start.sh"
 ASSETS = HERE / "assets"
 
@@ -723,13 +724,12 @@ STEPS = {
         "label": "Computer screen to goggles  (PC → goggles, live)",
         "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
         "needs": ["ffmpeg"],
-        "pre_clean": ('pkill -f "ep_send.py" 2>/dev/null; '
-                      'pkill -f "eyepiece_start.sh" 2>/dev/null; '
-                      'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation" '
-                      '2>/dev/null; '
-                      'adb forward --remove tcp:42420 2>/dev/null; true'),
-        "pre_shell": ENSURE_READY,
-        "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
+        # Python port of eyepiece_start.sh (ep_run.py): cross-platform, so this
+        # runs on Windows too -- it pushes the on-device bridge, forwards the EP
+        # port and streams this computer's screen (gdigrab+libx264 on Windows,
+        # avfoundation+videotoolbox on macOS). Needs analog/permissive already
+        # running, so start "Test analog" (or "Start analog") first.
+        "cmd": py_argv(EP_RUN),
         "trust_rc": True,
         "stoppable": True,
         # Stay in the djAI.app session so macOS names the screen-recording
