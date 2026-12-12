@@ -63,19 +63,19 @@ fi
 # Default Home Wallpaper on djAI launch: branded djAI sharkskin
 # Seed on first launch, migrate legacy pre-wallpaper config, or heal a missing wallpaper path.
 # Explicit user selection of STOCK DJI (persisted with bg_rev=1) is always preserved.
-if [ -f "$STATE_DIR/bg/djai_sharkskin_3d.jpg" ]; then
+if [ -f "$STATE_DIR/bg/djai_sharkskin.jpg" ]; then
     if [ ! -f "$STATE_DIR/bg.conf" ]; then
-        printf 'home=%s/bg/djai_sharkskin_3d.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+        printf 'home=%s/bg/djai_sharkskin.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
     else
         HOME_VAL="$(grep '^home=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
         IDLE_VAL="$(grep '^idle=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
         [ -n "$IDLE_VAL" ] || IDLE_VAL="stock"
         REWRITE_BG=0
         if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
-            HOME_VAL="$STATE_DIR/bg/djai_sharkskin_3d.jpg"
+            HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
             REWRITE_BG=1
         elif ! grep -q '^bg_rev=1$' "$STATE_DIR/analog.conf" 2>/dev/null && [ "$HOME_VAL" = "stock" ]; then
-            HOME_VAL="$STATE_DIR/bg/djai_sharkskin_3d.jpg"
+            HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
             REWRITE_BG=1
         fi
         if [ "$IDLE_VAL" != "stock" ] && [ ! -f "$IDLE_VAL" ]; then
@@ -171,6 +171,34 @@ ODJI_STATE_DIR="$STATE_DIR" \
 /system/bin/dji_glasses -g -f >"$STATE_DIR/ui.log" 2>&1 </dev/null &
 UI_PID=$!
 log "launched modded dji_glasses pid=$UI_PID"
+
+# 7b. Come back up in analog when the user asked for it.
+#     Menu setting STARTUP = REMEMBER (startup=1) and the last session ended in
+#     analog (mode=1). Default is ALWAYS DIGITAL, so nothing happens unless the
+#     user switched it on. Runs beside the UI in its own subshell: whatever goes
+#     wrong in here can neither block nor break the boot, and the goggles simply
+#     stay in stock digital.
+conf_val() { grep "^$1=" "$STATE_DIR/analog.conf" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '\r '; }
+if [ "$(conf_val startup)" = "1" ] && [ "$(conf_val mode)" = "1" ]; then
+    (
+        # The daemon publishes analog.status once it accepts commands.
+        n=0
+        while [ "$n" -lt 20 ]; do
+            if pidof s2_sdr_daemon >/dev/null 2>&1 && [ -f "$STATE_DIR/analog.status" ]; then
+                break
+            fi
+            sleep 1
+            n=$((n + 1))
+        done
+        # Let the UI finish its first screens before the radio changes hands.
+        sleep 6
+        [ -f "$STATE_DIR/DISABLED" ] && exit 0
+        pidof s2_sdr_daemon >/dev/null 2>&1 || exit 0
+        kill -0 "$UI_PID" 2>/dev/null || exit 0
+        log "startup=REMEMBER, last mode analog -> entering analog on the saved channel"
+        echo "set-mode analog" >> "$STATE_DIR/analog.cmd"
+    ) >/dev/null 2>&1 &
+fi
 
 # 8. Self-healing black-screen watchdog:
 #    If modded dji_glasses ever exits unexpectedly, immediately restore stock DJI UI!

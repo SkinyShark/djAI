@@ -387,6 +387,18 @@ cmd_setup() {
                 lk_send_cmd "mw 0x7302a860 0x0a02f04f" 60000 >/dev/null
                 lk_send_cmd "mw 0x7302a890 0xd10fa00e" 60000 >/dev/null
                 log_msg "L1C2 continuous 5.8 GHz RX lock applied (rx_state=2 100%)"
+                # Experimental, OFF by default: stop the receiver's random 6 ms DMA
+                # pauses at their source instead of concealing them afterwards.
+                # Switch on:  touch /data/local/tmp/odji/rx_nostall   (then re-enter analog)
+                # Switch off: rm that file and reboot (RAM only, a reboot is always stock).
+                # Only reached on the firmware build verified by the guard above; the
+                # word found before the write is logged so it can be put back by hand.
+                if [ -f "$ODJI_DIR/rx_nostall" ]; then
+                    pre_ns="$(lk_send_cmd "dw 0x730572e4 1" 200000 | tr -d '\r' | tail -n 2 | tr '\n' ' ')"
+                    lk_send_cmd "mw 0x730572e4 0xbf00bf00" 60000 >/dev/null
+                    post_ns="$(lk_send_cmd "dw 0x730572e4 1" 200000 | tr -d '\r' | tail -n 2 | tr '\n' ' ')"
+                    log_msg "rx_nostall (experimental): before [$pre_ns] after [$post_ns]"
+                fi
             fi
         else
             lk_send_cmd "mw 0x71047e30 0x00000000" 60000 >/dev/null
