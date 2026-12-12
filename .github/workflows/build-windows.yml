@@ -49,9 +49,13 @@ jobs:
           else
             SB="$BR"
           fi
+          LABEL="${SB:-main}"
+          # GitHub artifact names forbid / : < > | * ? \ etc. -> sanitize for the name.
+          SAFE="$(printf '%s' "$LABEL" | tr '/:<>|*?\\ ' '-')"
           echo "branch=$SB" >> "$GITHUB_OUTPUT"
-          echo "label=${SB:-main}" >> "$GITHUB_OUTPUT"
-          echo "Goggles-code source branch: ${SB:-main}"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "safe_label=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "Goggles-code source branch: $LABEL (artifact label: $SAFE)"
 
       - uses: actions/setup-python@v5
         with:
@@ -111,7 +115,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: djAI-Windows-${{ steps.stage.outputs.label }}
+          name: djAI-Windows-${{ steps.stage.outputs.safe_label }}
           path: djAI-Windows.zip
           if-no-files-found: error
 
