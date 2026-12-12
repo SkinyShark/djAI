@@ -1100,7 +1100,7 @@ def build_gui():
     def hide_card():
         card_fr.pack_forget()
         if not hero_cv.winfo_ismapped():      # the big start button comes back
-            hero_fr.config(height=76)
+            hero_fr.config(height=82)
             hero_cv.pack(fill="x")
 
     def show_card(c):
@@ -1192,7 +1192,7 @@ def build_gui():
         badge, title = TILE_UI.get(key, ("•", STEPS[key]["label"].strip()))
         desc = HERO_DESC if kind == "hero" else SHORT_DESC.get(
             key, STEPS[key].get("desc", ""))
-        h = {"hero": 76, "tile": 84, "mini": 48}[kind]
+        h = {"hero": 82, "tile": 92, "mini": 52}[kind]
         cv = tk.Canvas(parent, height=h, bg=_bg_of(parent),
                        highlightthickness=0, bd=0, cursor="hand2")
         st = {"hover": False}
@@ -1292,7 +1292,7 @@ def build_gui():
                 padx=(0 if i == 0 else 6, 0 if i == len(keys) - 1 else 6))
         return row
 
-    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=76)
+    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=82)
     hero_fr.pack(fill="x")
     hero_cv = make_tile(hero_fr, "auto_connect", "hero")
     hero_cv.pack(fill="x")
@@ -2154,7 +2154,12 @@ def build_gui():
     # then only engages on a screen too short to fit everything -- never on a
     # normal display. (macOS/Aqua ignores maxsize, so we set geometry explicitly.)
     root.update_idletasks()
-    _cap_h = max(620, _scrh - 80)
+    # Leave room for the OS chrome so the window fits the usable WORK AREA, not
+    # the raw screen: Windows has a taskbar + title bar (and DPI scaling makes the
+    # logical screen short), macOS only the menu bar. Otherwise the bottom of the
+    # page sits under the taskbar and merely looks like it needs scrolling.
+    _margin = 112 if sys.platform == "win32" else 80
+    _cap_h = max(560, _scrh - _margin)
     for _ in range(3):
         try:
             _overflow = mid.winfo_reqheight() - mid_canvas.winfo_height()
@@ -2162,11 +2167,25 @@ def build_gui():
             _overflow = 0
         if _overflow > 1 and _winh < _cap_h:
             _winh = min(_cap_h, _winh + _overflow)
-            root.geometry(f"920x{_winh}+60+24")
+            root.geometry(f"920x{_winh}+60+16")
             root.update_idletasks()
         else:
             break
-    root.geometry(f"920x{_winh}+60+24")
+    # If the page STILL overflows (a short or heavily DPI-scaled screen), shrink
+    # the one elastic element -- the ACTIVITY log -- so the page fits WITHOUT ever
+    # scrolling, which the fixed tiles must never do. The tiles keep their padding.
+    try:
+        root.update_idletasks()
+        _ov = mid.winfo_reqheight() - mid_canvas.winfo_height()
+        if _ov > 1:
+            _lh = int(log_txt.cget("height"))
+            _line = max(12, log_txt.winfo_reqheight() // max(1, _lh))
+            _drop = (_ov + _line - 1) // _line
+            log_txt.config(height=max(3, _lh - _drop))
+            root.update_idletasks()
+    except Exception:
+        pass
+    root.geometry(f"920x{_winh}+60+16")
     root.maxsize(3000, _winh)
 
     root.protocol("WM_DELETE_WINDOW", on_close)
