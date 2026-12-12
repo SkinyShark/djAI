@@ -107,8 +107,7 @@ One window with big buttons. Every step shows a live log, and a help card tells 
 | **Computer screen to goggles** | Computer → goggles, live. For flying a simulator in the goggles. |
 
 - The app notices on its own when you unplug and replug the goggles.
-- `adb` is downloaded automatically on first use.
-- The video buttons need **`ffmpeg`**, which is **not** included. Connecting, testing, installing and uninstalling work without it. On macOS: `brew install ffmpeg`. The app tells you when it is missing.
+- `adb` and `ffmpeg` are downloaded automatically the first time a button needs them, and checked against a fixed checksum. You do not have to install anything yourself. *(Automatic `ffmpeg` download needs an app version newer than 1.0.3.)*
 - A diagnostics log is written to `~/djAI_installer.log`. Attach it when you report a problem.
 
 ---

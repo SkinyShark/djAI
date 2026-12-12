@@ -1478,6 +1478,10 @@ def build_gui():
                 # local / PATH) -- avoids re-downloading what we ship.
                 if step.get("needs_toolya") and not toolya_path:
                     _want.append("toolya")
+                # MP4 download re-encodes with ffmpeg; the step itself lists no
+                # needs (AVI works without it), so ask for it only in that case.
+                if step_key == "video_pull" and running.get("fmt") == "mp4":
+                    _want.append("ffmpeg")
                 for _bin in _want:
                     if not _deps.have(_bin) and _deps.can_install(_bin):
                         q.put(("line", f"[i] getting {_bin} (one-time download)…"))

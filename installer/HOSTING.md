@@ -33,7 +33,7 @@ Put these into a staging dir (any that apply):
 | file                 | source                                                    |
 |----------------------|-----------------------------------------------------------|
 | `toolya`             | `tools/bin/toolya` (clean rebuild, §1)                    |
-| `ffmpeg`             | static arm64 build (osxexperts.net / openaudible), `otool -L` shows only system libs |
+| `ffmpeg`             | **not hosted by us any more** — `installer/deps.py` pins the ffmpeg-static project's release `b6.1.1` (macOS arm64/x64, Windows x64) by SHA-256 and the app downloads it from there on first use |
 | `ffplay` (optional)  | static arm64 w/ SDL — only if you want the native window; else the app uses the browser viewer |
 | `libusb-1.0.0.dylib` (optional) | normally bundled in the app with pyusb; host only if needed |
 

@@ -62,6 +62,7 @@ def platform_key() -> tuple[str, str]:
 # sha256 "" means "not pinned yet" -> that component can't be auto-installed
 # until we fill it (so we never install an unverified binary).
 _PT = "https://dl.google.com/android/repository/platform-tools_r35.0.2-{os}.zip"
+_FFS = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/"
 
 DEPS: dict = {
     ("darwin", "arm64"): {
@@ -73,9 +74,13 @@ DEPS: dict = {
             "sha256": "1820078db90bf21628d257ff052528af1c61bb48f754b3555648f5652fa35d78",
             "members": {"platform-tools/adb": "adb"},
         },
+        # ffmpeg: static build (libx264 + avfoundation, system libs only) from the
+        # ffmpeg-static project's versioned GitHub release. Pinned by SHA-256; we
+        # do not redistribute it -- the app fetches it from that release.
+        "ffmpeg":  {"provides": ["ffmpeg"],  "kind": "file", "as": "ffmpeg",
+                    "url": _FFS + "ffmpeg-darwin-arm64",
+                    "sha256": "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584"},
         # Hosted as release assets (filled when uploaded):
-        "ffmpeg":  {"provides": ["ffmpeg"],  "kind": "zip", "url": "", "sha256": "",
-                    "members": {"ffmpeg": "ffmpeg"}},
         "ffplay":  {"provides": ["ffplay"],  "kind": "zip", "url": "", "sha256": "",
                     "members": {"ffplay": "ffplay"}},
         "libusb":  {"provides": ["libusb-1.0.0.dylib"], "kind": "file",
@@ -87,6 +92,10 @@ DEPS: dict = {
 # x86_64 macOS mirrors arm64 but with its own URLs/hashes (filled later).
 DEPS[("darwin", "x86_64")] = {k: dict(v) for k, v in DEPS[("darwin", "arm64")].items()}
 DEPS[("darwin", "x86_64")]["adb"] = dict(DEPS[("darwin", "arm64")]["adb"])
+DEPS[("darwin", "x86_64")]["ffmpeg"] = {
+    "provides": ["ffmpeg"], "kind": "file", "as": "ffmpeg",
+    "url": _FFS + "ffmpeg-darwin-x64",
+    "sha256": "ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894"}
 
 # ---- Windows (x86_64) ------------------------------------------------------
 # adb.exe needs AdbWinApi.dll + AdbWinUsbApi.dll beside it, so we extract all
@@ -105,9 +114,11 @@ DEPS[("win32", "x86_64")] = {
             "platform-tools/AdbWinUsbApi.dll": "AdbWinUsbApi.dll",
         },
     },
+    # ffmpeg: same pinned ffmpeg-static release as macOS (plain .exe download).
+    "ffmpeg":  {"provides": ["ffmpeg"], "kind": "file", "as": "ffmpeg.exe",
+                "url": _FFS + "ffmpeg-win32-x64",
+                "sha256": "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"},
     # Hosted as release assets (filled when uploaded), like macOS:
-    "ffmpeg":  {"provides": ["ffmpeg"], "kind": "zip", "url": "", "sha256": "",
-                "members": {"ffmpeg.exe": "ffmpeg.exe"}},
     "ffplay":  {"provides": ["ffplay"], "kind": "zip", "url": "", "sha256": "",
                 "members": {"ffplay.exe": "ffplay.exe"}},
     # libusb-1.0.dll is bundled into the build by the spec (like the dylib on
