@@ -1243,13 +1243,38 @@ rm -rf /vendor/odji /vendor/lib64/libodji_boot.so""", keep_ro=False)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _live_gps_is_djai_patched(adb: Adb) -> bool:
+    """True only if the live /vendor/lib64/gps.default.so carries djAI's OWN patch
+    marker (NEW_NEEDED = /vendor/odji/b.so). A stock library, or a device carrying
+    a DIFFERENT analog mod (e.g. AnalG3N, which uses another needed-lib slot),
+    returns False -- so djAI never rewrites a /vendor it did not patch."""
+    try:
+        BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+        probe = BACKUPS_DIR / "uninstall_probe_gps.so"
+        adb.pull("/vendor/lib64/gps.default.so", probe)
+        raw = probe.read_bytes()
+        return len(raw) >= 4 and raw[:4] == b"\x7fELF" and NEW_NEEDED in raw
+    except Exception:
+        return False
+
+
 def run_uninstall(adb: Adb, dry_run: bool, assume_yes: bool) -> None:
     info("Starting full uninstall (restoring 100% factory stock /vendor)...")
     if dry_run:
         run_restore_backup(adb, None, dry_run=True, assume_yes=assume_yes)
         return
-    check_vendor_writable(adb)
     has_uninst = adb.shell("[ -x /vendor/odji/uninstall.sh ] && echo YES || echo NO", check=False).stdout.strip()
+    # SAFETY GATE: only ever touch /vendor if djAI actually installed on THESE
+    # goggles -- its on-device uninstaller is present, OR the live gps.default.so
+    # still carries djAI's own patch marker. Otherwise refuse, so running
+    # "uninstall" on stock goggles, or on a device carrying a different analog mod
+    # (e.g. AnalG3N), never remounts, rewrites, or reconstructs /vendor.
+    if has_uninst != "YES" and not _live_gps_is_djai_patched(adb):
+        ok("No djAI install found on these goggles — nothing to uninstall.")
+        info("/vendor was NOT modified. If a different analog mod is installed, "
+             "use ITS own uninstaller (do not uninstall it with djAI).")
+        return
+    check_vendor_writable(adb)
     if has_uninst == "YES":
         r = adb.shell("/system/bin/sh /vendor/odji/uninstall.sh", check=False, timeout=30)
         print(r.stdout)
