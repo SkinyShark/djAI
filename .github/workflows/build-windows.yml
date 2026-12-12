@@ -78,6 +78,23 @@ jobs:
           print("staged wdi-simple.exe (WinUSB auto-driver), sha256 ok")
           EOF
 
+      # SELinux Permissive on the goggles needs toolya (a DUML /dev/mem devmem
+      # write su cannot do). toolya is the AGPL grom-labs tool, built from pinned
+      # source via its pure-Rust nusb backend (WinUSB on Windows). windows-latest
+      # ships Rust. The .exe is dropped in tools/bin so the spec can bundle it.
+      - name: Build toolya.exe (grom-labs, pinned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          TOOLYA_REF=62ad6ab50431ee711fc8c3356bfe6cfcd58458cf
+          git clone --filter=blob:none https://github.com/grom-labs/toolya.git _toolya
+          git -C _toolya checkout "$TOOLYA_REF"
+          cargo build --release --manifest-path _toolya/Cargo.toml
+          mkdir -p tools/bin
+          cp _toolya/target/release/toolya.exe tools/bin/toolya.exe
+          ./tools/bin/toolya.exe --version || true
+          ls -l tools/bin/toolya.exe
+
       - name: Build djAI.exe (PyInstaller)
         run: pyinstaller --clean --noconfirm installer/djai_win.spec
         env:

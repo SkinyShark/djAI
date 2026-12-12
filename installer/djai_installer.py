@@ -1373,6 +1373,8 @@ def build_gui():
             except Exception:
                 pass
         home = Path.home()
+        # On Windows the binary is toolya.exe; try that suffix first, then bare.
+        _sfx = (".exe", "") if sys.platform == "win32" else ("",)
         for cand in (
             REPO / "tools" / "bin" / "toolya",      # bundled with the app
             REPO / "vendor" / "toolya",
@@ -1381,9 +1383,11 @@ def build_gui():
             home / "dji-goggles3-pc-display" / "bin" / "toolya",
             home / "Downloads" / "dji-goggles3-pc-display" / "bin" / "toolya",
         ):
-            if cand.exists():
-                return str(cand)
-        return shutil.which("toolya") or ""
+            for _s in _sfx:
+                c = cand.parent / (cand.name + _s)
+                if c.exists():
+                    return str(c)
+        return shutil.which("toolya") or shutil.which("toolya.exe") or ""
     toolya_path = resolve_toolya()
     run_env = dict(os.environ)
     # The goggles code shipped inside the app (bundle) / repo (dev): STAGE_FROM_MAIN

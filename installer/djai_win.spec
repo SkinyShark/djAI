@@ -42,6 +42,12 @@ datas += collect("sdr", "sdr")
 datas += collect("mods", "mods")
 # AGPL: if a toolya binary is ever shipped, its LICENSE/NOTICE must ride along.
 datas += collect("installer/licenses", "installer/licenses")
+# toolya.exe is built in CI under tools/bin (which collect() skips); bundle it
+# explicitly so the app can set SELinux Permissive on Windows. resolve_toolya()
+# finds it at _MEIPASS/tools/bin/toolya.exe.
+_toolya_exe = REPO / "tools" / "bin" / "toolya.exe"
+if _toolya_exe.exists():
+    datas += [(str(_toolya_exe), "tools/bin")]
 
 # TEST builds can bake installer/.stage_branch so the app pulls the goggles code
 # from that branch (e.g. develop) instead of main -- for a private test .exe.
