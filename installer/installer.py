@@ -440,9 +440,18 @@ def ensure_selinux_permissive_via_toolya(adb: Adb) -> bool:
         warn(f"toolya could not run ({e}).")
     finally:
         subprocess.run([adb.adb_bin, "start-server"], capture_output=True, timeout=15)
-    # Re-establish the adb connection after the server bounce.
-    for _ in range(15):
+    # Re-establish the adb connection after the server bounce. The toolya USB
+    # claim usually drops the device to "offline" -- so actively reconnect it
+    # (adb reconnect offline) before probing, else the su write that follows this
+    # call fails with "device offline" and the whole install/uninstall aborts even
+    # though SELinux is now Permissive.
+    for _ in range(20):
         time.sleep(1)
+        try:
+            subprocess.run([adb.adb_bin, "reconnect", "offline"],
+                           capture_output=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
         devs = adb.devices()
         if devs:
             adb.serial = adb.serial if (adb.serial and adb.serial in devs) else devs[0]
