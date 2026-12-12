@@ -2074,7 +2074,7 @@ def build_gui():
         def _check():
             try:
                 r = subprocess.run(["adb", "get-state"], capture_output=True,
-                                   text=True, timeout=4, env=run_env)
+                                   text=True, timeout=4, env=run_env, **_NOWIN)
                 adb_state = (r.stdout or "").strip()
             except Exception:
                 adb_state = ""
@@ -2083,7 +2083,8 @@ def build_gui():
             else:
                 try:
                     g = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
-                                       capture_output=True, text=True, timeout=4)
+                                       capture_output=True, text=True, timeout=4,
+                                       **_NOWIN)
                     now = "present" if "Goggles3" in (g.stdout or "") else "absent"
                 except Exception:
                     now = "absent"
