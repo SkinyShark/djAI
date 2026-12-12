@@ -41,7 +41,7 @@ It is free and open source, and it will stay that way. If it makes your flying a
 
 | | |
 |---|---|
-| **About 30 ms glass-to-glass** | Measured with a filmed millisecond timer: samples of 29–35 ms (see [the measurement](#-lower-glass-to-glass-latency--measured-40--33-ms)). |
+| **About 30 ms glass-to-glass** | Measured with a millisecond timer filmed at 240 fps: samples of 29–35 ms (see [the measurement](#-lower-glass-to-glass-latency--measured-40--33-ms)). |
 | **59–60 fps NTSC** | On a good signal. A weak signal drops to about 48–57. |
 | **One app for macOS** | Download, open, plug in the goggles. Try it in RAM or install it permanently. Windows is coming. |
 | **Live antenna diversity** | Keeps switching to the best antenna for a clean, colourful picture. |
@@ -173,14 +173,14 @@ This fork tracks, **per surface**, the rows each buffer still owes and paints on
 - **Blit `~6.9 ms` → `~2.2 ms`**, SHM-commit → OLED repush `~7 ms` → `~3 ms`, view loop `90` → `210 fps` in the clean 4-strip steady state — about **4–5 ms off** the software critical path.
 - A live **`lat_ms_avg` / `lat_ms_max`** counter was added to the daemon's `analog.status` (`sdr/s2_sdr_daemon.c`); it times our own path only (USB-in → demod/TBC → blit, not camera/VTX or the panel), so the win is observable on-device.
 
-**Measured glass-to-glass** (camera → VTX → goggles), filmed with a phone — a giant millisecond timer on a screen is captured by the analog camera and shown in the eyepiece; in each video frame *screen digit − eyepiece digit* is the full-chain latency:
+**Measured glass-to-glass** (camera → VTX → goggles), filmed with a phone at **240 fps** — a giant millisecond timer on a screen is captured by the analog camera and shown in the eyepiece; in each video frame *screen digit − eyepiece digit* is the full-chain latency:
 
 | | Before (v9.1 path) | After (this fork) |
 |---|---|---|
 | **Glass-to-glass** | **~40 ms** | **~33 ms** |
 | of which, software path | ~8 ms | **~4 ms** |
 
-Clean sample pairs after the change: `690/657 = 33 ms`, `324/289 = 35 ms`, `457/~428 ≈ 29 ms`. The remaining ~33 ms is camera + analog field time + panel — hardware, not software. *(Phone at 30 fps plus analog field jitter put this method's resolution at roughly ±16 ms, so read the ~7 ms drop as "clearly lower" — corroborated by the on-device blit numbers above — not as an exact figure.)*
+Clean sample pairs after the change: `690/657 = 33 ms`, `324/289 = 35 ms`, `457/~428 ≈ 29 ms`. The remaining ~33 ms is camera + analog field time + panel — hardware, not software. *(Filmed at 240 fps, so one video frame is about 4 ms. With the analog field jitter on top, read the figures as accurate to a few milliseconds; the on-device blit numbers above point the same way.)*
 
 ### 📼 In-Goggles Recordings Player — watch your DVR clips on the goggles, no PC needed
 
