@@ -889,6 +889,18 @@ def prepare_gps_hook(adb: Adb, backup_dir: Path, force_reinstall: bool = False) 
                 "/vendor/lib64/gps.default.so — aborting safely!"
             )
 
+    # Clean-state guard: only ever capture a backup from, and patch on top of, a
+    # library that is verified stock. If the live gps.default.so is not clean stock
+    # (e.g. already patched by another analog mod that kept the libandroid_net.so
+    # slot), refuse -- never save a foreign-patched file as our "stock" backup
+    # (that would poison every future restore) and never stack a second patch.
+    if not is_valid_stock_gps(raw):
+        raise SystemExit(
+            "ABORT: /vendor/lib64/gps.default.so is not a clean stock library — it "
+            "may already be patched by a different analog mod. Restore stock "
+            "firmware (DJI Assistant 2) before installing djAI."
+        )
+
     stock_path = backup_dir / "gps.default.so.stock"
     stock_path.write_bytes(raw)
     (backup_dir / "SHA256SUMS.txt").write_text(
@@ -932,6 +944,24 @@ def run_install(
     force_reinstall: bool = False,
 ) -> None:
     check_device_compatibility(adb, skip_fw_check, assume_yes)
+
+    # Clean-device gate: a fresh permanent install only proceeds on goggles that
+    # carry no analog mod yet. If /vendor already holds an install (djAI's own or a
+    # foreign one), stop -- a repair must go through --reinstall, and a different
+    # mod must be removed with its own uninstaller and rebooted to stock first.
+    # Skipped for --reinstall, which is the intended path for an existing install.
+    if not force_reinstall:
+        dirty = adb.shell(
+            "( [ -d /vendor/odji ] || [ -e /vendor/lib64/libodji_boot.so ] ) && echo DIRTY || echo CLEAN",
+            check=False,
+        ).stdout.strip()
+        if dirty == "DIRTY":
+            raise SystemExit(
+                "ABORT: these goggles are not clean — an analog mod is already "
+                "installed (/vendor/odji present). If it is djAI, use Repair / "
+                "reinstall. If it is a different mod, uninstall it with its own tool "
+                "and reboot to stock before installing djAI."
+            )
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_ser = re.sub(r"[^A-Za-z0-9_-]", "_", adb.serial or "g3")

@@ -1430,6 +1430,51 @@ def build_gui():
         root.wait_window(dlg)
         return choice["v"]
 
+    def confirm_ready(step_key):
+        """Modal shown before any goggles-writing step: the user must affirm the
+        goggles run the current tested firmware AND carry no other analog mod,
+        before anything is deployed. Returns True to proceed, False to cancel.
+        The firmware version is deliberately NOT named here."""
+        dlg = tk.Toplevel(root)
+        dlg.title("Quick check")
+        dlg.configure(bg=C_PANEL)
+        dlg.transient(root)
+        dlg.resizable(False, False)
+        result = {"ok": False}
+        tk.Label(dlg, text="Before continuing", font=f_cardt, fg=C_ACCENT,
+                 bg=C_PANEL).pack(padx=26, pady=(20, 6))
+        tk.Label(dlg,
+                 text="Please confirm both are true:\n\n"
+                      "•  Your goggles run the current tested firmware\n"
+                      "    (the version this release was built for).\n\n"
+                      "•  The goggles are clean — no other analog mod is\n"
+                      "    installed. If one is, uninstall it with its own\n"
+                      "    tool and reboot to stock first.\n\n"
+                      "Continue only if both are true.",
+                 font=f_card, fg=C_MUTED, bg=C_PANEL, justify="left").pack(
+                     padx=26, pady=(0, 16))
+        row = tk.Frame(dlg, bg=C_PANEL)
+        row.pack(padx=22, pady=(0, 20))
+
+        def done(v):
+            result["ok"] = v
+            dlg.destroy()
+
+        clickable(row, "Yes — both are true", "#06161b", C_ACCENT, C_ACCENT2,
+                  lambda: done(True), anchor="center", padx=22, pady=8).pack(
+                      side="left", padx=6)
+        clickable(row, "Cancel", C_TEXT, C_PANEL2, "#27505b",
+                  lambda: done(False), anchor="center", padx=22, pady=8).pack(
+                      side="left", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - dlg.winfo_width()) // 2
+        y = root.winfo_rooty() + 130
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        dlg.grab_set()
+        root.wait_window(dlg)
+        return result["ok"]
+
     def run_step(step_key):
         if running["flag"]:
             return
@@ -1471,6 +1516,14 @@ def build_gui():
                          "  Windows: ffmpeg.org/download  (ffmpeg.exe in PATH)"],
                         color=C_WARN, buttons=(("OK", "dismiss"),)))
                     return
+        # Pre-run safety confirm for the two goggles-writing paths: the user must
+        # affirm the goggles are on the current tested firmware AND clean (no other
+        # analog mod) before anything is deployed. Belt-and-suspenders -- installer.py
+        # and the RAM script also gate firmware / clean-state on the device itself.
+        if step_key in ("install", "ramtest") and not DEMO:
+            if not confirm_ready(step_key):
+                return
+
         # File/folder picker, resolved on the UI thread before the worker runs.
         running["pick"] = ""
         if step.get("pick") and not DEMO:
