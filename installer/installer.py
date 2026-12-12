@@ -1300,9 +1300,14 @@ def run_uninstall(adb: Adb, dry_run: bool, assume_yes: bool) -> None:
     # "uninstall" on stock goggles, or on a device carrying a different analog mod
     # (e.g. AnalG3N), never remounts, rewrites, or reconstructs /vendor.
     if has_uninst != "YES" and not _live_gps_is_djai_patched(adb):
-        ok("No djAI install found on these goggles — nothing to uninstall.")
-        info("/vendor was NOT modified. If a different analog mod is installed, "
-             "use ITS own uninstaller (do not uninstall it with djAI).")
+        # Marker: the GUI shows a clear "nothing to uninstall" card instead of a
+        # misleading success card. Keep this message free of success keywords
+        # (stock/restored/uninstall/complete).
+        print("[djai-nothing-installed]")
+        ok("No permanent djAI install found — nothing to remove; /vendor was not touched.")
+        info("A RAM test writes nothing permanent: restart the goggles, or use "
+             "'Stop / revert (RAM)'. If a DIFFERENT analog mod is installed, use "
+             "ITS own uninstaller.")
         return
     check_vendor_writable(adb)
     if has_uninst == "YES":

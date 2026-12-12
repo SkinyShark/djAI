@@ -492,6 +492,19 @@ STEPS = {
     "ramtest": {
         "label": "2  Test analog  (RAM, no reboot)",
         "desc":  "Load djAI into RAM only. Nothing is written permanently.",
+        # SELinux is Enforcing on stock goggles (and again after every reboot),
+        # which blocks the volatile deploy even as root (mkdir -> Permission
+        # denied). Set it Permissive via toolya first -- the same step the guided
+        # start uses -- so "Test analog" works on its own instead of silently
+        # needing the guided button. Permissive is RAM-only; a reboot restores it.
+        "needs_toolya": True,
+        "pre_shell": (
+            'adb kill-server >/dev/null 2>&1; "{TOOLYA}" selinux permissive --yes; '
+            'adb start-server >/dev/null 2>&1; sleep 2; adb reconnect >/dev/null 2>&1; sleep 1; '
+            'if [ "$(adb get-state 2>/dev/null)" != "device" ]; then '
+            'echo "[!] ADB dropped after setting SELinux Permissive (normal on these goggles)."; '
+            'echo "[!] Replug the USB-C cable once, then click Test analog again."; exit 7; fi'
+        ),
         "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh"),
         "success": ["session ready", "ready"],
         "on_success": card(
@@ -504,6 +517,23 @@ STEPS = {
              "Note: this does NOT survive a restart. For a permanent install,",
              "click \"Install djAI\" afterwards."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
+    },
+    "ramstop": {
+        "label": "Stop / revert (RAM)",
+        "desc":  "Revert RF to stock O4 and restore the stock UI — no reboot.",
+        # RAM sessions are volatile (a reboot already restores stock), but this
+        # stops the running daemon and reverts RF + UI right away without a reboot.
+        # Harmless if nothing is running (pkill || true). Not for /vendor installs:
+        # those use Uninstall.
+        "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh --stop"),
+        "success": ["restored", "stock", "done"],
+        "on_success": card(
+            "Reverted to stock O4",
+            ["The analog RAM session is stopped: RF is back to stock DJI O4",
+             "digital and the stock UI is restored.",
+             "",
+             "Nothing was permanent — a reboot would do the same."],
+            color=C_OK, buttons=(("OK", "dismiss"),), icon="✓"),
     },
     "install": {
         "label": "3  Install djAI  (permanent)",
@@ -524,7 +554,7 @@ STEPS = {
     },
     "reinstall": {
         "label": "Repair / reinstall",
-        "desc":  "Cleanly reset files, SELinux and crash protection.",
+        "desc":  "Repair the permanent /vendor install (files, SELinux, crash guard).",
         "cmd":   [USB_PY, str(INSTALLER_PY), "--reinstall", "--yes"],
         "success": ["complete", "installed", "success", "repair"],
         "on_success": card(
@@ -535,7 +565,7 @@ STEPS = {
     },
     "uninstall": {
         "label": "Uninstall  (100% stock)",
-        "desc":  "Remove djAI, restore the original /vendor.",
+        "desc":  "Remove the permanent /vendor install, restore stock (not for RAM).",
         "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --uninstall --yes"),
         "success": ["stock", "restored", "uninstall", "complete"],
         "on_success": card(
@@ -1026,6 +1056,7 @@ def build_gui():
         "auto_connect": ("▶", "Start analog"),
         "status":       ("1", "Connect & status"),
         "ramtest":      ("1", "Test analog"),
+        "ramstop":      ("■", "Stop / revert (RAM)"),
         "install":      ("2", "Install djAI"),
         "reinstall":    ("↻", "Repair / reinstall"),
         "uninstall":    ("✕", "Uninstall"),
@@ -1035,6 +1066,7 @@ def build_gui():
     }
     HERO_DESC = "Guided: connects the goggles and loads djAI. Nothing permanent."
     SHORT_DESC = {
+        "ramstop": "Stop analog & revert to stock O4 — no reboot.",
         "video_live": "Mirror the goggle display to this computer.",
         "video_pull": "Download your DVR clips as MP4 or AVI.",
         "video_screen": "Show this computer's screen in the goggles.",
@@ -1045,6 +1077,22 @@ def build_gui():
             return False
         s = running["step"]
         return s == key or (key == "auto_connect" and s == "auto_deploy")
+
+    # Video features only work once djAI is actually on the goggles, so their
+    # tiles stay LOCKED until a status / install / RAM-test run confirms djAI is
+    # present. update_chips_from() flips this from the device output.
+    VIDEO_KEYS = ("video_live", "video_pull", "video_screen")
+    gate = {"djai": False}
+
+    def set_djai_present(v):
+        v = bool(v)
+        if gate["djai"] == v:
+            return
+        gate["djai"] = v
+        for k in VIDEO_KEYS:
+            b = step_buttons.get(k)
+            if b is not None:
+                b._draw()
 
     def make_tile(parent, key, kind="tile"):
         badge, title = TILE_UI.get(key, ("•", STEPS[key]["label"].strip()))
@@ -1062,8 +1110,10 @@ def build_gui():
                 return
             busy = running["flag"]
             act = is_active(key)
-            hov = st["hover"] and not busy
+            locked = (key in VIDEO_KEYS) and not gate["djai"]
+            hov = st["hover"] and not busy and not locked
             danger = key == "uninstall"
+            cv.config(cursor="arrow" if locked else "hand2")
             if kind == "hero":
                 fill = C_PANEL2 if busy and not act else (
                     "#8fe3f4" if hov else C_ACCENT)
@@ -1080,12 +1130,14 @@ def build_gui():
                     cv.create_text(w - 34, h / 2, text="›", font=f_h1, fill=ink)
                 return
             fill = C_PANEL2 if hov else C_PANEL
-            line = (C_ACCENT if act else (C_ERR if danger and hov else
-                    (C_ACCENT2 if hov else C_LINE)))
+            line = (C_LINE if locked else
+                    (C_ACCENT if act else (C_ERR if danger and hov else
+                     (C_ACCENT2 if hov else C_LINE))))
             rrect(cv, 1, 1, w - 1, h - 1, 18, fill=fill, outline=line,
                   width=2 if act else 1)
-            fg = C_DIM if busy and not act else C_TEXT
-            acc = C_DIM if busy and not act else (C_ERR if danger else C_ACCENT)
+            fg = C_DIM if (locked or (busy and not act)) else C_TEXT
+            acc = C_DIM if (locked or (busy and not act)) else (
+                C_ERR if danger else C_ACCENT)
             if kind == "mini":
                 cv.create_text(24, h / 2, text=badge, font=f_glyph, fill=acc)
                 cv.create_text(46, h / 2, anchor="w", font=f_btn, fill=fg,
@@ -1103,13 +1155,30 @@ def build_gui():
             cv.create_text(64, 34, anchor="w", font=f_btn, fill=fg,
                            text="Working…" if act else title)
             cv.create_text(18, 64, anchor="nw", font=f_desc,
-                           fill=C_DIM if busy and not act else C_MUTED,
-                           text=desc, width=w - 34)
+                           fill=C_DIM if (locked or (busy and not act)) else C_MUTED,
+                           text=("Locked — install or start djAI first"
+                                 if locked else desc),
+                           width=w - 34)
+
+        def _on_click(_e):
+            if running["flag"]:
+                return
+            if (key in VIDEO_KEYS) and not gate["djai"]:
+                show_card(card(
+                    "Install or start djAI first",
+                    ["The video features need djAI on the goggles.",
+                     "",
+                     "Run “Test analog (RAM)” or “Install djAI”, then",
+                     "press “Check status”. These buttons unlock once",
+                     "djAI is detected on the goggles."],
+                    color=C_WARN,
+                    buttons=(("Check status", "status"), ("OK", "dismiss"))))
+                return
+            run_step(key)
 
         cv._draw = draw
         cv.bind("<Configure>", draw)
-        cv.bind("<Button-1>",
-                lambda e: (None if running["flag"] else run_step(key)))
+        cv.bind("<Button-1>", _on_click)
         cv.bind("<Enter>", lambda e: (st.update(hover=True), draw()))
         cv.bind("<Leave>", lambda e: (st.update(hover=False), draw()))
         step_buttons[key] = cv
@@ -1133,9 +1202,11 @@ def build_gui():
     hero_fr.pack(fill="x")
     hero_cv = make_tile(hero_fr, "auto_connect", "hero")
     hero_cv.pack(fill="x")
-    section("Step by step")
-    tile_row(("ramtest", "install"))
-    tk.Frame(btns_fr, bg=C_BG, height=10).pack()
+    section("Test — RAM only (a reboot undoes everything)")
+    tile_row(("ramtest", "ramstop"))
+    section("Install — permanent (writes /vendor)")
+    tile_row(("install",))
+    tk.Frame(btns_fr, bg=C_BG, height=8).pack()
     tile_row(("reinstall", "uninstall"), "mini")
     section("Video")
     tile_row(("video_live", "video_pull", "video_screen"))
@@ -1212,8 +1283,14 @@ def build_gui():
             set_chip("selinux", "SELinux: Enforcing", C_WARN)
         if "install: stock" in low or ("stock" in low and "installed" not in low):
             set_chip("install", "Install: Stock", C_MUTED)
+            set_djai_present(False)
         elif "installed" in low or "installation complete" in low:
             set_chip("install", "Install: djAI", C_OK)
+            set_djai_present(True)
+        # A live RAM session makes djAI usable for video even without a permanent
+        # install -> unlock the video tiles on a Session-Ready / analog-RF signal.
+        if "session ready" in low or "rf-state: analog" in low:
+            set_djai_present(True)
 
     # ---- worker -----------------------------------------------------------
     # toolya path (SELinux permissive). Never hard-coded in the repo (stays out
@@ -1674,6 +1751,18 @@ def build_gui():
                 return
             log("✓ djAI active (no replug needed)", "ok")
             show_card(done)
+            return
+        # Uninstall on goggles with no permanent install (e.g. after only a RAM
+        # test): the backend touches nothing and emits this marker. Show a clear
+        # card instead of the misleading "Uninstalled — restored" success card.
+        if "[djai-nothing-installed]" in output and not running.get("stopped"):
+            show_card(card(
+                "Nothing to uninstall",
+                ["No permanent djAI install was found — /vendor was not touched.",
+                 "",
+                 "A RAM test writes nothing permanent: just restart the goggles,",
+                 "or use “Stop / revert (RAM)” to end it right away."],
+                color=C_OK, buttons=(("OK", "dismiss"),), icon="✓"))
             return
         ok, c = classify(step_key, output, returncode)
         step = STEPS.get(step_key, {})
