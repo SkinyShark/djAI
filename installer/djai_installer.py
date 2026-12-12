@@ -487,6 +487,21 @@ def STAGE_FROM_MAIN(run_cmd):
     )
 
 
+# Permanent install / uninstall dispatch. installer.py is already cross-platform
+# (pyusb DUML + adb, bundled payload), so on Windows we run it straight from the
+# bundle -- the only non-portable part was STAGE_FROM_MAIN's /bin/sh staging that
+# fetches the goggles code from main (git/curl/tar), which cmd.exe cannot run.
+# macOS keeps that staging, so its from-main install behaviour is unchanged;
+# Windows installs the version the app ships, exactly like "Test analog" does.
+if sys.platform == "win32":
+    _INSTALL_RUN = {"cmd": py_argv(INSTALLER_PY, "--yes")}
+    _UNINSTALL_RUN = {"cmd": py_argv(INSTALLER_PY, "--uninstall", "--yes")}
+else:
+    _INSTALL_RUN = {"shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --yes")}
+    _UNINSTALL_RUN = {
+        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --uninstall --yes")}
+
+
 STEPS = {
     "auto_connect": {
         "label": "▶  Start analog (guided)  —  djAI onto the goggles",
@@ -589,7 +604,7 @@ STEPS = {
     "install": {
         "label": "3  Install djAI  (permanent)",
         "desc":  "Write permanently to /vendor. Survives a restart.",
-        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --yes"),
+        **_INSTALL_RUN,
         "success": ["installation complete", "installed", "success"],
         "on_success": card(
             "Installed — now restart",
@@ -606,7 +621,7 @@ STEPS = {
     "reinstall": {
         "label": "Repair / reinstall",
         "desc":  "Repair the permanent /vendor install (files, SELinux, crash guard).",
-        "cmd":   [USB_PY, str(INSTALLER_PY), "--reinstall", "--yes"],
+        "cmd":   py_argv(INSTALLER_PY, "--reinstall", "--yes"),
         "success": ["complete", "installed", "success", "repair"],
         "on_success": card(
             "Repaired — restart",
@@ -617,7 +632,7 @@ STEPS = {
     "uninstall": {
         "label": "Uninstall  (100% stock)",
         "desc":  "Remove the permanent /vendor install, restore stock (not for RAM).",
-        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --uninstall --yes"),
+        **_UNINSTALL_RUN,
         "success": ["stock", "restored", "uninstall", "complete"],
         "on_success": card(
             "Uninstalled — restart",
