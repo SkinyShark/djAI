@@ -7,6 +7,7 @@ No analog module, no dongle, receive-only. Connect, load, go fly.
 
 <p>
   <a href="https://github.com/SkinyShark/djAI/releases/latest/download/djAI.dmg"><img src="https://img.shields.io/badge/Download-djAI.dmg%20(macOS)-2563EB?style=for-the-badge" alt="Download djAI.dmg"></a>
+  <a href="https://github.com/SkinyShark/djAI/releases/latest/download/djAI-Windows.zip"><img src="https://img.shields.io/badge/Download-djAI--Windows.zip-2563EB?style=for-the-badge" alt="Download djAI-Windows.zip"></a>
 </p>
 <p>
   <a href="https://github.com/SkinyShark/djAI/releases/latest"><img src="https://img.shields.io/github/v/release/SkinyShark/djAI?style=flat-square&label=Release" alt="Latest release"></a>
@@ -43,7 +44,7 @@ It is free and open source, and it will stay that way. If it makes your flying a
 |---|---|
 | **About 30 ms glass-to-glass** | Measured with a millisecond timer filmed at 240 fps: samples of 29–35 ms (see [the measurement](#-lower-glass-to-glass-latency--measured-40--33-ms)). |
 | **59–60 fps NTSC** | On a good signal. A weak signal drops to about 48–57. |
-| **One app for macOS** | Download, open, plug in the goggles. Try it in RAM or install it permanently. Windows is coming. |
+| **One app for macOS and Windows** | Download, open, plug in the goggles. Try it in RAM or install it permanently. The Windows build is new. |
 | **Live antenna diversity** | Keeps switching to the best antenna for a clean, colourful picture. |
 | **Video in** | Computer screen → goggles, live. Fly your simulator in the goggles. |
 | **Video out** | Goggles → computer, live. Watch the analog feed on your screen. |
@@ -60,14 +61,20 @@ It is free and open source, and it will stay that way. If it makes your flying a
 **What you need**
 
 - **DJI Goggles 3** on firmware **`01.00.1600`** (update first with DJI Assistant 2 if yours is older)
-- A **Mac with Apple Silicon** (M1 or newer)
+- A **Mac with Apple Silicon** (M1 or newer) **or** a **Windows PC** (64-bit)
 - A **USB-C cable**
 
-**Install the app**
+**Install the app — macOS**
 
 1. **[Download `djAI.dmg`](https://github.com/SkinyShark/djAI/releases/latest/download/djAI.dmg)**.
 2. Open it and drag **djAI** onto **Applications**.
-3. First start: djAI is not notarized by Apple yet. If macOS says *"unidentified developer"*, open **System Settings → Privacy & Security**, scroll down and click **"Open Anyway"**. You only do this once.
+3. First start: djAI is not notarized by Apple. If macOS says *"unidentified developer"*, open **System Settings → Privacy & Security**, scroll down and click **"Open Anyway"**. You only do this once.
+
+**Install the app — Windows** *(first Windows build, feedback welcome)*
+
+1. **[Download `djAI-Windows.zip`](https://github.com/SkinyShark/djAI/releases/latest/download/djAI-Windows.zip)**, right-click → **Extract All**.
+2. Open the `djAI` folder and run **`djAI.exe`**. If SmartScreen appears: **More info → Run anyway** (once).
+3. On the very first connect click **"Set up USB driver"** and confirm the Windows admin prompt (once). Then replug the goggles.
 
 **Fly**
 
@@ -98,7 +105,8 @@ One window with big buttons. Every step shows a live log, and a help card tells 
 | **Computer screen to goggles** | Computer → goggles, live. For flying a simulator in the goggles. |
 
 - The app notices on its own when you unplug and replug the goggles.
-- `adb` is downloaded automatically on first use. The video buttons use `ffmpeg`; the app tells you if it is missing.
+- `adb` is downloaded automatically on first use.
+- The video buttons need **`ffmpeg`**, which is **not** included. Connecting, testing, installing and uninstalling work without it. On macOS: `brew install ffmpeg`. The app tells you when it is missing.
 - A diagnostics log is written to `~/djAI_installer.log`. Attach it when you report a problem.
 
 ---
@@ -243,7 +251,7 @@ Makes **zero** changes to `/vendor` or `/system` — rebooting the goggles immed
 | Computer | Status |
 |---|---|
 | **macOS, Apple Silicon** | **Supported** — djAI app (`djAI.dmg`) |
-| **Windows** | Coming. Until then: scripts from source (`installer/install.bat`). |
+| **Windows, 64-bit** | **Supported (new)** — djAI app (`djAI-Windows.zip`) |
 | **macOS Intel / Linux** | From source only. |
 
 > This repository ships **zero** proprietary DJI firmware images or binaries.
@@ -258,7 +266,7 @@ Makes **zero** changes to `/vendor` or `/system` — rebooting the goggles immed
 - **`v9.1` 4-Strip Beam-Raced Pipeline + Hardware OLED VSync Genlock** — Reworked end-to-end from Cortex-M7 firmware to OLED DMA-BUF with **4-strip quarter-field beam-racing** (`~5.0 ms` PAL / `~4.2 ms` NTSC strip cadence), zero stale-frame FIFO queuing, cross-process futex wakeups, 3-core AArch64 NEON demod & blitting, and a **Goggles 3 hardware-gated `OLED REFRESH` setting** (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO` — automatically hidden on 60 Hz Goggles N3).
 - **Native DJI-Style Cascade Menu** — Clean 3-column menu docked to the left or right edge with simple 4-button navigation (`UP / DOWN / OK / BACK`) and full stock-UI input isolation.
 - **Live 1080p USB Screen Mirror & Recorder** — Mirror your goggles' live display to your PC or OBS over USB-C (`tools/g3_mirror.py`) with automatic OLED keep-awake, optional telemetry HUD, PNG snapshots, and H.264 MP4 recording.
-- **Everyday Quality-of-Life Mods (active in stock O4 mode too)** — O4 calibration-banner auto-hide, granular audio policy + hardware buzzer volume + 6 sound packs, 7 hot-reloadable themes + Night Green tint + 7 OLED wallpapers, and a safe internal log cleaner.
+- **Everyday Quality-of-Life Mods (active in stock O4 mode too)** — O4 calibration-banner auto-hide, granular audio policy + hardware buzzer volume + 6 sound packs, 7 hot-reloadable themes + Night Green tint + OLED wallpapers (this fork ships two of its own), and a safe internal log cleaner.
 - **Safe & Stock-First by Design** — Boots 100% into stock DJI O4 every time, makes **zero writes to `/system`**, hard-blocks all RF transmit registers (`100% RX-only`), has a self-healing black-screen watchdog, and uninstalls cleanly back to factory stock.
 
 ---
