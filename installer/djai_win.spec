@@ -4,8 +4,8 @@
 Windows sibling of djai.spec. Builds a self-contained onedir app
 (dist/djAI/djAI.exe) with its own Python + tkinter + PIL + pyusb + certifi,
 the PC-side scripts (tools/), the GUI assets, and libusb-1.0.dll for the DUML
-USB path. Helper binaries (adb.exe, ...) are downloaded + SHA-256-verified on
-first use (installer/deps.py).
+USB path. Helper binaries (adb.exe + DLLs, toolya.exe) are fetched/built in CI
+into tools/bin and bundled here; ffmpeg still downloads on first use (deps.py).
 
 Build (on Windows):  pyinstaller --clean --noconfirm installer/djai_win.spec
 """
@@ -48,6 +48,14 @@ datas += collect("installer/licenses", "installer/licenses")
 _toolya_exe = REPO / "tools" / "bin" / "toolya.exe"
 if _toolya_exe.exists():
     datas += [(str(_toolya_exe), "tools/bin")]
+# adb.exe (+ its two DLLs) is fetched in CI into tools/bin (collect() skips bin/).
+# Bundle it explicitly so adb ships inside the app: on Windows there is no
+# Homebrew fallback, so a bundled adb is what makes "find the goggles" work out
+# of the box. djai_installer puts tools/bin on PATH at startup.
+for _abn in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
+    _abp = REPO / "tools" / "bin" / _abn
+    if _abp.exists():
+        datas += [(str(_abp), "tools/bin")]
 
 # TEST builds can bake installer/.stage_branch so the app pulls the goggles code
 # from that branch (e.g. develop) instead of main -- for a private test .exe.

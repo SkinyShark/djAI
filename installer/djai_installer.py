@@ -95,6 +95,19 @@ if _deps is not None:
     except Exception:
         pass
 
+# Turnkey binaries shipped inside the frozen app (adb.exe + its DLLs, toolya.exe,
+# ...) live under tools/bin in _MEIPASS. Put that on PATH NOW so the GUI's own
+# shutil.which("adb") and every child process find them with no runtime download
+# -- on Windows there is no Homebrew fallback, so a bundled adb is what makes the
+# app work out of the box.
+if getattr(sys, "frozen", False):
+    for _bbd in (REPO / "tools" / "bin", REPO / "bin"):
+        try:
+            if _bbd.is_dir() and str(_bbd) not in os.environ.get("PATH", "").split(os.pathsep):
+                os.environ["PATH"] = str(_bbd) + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
+
 # ----------------------------------------------------------------------------
 # djAI palette (same teal family as the home wallpaper / theme).
 # ----------------------------------------------------------------------------

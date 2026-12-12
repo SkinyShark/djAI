@@ -99,6 +99,34 @@ jobs:
           ./tools/bin/toolya.exe --version || true
           ls -l tools/bin/toolya.exe
 
+      # adb has no Homebrew fallback on Windows, so bundle it (and its two DLLs)
+      # straight into the app instead of relying on a first-run download. Pinned
+      # to Google's platform-tools r35.0.0 with the same sha256 deps.py records.
+      - name: Fetch adb.exe (+DLLs) from Google platform-tools (pinned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          python - <<'PY'
+          import hashlib, io, ssl, urllib.request, zipfile, pathlib, certifi
+          URL = "https://dl.google.com/android/repository/platform-tools_r35.0.0-windows.zip"
+          SHA = "7ab78a8f8b305ae4d0de647d99c43599744de61a0838d3a47bda0cdffefee87e"
+          ctx = ssl.create_default_context(cafile=certifi.where())
+          data = urllib.request.urlopen(URL, timeout=180, context=ctx).read()
+          got = hashlib.sha256(data).hexdigest()
+          assert got == SHA, "sha256 mismatch: %s" % got
+          out = pathlib.Path("tools/bin"); out.mkdir(parents=True, exist_ok=True)
+          members = {
+              "platform-tools/adb.exe": "adb.exe",
+              "platform-tools/AdbWinApi.dll": "AdbWinApi.dll",
+              "platform-tools/AdbWinUsbApi.dll": "AdbWinUsbApi.dll",
+          }
+          z = zipfile.ZipFile(io.BytesIO(data))
+          for src, dst in members.items():
+              (out / dst).write_bytes(z.read(src))
+              print("extracted", dst, (out / dst).stat().st_size)
+          PY
+          ls -l tools/bin
+
       - name: Build djAI.exe (PyInstaller)
         run: pyinstaller --clean --noconfirm installer/djai_win.spec
         env:
