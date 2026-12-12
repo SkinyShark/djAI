@@ -7,7 +7,7 @@ No analog module, no dongle, receive-only. Connect, load, go fly.
 
 <p>
   <a href="https://github.com/SkinyShark/djAI/releases/latest/download/djAI.dmg"><img src="https://img.shields.io/badge/Download-djAI.dmg%20(macOS)-2563EB?style=for-the-badge" alt="Download djAI.dmg"></a>
-  <a href="https://github.com/SkinyShark/djAI/releases/latest/download/djAI-Windows.zip"><img src="https://img.shields.io/badge/Download-djAI--Windows.zip-2563EB?style=for-the-badge" alt="Download djAI-Windows.zip"></a>
+  <a href="https://github.com/SkinyShark/djAI/releases/latest/download/djAI-Windows.zip"><img src="https://img.shields.io/badge/Download-djAI--Windows.zip%20(untested)-6B7280?style=for-the-badge" alt="Download djAI-Windows.zip (untested)"></a>
 </p>
 <p>
   <a href="https://github.com/SkinyShark/djAI/releases/latest"><img src="https://img.shields.io/github/v/release/SkinyShark/djAI?style=flat-square&label=Release" alt="Latest release"></a>
@@ -44,7 +44,7 @@ It is free and open source, and it will stay that way. If it makes your flying a
 |---|---|
 | **About 30 ms glass-to-glass** | Measured with a millisecond timer filmed at 240 fps: samples of 29–35 ms (see [the measurement](#-lower-glass-to-glass-latency--measured-40--33-ms)). |
 | **59–60 fps NTSC** | On a good signal. A weak signal drops to about 48–57. |
-| **One app for macOS and Windows** | Download, open, plug in the goggles. Try it in RAM or install it permanently. The Windows build is new. |
+| **One app for macOS** | Download, open, plug in the goggles. Try it in RAM or install it permanently. A first Windows build exists but is **not tested yet**. |
 | **Live antenna diversity** | Keeps switching to the best antenna for a clean, colourful picture. |
 | **Video in** | Computer screen → goggles, live. Fly your simulator in the goggles. |
 | **Video out** | Goggles → computer, live. Watch the analog feed on your screen. |
@@ -61,7 +61,7 @@ It is free and open source, and it will stay that way. If it makes your flying a
 **What you need**
 
 - **DJI Goggles 3** on firmware **`01.00.1600`** (update first with DJI Assistant 2 if yours is older)
-- A **Mac with Apple Silicon** (M1 or newer) **or** a **Windows PC** (64-bit)
+- A **Mac with Apple Silicon** (M1 or newer). A Windows build (64-bit) exists but is **not tested yet**.
 - A **USB-C cable**
 
 **Install the app — macOS**
@@ -70,7 +70,9 @@ It is free and open source, and it will stay that way. If it makes your flying a
 2. Open it and drag **djAI** onto **Applications**.
 3. First start: djAI is not notarized by Apple. If macOS says *"unidentified developer"*, open **System Settings → Privacy & Security**, scroll down and click **"Open Anyway"**. You only do this once.
 
-**Install the app — Windows** *(first Windows build, feedback welcome)*
+**Install the app — Windows** *(experimental)*
+
+> **Not tested yet.** The Windows build has not been run against real goggles. Use the macOS app if you can. If you try it anyway, start with **"2 Test analog"** (RAM only) and please report what happens.
 
 1. **[Download `djAI-Windows.zip`](https://github.com/SkinyShark/djAI/releases/latest/download/djAI-Windows.zip)**, right-click → **Extract All**.
 2. Open the `djAI` folder and run **`djAI.exe`**. If SmartScreen appears: **More info → Run anyway** (once).
@@ -251,7 +253,7 @@ Makes **zero** changes to `/vendor` or `/system` — rebooting the goggles immed
 | Computer | Status |
 |---|---|
 | **macOS, Apple Silicon** | **Supported** — djAI app (`djAI.dmg`) |
-| **Windows, 64-bit** | **Supported (new)** — djAI app (`djAI-Windows.zip`) |
+| **Windows, 64-bit** | **Experimental, not tested yet** — djAI app (`djAI-Windows.zip`) |
 | **macOS Intel / Linux** | From source only. |
 
 > This repository ships **zero** proprietary DJI firmware images or binaries.
