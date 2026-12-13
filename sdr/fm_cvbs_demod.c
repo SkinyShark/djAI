@@ -3562,12 +3562,19 @@ static int tbc_broad_run_len(const float *hduty, int n_hb, int h, float *out_sum
     return len_h;
 }
 
+/* Lines from a refined broad-pulse-run start to the PAL field origin. PAL runs a
+ * fixed 312.5-line field with no A/B parity, so the broad run alone fixes the
+ * origin; this matches the full-field convention (centroid - 3.50 lines) and is
+ * calibrated against that path on live PAL. */
+#define PAL_VS_START_TO_ORIG 2.5
+
 int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  double *out_v, double *out_next_lines, uint32_t *out_resume)
 {
     if (out_resume) *out_resume = 0u;
     if (!d || !bb || !out_v || !out_next_lines || !out_resume) return -1;
-    if (d->tbc_L_exact < 200.0 || d->detected_std == CVBS_STD_PAL) return -1;
+    if (d->tbc_L_exact < 200.0) return -1;
+    const int fo_is_pal = (d->detected_std == CVBS_STD_PAL);
     const double L     = d->tbc_L_exact, hL = 0.5 * L;
     const float  fs    = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
     const int    sign  = d->invert_fm ? -1 : 1;
@@ -3592,6 +3599,11 @@ int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t 
         if (s_vs + 16.0 * L >= (double)count) {   /* H-phase lines not here yet */
             *out_resume = (s_vs > 2.0 * L) ? (uint32_t)(s_vs - 2.0 * L) : 0u;
             return 0;
+        }
+        if (fo_is_pal) {
+            *out_v          = s_vs - PAL_VS_START_TO_ORIG * L;
+            *out_next_lines = 312.5;
+            return 1;
         }
         int fb = tbc_ntsc_field_b(bb, count, sign, d->tbc_sync_thr, fs, s_vs, L, (int *)0);
         if (fb < 0) { h += len_h; continue; }
