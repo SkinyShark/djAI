@@ -4352,6 +4352,16 @@ static void fm_cvbs_declick_i8(const int8_t *in, int8_t *out, uint32_t count)
     out[count - 1u] = in[count - 1u];
 }
 
+/* Row raster of the two field kinds. Measured on live PAL captures (line means of the raw baseband on
+ * the grid-aligned origins, averaged per kind): the picture of the field followed by 313 lines sits
+ * exactly one line later after its origin than the picture of the field followed by 312 lines. With
+ * one common first line the whole picture stepped one row up and down at 25 Hz. Start that kind one
+ * line later, so both kinds put the same picture row on the same output row. */
+static inline int tbc_strip_row_lead(int is_pal, double field_lines)
+{
+    return (is_pal && field_lines > 312.5) ? 1 : 0;
+}
+
 int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                 int strip_idx, int num_strips, double *io_vsync_rel)
 {
@@ -4364,7 +4374,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     const int    sign         = d->invert_fm ? -1 : 1;
     const int    is_pal       = (d->detected_std == CVBS_STD_PAL) ? 1 : 0;
     const int    field_lines  = is_pal ? 312 : 262;
-    const int    first_active = is_pal ? 23  : 20;
+    int          first_active = is_pal ? 23  : 20;   /* lines from the origin to output row 0 */
+    int          row_lead     = 0;
     const int    active_h     = is_pal ? 288 : 240;
     const int    strip_h      = active_h / num_strips; /* 72 PAL / 60 NTSC (4-strip), 144/120 (2-strip) */
     const int    strip_y0     = strip_idx * strip_h;
@@ -4526,6 +4537,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     top_vs_resolved:;
         /* A clean measured sync builds trust in the prediction for later coasting. */
         if (vs_meas_ok) { if (d->vcoast_trust < 8) d->vcoast_trust++; d->vcoast_run = 0; }
+        row_lead = tbc_strip_row_lead(is_pal, d->tbc_field_lines);
+        first_active += row_lead;
 
         /* Render active lines [0 .. strip_y1 + 2] (extra 2 bottom rows for zero-seam post-proc/bilinear) */
         int last_y = is_quality ? (strip_y1 + 2) : strip_y1;
@@ -4536,7 +4549,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
-        seg.vs_orig = -first_active;
+        seg.vs_orig = -(first_active - row_lead);   /* the renderer counts rows from the common first line */
         seg.has_vs  = 1;
 
         ren_y0      = 0;
@@ -4550,6 +4563,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     } else {
         /* Middle or Bottom Strip: 2-line top overlap (strip_y0 - 2) + 2-line bottom overlap (if not last)
          * so 2D PAL comb & 3-tap vertical post-processing are 100% seamless across every strip boundary! */
+        row_lead = tbc_strip_row_lead(is_pal, d->tbc_field_lines);
+        first_active += row_lead;
         int start_y = (strip_y0 >= 2) ? (strip_y0 - 2) : 0;
         int last_y  = is_last ? (active_h - 1) : (is_quality ? (strip_y1 + 2) : strip_y1);
         if (last_y >= active_h) last_y = active_h - 1;
@@ -4559,7 +4574,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
-        seg.vs_orig = -(first_active + start_y);
+        seg.vs_orig = -(first_active - row_lead + start_y);
 
         ren_y0      = is_quality ? start_y : strip_y0;
         ren_y1      = last_y + 1;
