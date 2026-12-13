@@ -3498,6 +3498,20 @@ static double tbc_ntsc_next_lines(const int8_t *bb, uint32_t count, int sign, fl
     return 262.5;
 }
 
+/* Lines from the PAL field origin v to the next field's origin: the broad pulses start 2.5 lines after
+ * the origin in the field followed by 312 lines and 3.0 lines after it in the one followed by 313
+ * (see tbc_field_origin_from_vs), so the half lines at +2.5 and +5.0 tell them apart. 312.5 if unclear. */
+static double tbc_pal_next_lines(const int8_t *bb, uint32_t count, int sign, float sync_thr,
+                                 double v, double L, int dstep)
+{
+    const int32_t thr4 = (int32_t)(sync_thr * 4.0f);
+    const float b25 = tbc_halfline_low(bb, count, sign, thr4, v + 2.5 * L, 0.5 * L, dstep);
+    const float b50 = tbc_halfline_low(bb, count, sign, thr4, v + 5.0 * L, 0.5 * L, dstep);
+    if (b25 > 0.5f && b50 >= 0.0f && b50 < 0.35f) return 312.0;
+    if (b50 > 0.5f && b25 >= 0.0f && b25 < 0.35f) return 313.0;
+    return 312.5;
+}
+
 /* H-sync phase in the blanking lines after an NTSC broad-pulse start s_vs: 0 = field A (H-syncs on
  * s_vs + k*L), 1 = field B (on s_vs + k*L + L/2), -1 = unclear or out of data (*out_diff = hits A - B). */
 static int tbc_ntsc_field_b(const int8_t *bb, uint32_t count, int sign, float sync_thr, float fs,
@@ -3562,11 +3576,21 @@ static int tbc_broad_run_len(const float *hduty, int n_hb, int h, float *out_sum
     return len_h;
 }
 
-/* Lines from a refined broad-pulse-run start to the PAL field origin. PAL runs a
- * fixed 312.5-line field with no A/B parity, so the broad run alone fixes the
- * origin; this matches the full-field convention (centroid - 3.50 lines) and is
- * calibrated against that path on live PAL. */
-#define PAL_VS_START_TO_ORIG 2.5
+/* Field origin from a refined broad-pulse-run start and the field's H-sync phase (0 = H-syncs on the
+ * broad start's line grid, 1 = half a line off), and the lines to the next field's origin. Both
+ * standards interlace on a half line, so grid-aligned origins never step by 262.5 / 312.5: NTSC
+ * alternates 263 / 262, PAL 312 / 313 (PAL offsets calibrated against the full-field origin on live
+ * PAL captures, every field matched to < 0.01 line). A 312.5 step put every other PAL field's
+ * H-sync grid half a line off, so none of its strips locked a line. */
+static double tbc_field_origin_from_vs(int is_pal, double s_vs, double L, int field_b, double *out_next_lines)
+{
+    if (is_pal) {
+        *out_next_lines = field_b ? 312.0 : 313.0;
+        return s_vs - (field_b ? 2.5 : 3.0) * L;
+    }
+    *out_next_lines = field_b ? 262.0 : 263.0;
+    return s_vs - (field_b ? 3.5 : 4.0) * L;
+}
 
 int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  double *out_v, double *out_next_lines, uint32_t *out_resume)
@@ -3600,15 +3624,9 @@ int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t 
             *out_resume = (s_vs > 2.0 * L) ? (uint32_t)(s_vs - 2.0 * L) : 0u;
             return 0;
         }
-        if (fo_is_pal) {
-            *out_v          = s_vs - PAL_VS_START_TO_ORIG * L;
-            *out_next_lines = 312.5;
-            return 1;
-        }
         int fb = tbc_ntsc_field_b(bb, count, sign, d->tbc_sync_thr, fs, s_vs, L, (int *)0);
         if (fb < 0) { h += len_h; continue; }
-        *out_v          = s_vs - (fb ? 3.5 : 4.0) * L;
-        *out_next_lines = fb ? 262.0 : 263.0;
+        *out_v = tbc_field_origin_from_vs(fo_is_pal, s_vs, L, fb, out_next_lines);
         return 1;
     }
     *out_resume = (count > (uint32_t)(8.0 * L)) ? (uint32_t)((double)count - 8.0 * L) : 0u;
@@ -4145,7 +4163,8 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     d->tbc_best_R         = best_R;
     d->tbc_has_vsync      = (vs_found && n_vsegs == 1 && best_R >= 0.65f) ? 1 : 0;
     d->tbc_field_lines    = (d->detected_std == CVBS_STD_PAL)
-                                ? 312.5
+                                ? tbc_pal_next_lines(bb, count, sign, sync_thr, d->tbc_vsync_off, d->tbc_L_exact,
+                                                     (fs < 10000000.0f) ? 8 : 16)
                                 : tbc_ntsc_next_lines(bb, count, sign, sync_thr, d->tbc_vsync_off, d->tbc_L_exact,
                                                       (fs < 10000000.0f) ? 8 : 16);
     return 1;
@@ -4205,7 +4224,6 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     const int    is_last      = (strip_idx == num_strips - 1) ? 1 : 0;
     const int    strip_y1     = is_last ? active_h : ((strip_idx + 1) * strip_h);
     const double L_exact      = d->tbc_L_exact;
-    const int    iL           = (int)(L_exact + 0.5);
     const int    is_quality   = (d->video_mode == CVBS_VMODE_QUALITY) ? 1 : 0;
 
     /* Suppress +/-pi FM impulse clicks on the raw baseband before sync and video are
@@ -4291,12 +4309,13 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             return 0;                                                              \
         } while (0)
     if (strip_idx == 0) {
-        /* PAL runs a fixed 312.5-line field, so its cadence needs no learning. A caller that never
-         * forecasts leaves the field at 0 (init); then the top strip fills in the PAL constant
-         * itself so the vertical coast still guards PAL. A forecasting caller writes its prediction
-         * or -1 ("none now", e.g. after 6 predicted fields) and stays the authority. */
-        if (is_pal && d->tbc_pred_field_lines == 0.0 && d->tbc_L_exact > 200.0)
-            d->tbc_pred_field_lines = 312.5;
+        /* PAL's cadence is fixed (312 / 313 alternating), so it needs no learning. A caller that never
+         * forecasts leaves the field at 0 (init); then the top strip continues the alternation from the
+         * last measured field itself so the vertical coast still guards PAL. A forecasting caller writes
+         * its prediction or -1 ("none now", e.g. after 6 predicted fields) and stays the authority. */
+        if (is_pal && d->tbc_pred_field_lines == 0.0 && d->tbc_L_exact > 200.0 &&
+            (d->tbc_field_lines == 312.0 || d->tbc_field_lines == 313.0))
+            d->tbc_pred_field_lines = 625.0 - d->tbc_field_lines;
         /* Top Strip: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
         int pre_l = 5;
         int vs_meas_ok = 0;
@@ -4315,17 +4334,17 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         d->strip_pred = 0;
         /* When a DMA gap sits over the V-sync region the origin cannot be measured, so coast on the
          * predicted cadence rather than attempt detection on corrupt samples. PAL fills in its fixed
-         * 312.5-line prediction above, so this guards both standards (PAL's cadence is the steadier one). */
+         * cadence above, so this guards both standards (PAL's cadence is the steadier one). */
         if (d->hole_e > d->hole_s && d->tbc_pred_field_lines > 250.0 &&
             (double)d->hole_e > v_rel - 6.0 * L_exact && (double)d->hole_s < v_rel + 20.0 * L_exact)
             vs_hidden = 1;
         if (vs_hidden) {
             d->tbc_field_lines = d->tbc_pred_field_lines;
             d->strip_pred = 1;
-        } else if (!is_pal) {
-            /* NTSC: find the first broad V-sync pulse on a half-line grid (a prediction that is half a line
-             * off still lands on half-line boundaries), then tell field A from B by the H-sync phase in the
-             * blanking lines after it. See tbc_ntsc_next_lines. */
+        } else {
+            /* Find the first broad V-sync pulse on a half-line grid (a prediction that is half a line off
+             * still lands on half-line boundaries), then tell the two interlaced fields apart by the H-sync
+             * phase in the blanking lines after it. See tbc_field_origin_from_vs. */
             const double hL = 0.5 * L_exact;
             const int n_hb = 2 * n_vscan;
             float hduty[48];
@@ -4346,58 +4365,15 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             int hdiff = 0;
             const int field_b = tbc_ntsc_field_b(bb, count, sign, sync_thr, fs, s_vs, L_exact, &hdiff);
             if (field_b < 0) { TOP_VS_COAST_OR_FAIL(9, hdiff); }
-            const double v_new = s_vs - (field_b ? 3.5 : 4.0) * L_exact;
+            double next_lines = 0.0;
+            const double v_new = tbc_field_origin_from_vs(is_pal, s_vs, L_exact, field_b, &next_lines);
             const double jump  = (v_new - v_rel) / L_exact;
             /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
             if (jump < -4.6 || jump > 4.6) {
                 TOP_VS_COAST_OR_FAIL(5, (int)(jump * 2.0));
             }
             v_rel = v_new;
-            d->tbc_field_lines = field_b ? 262.0 : 263.0;
-            vs_meas_ok = 1;
-        } else {
-            float vduty[24];
-            for (int m = 0; m < n_vscan; m++) {
-                int p0 = (int)(scan_t0 + (double)m * L_exact + 0.5);
-                int low_cnt = 0, tot_cnt = 0;
-                for (int k = 0; k + 4 < iL && p0 + k + 4 < (int)count; k += dstep) {
-                    int p = p0 + k;
-                    int32_t v4 = ((int)bb[p] + (int)bb[p + 1] + (int)bb[p + 2] + (int)bb[p + 3]) * sign;
-                    if (v4 < thr4) low_cnt++;
-                    tot_cnt++;
-                }
-                vduty[m] = (tot_cnt > 0) ? ((float)low_cnt / (float)tot_cnt) : 0.0f;
-            }
-            float best_vsum = 0.0f, best_vcent = 0.0f;
-            int best_vlen = 0;
-            for (int m = 0; m < n_vscan; m++) {
-                if (vduty[m] > 0.30f) {
-                    float vsum = 0.0f, wsum = 0.0f;
-                    int len_v = 0, j = m;
-                    while (j < n_vscan) {
-                        if (vduty[j] > 0.30f) { vsum += vduty[j]; wsum += (float)j * vduty[j]; len_v++; j++; }
-                        else if (j + 1 < n_vscan && vduty[j + 1] > 0.30f && len_v < 6) { len_v++; j++; }
-                        else break;
-                    }
-                    if (len_v <= 10 && vsum > best_vsum) {
-                        best_vsum  = vsum;
-                        best_vcent = wsum / (vsum + 1e-6f);
-                        best_vlen  = len_v;
-                    }
-                    m = j;
-                }
-            }
-            if (best_vsum < 0.45f || best_vlen < 1) { TOP_VS_COAST_OR_FAIL(4, 0); } /* V-sync missing or DMA paused */
-
-            float vs_nom_cent = is_pal ? 3.50f : 4.50f;
-            float orig_f = best_vcent - vs_nom_cent;
-            int vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
-            /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
-            int d_orig = vs_m - pre_l;
-            if (d_orig < -4 || d_orig > 4) { TOP_VS_COAST_OR_FAIL(5, d_orig); }
-
-            v_rel = scan_t0 + (double)vs_m * L_exact;
-            d->tbc_field_lines = 312.5;
+            d->tbc_field_lines = next_lines;
             vs_meas_ok = 1;
         }
     top_vs_resolved:;
