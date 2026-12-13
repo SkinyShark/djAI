@@ -101,6 +101,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes(<=327680), a1=ant(0/1), a2=bw(0/4/5) | 0x80000000|(gain_idx<<16), a3=flags */
 #define CMD_SET_RX_GAIN      16u  /* a0=idx(0..11, 10=stock, 0xff=restore) or 0x80000000|(r21<<8)|r25, a1=rfic_mask(0=both) */
 #define CMD_MEMBENCH         17u  /* a0=addr, a1=bytes, a2=mode(0=LDM8,1=2xLDM4,2=LDR stride16) -> {cycles, ms, sum, mode} */
+#define CMD_IQ_STREAM_X4     19u  /* a0=frames, a1=ant_mask (0 = all four), a2=samples a frame (0 = 4096) -> framed 4-receiver stream, see run_iq_stream_x4 */
 #define CMD_STREAM_STATS     18u  /* -> 16 words: loop_cyc, pack_cyc, tx_cyc, tx_calls, produced, spin, txfull(+bigreq), overruns,
                                      *    warm_cont, warm_snap, snap_by_lag, snap_by_time, last_snap_lag, last_snap_us, last_snap_ms, cont_max_lag */
 
@@ -2495,6 +2496,208 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     }
 }
 
+#ifdef TARGET_G3_1400
+/* ---- Four receivers at once (CMD_IQ_STREAM_X4) ----
+ * For a mask of three or four receivers the dump engine writes int8 I/Q of all four into each 8-byte
+ * record, 15.36 M records/s at 10 MHz: 122.88 MB/s, one 1 ms subframe = 122880 B. The ring is a whole
+ * number of subframes (else the engine pauses at every wrap) in the part of the dump area the stock
+ * radio leaves alone at 10 and 20 MHz, 0x732f0000..0x733bffff, with the frame buffer right after it.
+ * Records are copied into frames {X4_MAGIC, seq, records lost before this frame, records} and sent
+ * through the widened USB pool. Uncached, every ring access is a ~30-cycle bus transaction and the
+ * copy cannot keep up, so for the stream's duration the D-cache is switched on with MPU R13 making
+ * only the ring and the frame buffer cacheable (2 MiB at 0x73200000, subregions 3..6). Stock code
+ * keeps its own non-cacheable regions and never sees the cache. */
+#define X4_SUBFRAME  122880u
+#define X4_RING_BASE 0x732f0000u
+#define X4_RING_LEN  (6u * X4_SUBFRAME)          /* to 0x733a4000 */
+#define X4_FRAME_BUF 0x733a4000u                 /* 64 KiB, to 0x733b4000 */
+#define X4_MAGIC     0x31463458u                 /* "X4F1" */
+#define MPU_CTRL     0xe000ed94u
+#define SCB_CCSIDR   0xe000ed80u
+#define SCB_CSSELR   0xe000ed84u
+#define SCB_DCISW    0xe000ef60u
+#define SCB_DCCMVAC  0xe000ef68u
+#define SCB_DCCISW   0xe000ef74u
+
+static void x4_dcache_all(uint32_t reg)            /* DCISW or DCCISW on every set and way */
+{
+    REG32(SCB_CSSELR) = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t id = REG32(SCB_CCSIDR);
+    const uint32_t sets = (id >> 13) & 0x7fffu, ways = (id >> 3) & 0x3ffu;
+    for (uint32_t st = 0u; st <= sets; st++)
+        for (uint32_t w = 0u; w <= ways; w++) REG32(reg) = (st << 5) | (w << 30);
+    __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+}
+
+/* On only if region 13 is free and the MPU has no background region (which would make stock's
+ * unmapped RAM cacheable). Returns whether the cache is on. */
+static int x4_cache(int on)
+{
+    if (on) {
+        REG32(MPU_RNR) = 13u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if ((REG32(MPU_RASR) & 1u) || (REG32(MPU_CTRL) & 4u) || (REG32(SCB_CCR_ADDR) & (1u << 16))) {
+            REG32(MPU_RNR) = 12u;
+            return 0;
+        }
+    }
+    __asm__ volatile("cpsid i" ::: "memory");
+    if (!on && (REG32(SCB_CCR_ADDR) & (1u << 16))) {
+        REG32(SCB_CCR_ADDR) &= ~(1u << 16);
+        __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+        x4_dcache_all(SCB_DCCISW);                   /* write back, drop everything */
+    }
+    REG32(MPU_RNR)  = 13u;
+    REG32(MPU_RBAR) = 0x73200000u | 0x10u | 13u;
+    /* XN, AP=3 RW, TEX=1 C=1 B=1 (Normal write-back), subregions 0,1,2,7 off, SIZE=20 (2 MiB), EN */
+    REG32(MPU_RASR) = on ? 0x130b8729u : 0u;
+    REG32(MPU_RNR)  = 12u;
+    __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+    if (on) {
+        x4_dcache_all(SCB_DCISW);                    /* contents undefined until invalidated */
+        REG32(SCB_CCR_ADDR) |= (1u << 16);
+        __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+    }
+    __asm__ volatile("cpsie i" ::: "memory");
+    return on;
+}
+
+static void x4_copy(const uint32_t *src, uint32_t *dst, uint32_t words)   /* words % 8 == 0 */
+{
+    while (words) {
+        uint32_t a, b, c, d, e, f, g, h;
+        __asm__ volatile("ldmia %0!, {%1, %2, %3, %4}" : "+r"(src), "=r"(a), "=r"(b), "=r"(c), "=r"(d) :: "memory");
+        __asm__ volatile("ldmia %0!, {%1, %2, %3, %4}" : "+r"(src), "=r"(e), "=r"(f), "=r"(g), "=r"(h) :: "memory");
+        dst[0] = a; dst[1] = b; dst[2] = c; dst[3] = d; dst[4] = e; dst[5] = f; dst[6] = g; dst[7] = h;
+        dst += 8; words -= 8u;
+    }
+}
+
+static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint32_t n)
+{
+    stop_warm_dma_if_active();
+    const uint32_t base = get_live_dump_base();
+    ant_mask &= 0x0fu;
+    if (ant_mask == 0u || popcount4(ant_mask) < 3u) ant_mask = 0x0fu;
+    if (n == 0u || n > 8000u) n = 4096u;
+    n &= ~3u;                                       /* whole 32-byte lines */
+    if (frames == 0u) frames = 256u;
+    const uint32_t need = n * 8u, frame_bytes = 16u + need;
+    wait_g3_rx_active(1500u);
+
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    REG32(base + 0x38u) = 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    VTASK_DELAY(2);
+    REG32(base + 0x38u) = 0u;
+    REG32(base + 0x20u) = 0x55aau;
+    REG32(base + 0x24u) = 0x00103100u;
+    REG32(base + 0x28u) = X4_RING_LEN;
+    REG32(base + 0x2cu) = X4_RING_BASE;
+    (void)REG32(base + 0x5cu);
+    REG32(base + 0x5cu) = 0u;
+    REG32(base + 0x30u) = 1u;
+    __asm__ volatile("isb sy\n\tdsb sy" ::: "memory");
+    REG32(base + 0x30u) = 0u;
+    const uint32_t ctl = 1u | (1u << 8) | (ant_mask << 16);
+    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = ctl;
+    uint32_t wr = 0u;
+    for (uint32_t w = 0u; w < 100u; w++) {
+        wr = REG32(base + 0x5cu);
+        if (wr >= X4_RING_BASE && wr < X4_RING_BASE + X4_RING_LEN) break;
+        VTASK_DELAY(1);
+    }
+
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_X4, n, frames * frame_bytes + 32u };
+    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto x4_stop;
+    {
+        REG32(0xE000EDFCu) |= (1u << 24);           /* DEMCR.TRCENA */
+        REG32(0xE0001000u) |= 1u;                   /* DWT_CTRL.CYCCNTENA */
+        const int cached = x4_cache(1);
+        uint8_t *const buf = (uint8_t *)(uintptr_t)X4_FRAME_BUF;
+        uint32_t rd = (wr - X4_RING_BASE) & ~31u, sent = 0u, lost = 0u, lost_all = 0u, max_back = 0u;
+        uint32_t stalls = 0u, run = 0u, copy_cyc = 0u, usb_cyc = 0u, ok = 1u;
+        const uint32_t c_start = DWT_CYCCNT_REG;
+        while (sent < frames) {
+            if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != ctl) REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = ctl;
+            wr = REG32(base + 0x5cu);
+            if (wr < X4_RING_BASE || wr >= X4_RING_BASE + X4_RING_LEN) {
+                VTASK_DELAY(1);
+                if (++stalls > 500u) { ok = 0u; break; }
+                continue;
+            }
+            /* the distance from the read offset, from the pointer as it is now (never accumulated) */
+            const uint32_t wo = (wr - X4_RING_BASE) & ~31u;
+            uint32_t avail = (wo >= rd) ? (wo - rd) : (X4_RING_LEN - rd + wo);
+            if (avail > max_back) max_back = avail;
+            if (avail > (X4_RING_LEN * 3u) / 4u) {   /* about to be lapped: keep a quarter, count the rest */
+                const uint32_t keep = X4_RING_LEN / 4u;
+                lost += (avail - keep) / 8u;
+                rd = (wo + X4_RING_LEN - keep) % X4_RING_LEN;
+                avail = keep;
+            }
+            /* sleep when there is not a frame yet, and at least every 16 frames: a task that never
+             * sleeps gets the radio reset after a few seconds */
+            if (avail < need || run >= 16u) {
+                run = 0u;
+                VTASK_DELAY(1);
+                if (avail < need && ++stalls > 500u) { ok = 0u; break; }
+                continue;
+            }
+            stalls = 0u;
+            run++;
+            const uint32_t c0 = DWT_CYCCNT_REG;
+            uint32_t first = X4_RING_LEN - rd;
+            if (first > need) first = need;
+            if (cached) {
+                dcache_invalidate_range(X4_RING_BASE + rd, first);
+                if (first < need) dcache_invalidate_range(X4_RING_BASE, need - first);
+            }
+            x4_copy((const uint32_t *)(uintptr_t)(X4_RING_BASE + rd), (uint32_t *)(void *)(buf + 16u), first >> 2);
+            if (first < need)
+                x4_copy((const uint32_t *)(uintptr_t)X4_RING_BASE, (uint32_t *)(void *)(buf + 16u + first), (need - first) >> 2);
+            rd += need; if (rd >= X4_RING_LEN) rd -= X4_RING_LEN;
+            uint32_t *fh = (uint32_t *)(void *)buf;
+            fh[0] = X4_MAGIC; fh[1] = sent; fh[2] = lost; fh[3] = n;
+            lost_all += lost; lost = 0u;
+            if (cached) {
+                for (uint32_t a = (uint32_t)(uintptr_t)buf; a < (uint32_t)(uintptr_t)buf + frame_bytes; a += 32u)
+                    REG32(SCB_DCCMVAC) = a;
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+            const uint32_t c1 = DWT_CYCCNT_REG;
+            copy_cyc += c1 - c0;
+            if (usb_send_all(dev, buf, frame_bytes) < 0) { ok = 0u; break; }
+            usb_cyc += DWT_CYCCNT_REG - c1;
+            sent++;
+        }
+        const uint32_t all_cyc = DWT_CYCCNT_REG - c_start;
+        x4_cache(0);
+        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+        REG32(base + 0x38u) = 1u;
+        __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+        if (ok) {
+            uint32_t st[8] = { 0x53544158u /* "XATS" */, sent, lost_all, all_cyc, copy_cyc, usb_cyc, max_back,
+                               (uint32_t)cached };
+            usb_send_all(dev, (const uint8_t *)st, sizeof(st));
+        }
+        return;
+    }
+x4_stop:
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    REG32(base + 0x38u) = 1u;
+    __asm__ volatile("dsb sy\n\tisb sy" ::: "memory");
+}
+#endif
+
 /* Zero-copy continuous raw 16-bit I/Q DMA streamer (CMD_IQ_STREAM_RAW) */
 
 static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
@@ -3160,6 +3363,12 @@ static void odji_sdr_task(void *arg)
             run_iq_stream_raw(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
+#ifdef TARGET_G3_1400
+        case CMD_IQ_STREAM_X4: {
+            run_iq_stream_x4(opened, req->a0, req->a1, req->a2);
+            break;
+        }
+#endif
         case CMD_RESTORE_DIGITAL: {
             restore_digital_stock();
             uint32_t ok = REG32(L1C_SCAN_BW);
