@@ -62,6 +62,8 @@ typedef struct {
     int ant_hud;           /* 0 off, 1 left, 2 right */
     int startup;           /* 0 = DJI O4, 1 = like last time */
     int lang;              /* 0 = like DJI, else 1 + DM_LANG_ */
+    int share;             /* DM_SHARE_: how the picture is shared; not saved, read back from
+                            * what really runs (a power cycle never opens a hotspot by itself) */
     /* ours */
     int gain;              /* 0 auto, 1 low, 2 medium, 3 high, 4 max */
     int scan_all;          /* 0 = the 48 usual channels, 1 = all 88 */
@@ -267,17 +269,22 @@ static int dm_found(const dm_status_t *s, int band, int chan)
 /* ---------------------------------------------------------------- items -- */
 
 enum {
-    DM_FLY, DM_RECORD, DM_PICTURE, DM_SOUND, DM_LOOK, DM_SYSTEM,
+    DM_FLY, DM_RECORD, DM_VIDEO, DM_PICTURE, DM_SOUND, DM_LOOK, DM_SYSTEM,
     DM_PAGE_N,
     DM_HOME = DM_PAGE_N        /* the last line of the sidebar */
 };
 static const char *const DM_PAGE_NAME[DM_PAGE_N] = {
-    "Fly", "Record", "Picture", "Sound", "Look", "System"
+    "Fly", "Record", "Video", "Picture", "Sound", "Look", "System"
 };
 
+/* Sharing the analog picture: where it goes. */
+enum { DM_SHARE_OFF, DM_SHARE_CABLE, DM_SHARE_HOTSPOT, DM_SHARE_JOIN, DM_SHARE_N };
+static const char *const DM_SHARE_WORD[DM_SHARE_N] = { "off", "cable", "hotspot", "join" };
+
 enum {
-    I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, I_SCREEN,
+    I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID,
     I_AUTOREC, I_CLIPS, I_CLIPVIEW,
+    I_SCREEN, I_SHARE, I_WATCH, I_HOTSPOT,
     I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW, I_FINE, I_SCANSET,
     I_INFOBAR, I_ANTHUD, I_OLED,
     I_BEEP_MENU, I_BEEP_DJI, I_WARN_DJI, I_VOLUME, I_TONE,
@@ -339,6 +346,12 @@ typedef struct {
     int sd_gb;                         /* free on the SD card, -1 = no card */
     int battery;                       /* goggles battery in %, -1 = not known */
     int dji_lang;                      /* the language set in DJI O4, as DM_LANG_ */
+    struct {                           /* sharing as it really runs (share.state, cast.state) */
+        int mode;                      /* DM_SHARE_ */
+        int busy;                      /* being switched right now */
+        int viewers;
+        char ip[40], ssid[40], psk[24], error[40];
+    } share;
     int video;                         /* the analog picture really runs */
     int waiting;                       /* see DM_WAIT_: the menu stays open meanwhile, no extra screen */
 } dm_env_t;
@@ -398,19 +411,21 @@ static const char *dm_page_name(int page, const dm_cfg_t *c)
  * shows only while analog is off. */
 static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *out)
 {
-    (void)c;                     /* every page shows the same lines, live or not */
-    static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, I_SCREEN, -1 };
+    static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, -1 };
     static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, I_CLIPVIEW, -1 };
+    static const int video[]   = { I_SCREEN, I_SHARE, I_WATCH, I_HOTSPOT, -1 };
     static const int picture[] = { I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW,
                                    I_FINE, I_SCANSET, I_INFOBAR, I_ANTHUD, I_OLED, -1 };
     static const int sound[]   = { I_BEEP_MENU, I_VOLUME, I_TONE, I_BEEP_DJI, I_WARN_DJI, -1 };
     static const int look[]    = { I_OPACITY, I_TINT, I_WALL_HOME, I_WALL_IDLE, I_SIDE, -1 };
     static const int sys[]     = { I_LANG, I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT, -1 };
-    static const int *const all[DM_PAGE_N] = { fly, record, picture, sound, look, sys };
+    static const int *const all[DM_PAGE_N] = { fly, record, video, picture, sound, look, sys };
     int n = 0;
     if (page < 0 || page >= DM_PAGE_N) return 0;
     for (const int *p = all[page]; *p >= 0; p++) {
         if (*p == I_OLED && !env->has_oled) continue;
+        if (*p == I_WATCH && !c->share && !env->share.mode) continue;
+        if (*p == I_HOTSPOT && (env->share.mode != DM_SHARE_HOTSPOT || !env->share.ssid[0])) continue;
         out[n++] = *p;
     }
     return n;
@@ -424,7 +439,7 @@ static int dm_kind(int item)
     case I_AUTOREC: case I_INFOBAR: case I_BEEP_MENU: case I_BEEP_DJI: case I_WARN_DJI:
         return K_SWITCH;
     case I_VOLUME: case I_OPACITY: return K_LEVEL;
-    case I_ABOUT: return K_NOTE;
+    case I_ABOUT: case I_WATCH: case I_HOTSPOT: return K_NOTE;
     default: return K_PICK;
     }
 }
@@ -468,6 +483,9 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_CALBANNER: return "O4 calibration notice";
     case I_REMOVE:    return "Remove djAI";
     case I_ABOUT:     return "djAI menu";
+    case I_SHARE:     return "Share my picture";
+    case I_WATCH:     return "Watch it at";
+    case I_HOTSPOT:   return "WiFi name and password";
     }
     return "";
 }
@@ -502,6 +520,8 @@ static int dm_count(int item, const dm_env_t *env)
     case I_OPACITY:   return 9;
     case I_WALL_HOME: case I_WALL_IDLE: return env->wall_n > 0 ? env->wall_n : 1;
     case I_ABOUT:     return 1;
+    case I_SHARE:     return DM_SHARE_N;
+    case I_WATCH: case I_HOTSPOT: return 1;
     default:          return 2;
     }
 }
@@ -556,6 +576,7 @@ static int dm_current(int item, const dm_cfg_t *c, const dm_status_t *s, const d
     case I_WALL_IDLE: return dm_wall_index(env, c->wall_idle);
     case I_SIDE:      return c->side;
     case I_LANG:      return c->lang;
+    case I_SHARE:     return c->share;
     case I_STARTUP:   return c->startup;
     case I_CALBANNER: return c->cal_banner;
     }
@@ -620,6 +641,22 @@ static void dm_option(int item, int at, const dm_cfg_t *c, const dm_env_t *env,
         else snprintf(out, n, "Sharkskin");
         return;
     case I_ABOUT:     snprintf(out, n, "Version 2"); return;
+    case I_SHARE: {
+        static const char *const w[DM_SHARE_N] = { "Off", "Through the cable", "Own WiFi hotspot", "My WiFi network" };
+        snprintf(out, n, "%s", w[dm_limit(at, 0, DM_SHARE_N - 1)]);
+        return;
+    }
+    case I_WATCH:
+        if (c->share != env->share.mode || env->share.busy)
+            snprintf(out, n, "%s", dm_tr(c->share ? "Starting ..." : "Switching off ..."));
+        else if (env->share.mode == DM_SHARE_CABLE)
+            snprintf(out, n, "%s", dm_tr("the djAI app on your computer"));
+        else if (env->share.viewers > 0)
+            snprintf(out, n, dm_tr("%s:8080, %d watching"), env->share.ip, env->share.viewers);
+        else
+            snprintf(out, n, "%s:8080", env->share.ip);
+        return;
+    case I_HOTSPOT:   snprintf(out, n, "%s    %s", env->share.ssid, env->share.psk); return;
     case I_LANG:                      /* each language by its own name */
         if (at == 0) snprintf(out, n, "%s (%s)", dm_tr("Like DJI"), DM_LANG_NAME[env->dji_lang]);
         else snprintf(out, n, "%s", DM_LANG_NAME[at - 1]);
@@ -659,6 +696,7 @@ enum { DM_UP, DM_DOWN, DM_LEFT, DM_RIGHT, DM_OK, DM_BACK };
 #define FX_HEAR      32    /* play the chosen beep once */
 #define FX_REMOVE    64    /* take djAI off the goggles */
 #define FX_SCREEN    128   /* ask the djAI app on the computer to send its screen */
+#define FX_SHARE     256   /* share the picture as c->share says (applied a moment later) */
 
 #define DM_CMD_MAX 6
 
@@ -773,6 +811,7 @@ static void dm_choose(int item, int at, dm_cfg_t *c, dm_status_t *s, const dm_en
         break;
     case I_SIDE:      c->side = at; break;
     case I_LANG:      c->lang = at; dm_lang_use(c, env); break;
+    case I_SHARE:     c->share = at; u->fx = (u->fx & ~FX_SAVE) | FX_SHARE; break;
     case I_STARTUP:   c->startup = at; break;
     case I_CALBANNER: c->cal_banner = at; u->fx |= FX_FILES; break;
     default:          u->fx &= ~FX_SAVE; break;

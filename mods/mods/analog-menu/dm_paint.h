@@ -328,7 +328,7 @@ static void dm_sidebar(const dm_view_t *v)
     /* the chosen page: a solid fill in the mark colour, dark letters on it */
     for (int p = 0; p <= DM_PAGE_N; p++) {
         int home = p == DM_HOME;
-        int ry = home ? y + DM_WIN_H - 112 : y + 170 + p * 84;
+        int ry = home ? y + DM_WIN_H - 112 : y + 166 + p * 78;
         int here = p == v->u->page;
         uint32_t fill = home && v->c->analog ? DM_AMBER : v->t.mark;
         if (home) dm_box(cv, v->sx + 40, ry - 24, DM_SIDE_W - 80, 1, v->t.soft, 90);

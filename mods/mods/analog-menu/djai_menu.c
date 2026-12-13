@@ -68,6 +68,11 @@
 #define F_KEYS_OURS  DIR_STATE "/overlay-on"      /* DJI gets no keys while this exists */
 #define F_WANT_SCREEN "/tmp/djai-want-screen"   /* the djAI app on the computer sends its screen */
 #define F_SCREEN_ON   "/tmp/djai-screen-on"     /* ... and it is showing now */
+#define F_SHARE_SH   DIR_STATE "/djai_share.sh"   /* shares the picture: cable, hotspot, join, off */
+#define F_SHARE_SH2  DIR_INSTALL "/djai_share.sh" /* ... where an installed djAI keeps it */
+#define F_SHARE      DIR_STATE "/share.state"     /* ... and what it got running */
+#define F_CAST       DIR_STATE "/cast.state"      /* the picture server: who watches */
+#define F_WANT_VIEW  "/tmp/djai-want-view"        /* the djAI app opens the picture on the computer */
 #define F_UI_HERE    "/tmp/djai-ui"               /* the receiver leaves its own screens out */
 
 #define MAX_PLANES 8
@@ -77,7 +82,9 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_thread;
 static volatile int g_running;
-static volatile int g_battery = -1;   /* goggles battery in %, -1 while unknown */
+static volatile int g_battery = -1;
+static volatile int g_share_applied = -1;  /* the mode last handed to the share script */
+static volatile long g_share_asked_at;     /* when the way of sharing was last changed */   /* goggles battery in %, -1 while unknown */
 
 static dm_cfg_t g_cfg;
 static dm_status_t g_st;
@@ -665,6 +672,11 @@ static void act(int fx, int was_analog)
     else if (g_tick && g_ui.beep) g_tick(g_ui.beep - 1);
     if (fx & FX_CLIPS) find_clips();
     if (fx & FX_REMOVE) start_removal();
+    if (fx & FX_SHARE) {
+        pthread_mutex_lock(&g_lock);
+        g_share_asked_at = now_ms();
+        pthread_mutex_unlock(&g_lock);
+    }
     if (fx & FX_SCREEN) {
         /* Ask the computer, stay open until its screen shows (or give up after 45 s). */
         int fd = open(F_WANT_SCREEN, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -794,6 +806,103 @@ static void *battery_worker(void *arg)
     return NULL;
 }
 
+/* ------------------------------------------------------- sharing the picture -- */
+
+static void value_of(const char *text, const char *key, char *out, size_t n)
+{
+    size_t k = strlen(key);
+    out[0] = 0;
+    for (const char *p = text; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+        if (!strncmp(p, key, k) && p[k] == '=') {
+            const char *v = p + k + 1;
+            size_t m = strcspn(v, "\n");
+            if (m >= n) m = n - 1;
+            memcpy(out, v, m);
+            out[m] = 0;
+            return;
+        }
+}
+
+/* What really runs, from the share script and the picture server. Caller holds g_lock. */
+static void read_share(dm_env_t *e)
+{
+    char buf[512], w[24], v[16];
+    memset(&e->share, 0, sizeof e->share);
+    if (slurp(F_SHARE, buf, sizeof buf) <= 0) return;
+    value_of(buf, "mode", w, sizeof w);
+    for (int i = 0; i < DM_SHARE_N; i++)
+        if (!strcmp(w, DM_SHARE_WORD[i])) e->share.mode = i;
+    value_of(buf, "busy", v, sizeof v);
+    e->share.busy = v[0] == '1';
+    value_of(buf, "ip", e->share.ip, sizeof e->share.ip);
+    value_of(buf, "ssid", e->share.ssid, sizeof e->share.ssid);
+    value_of(buf, "psk", e->share.psk, sizeof e->share.psk);
+    value_of(buf, "error", e->share.error, sizeof e->share.error);
+    if (e->share.mode && slurp(F_CAST, buf, sizeof buf) > 0) {
+        value_of(buf, "viewers", v, sizeof v);
+        e->share.viewers = atoi(v);
+    }
+}
+
+/* The script's short reasons, as a sentence for the line at the bottom. */
+static const char *share_trouble(const char *why)
+{
+    if (!strcmp(why, "WiFi in use")) return "The goggles use their WiFi right now.";
+    if (!strcmp(why, "no WiFi")) return "The WiFi of the goggles did not start.";
+    if (!strcmp(why, "no hotspot")) return "The hotspot did not start.";
+    if (!strcmp(why, "no network set")) return "Choose your WiFi in the djAI app first.";
+    if (!strcmp(why, "bad network")) return "WiFi name or password has quotes.";
+    if (!strcmp(why, "no picture server")) return "The picture server did not start.";
+    return "Could not join your WiFi.";
+}
+
+/* Applies the chosen way of sharing a moment after the last change (Right walks
+ * through the choices; only where it stops counts), one switch at a time. */
+static void *share_worker(void *arg)
+{
+    (void)arg;
+    while (g_running) {
+        pthread_mutex_lock(&g_lock);
+        int want = g_cfg.share;
+        long at = g_share_asked_at;
+        pthread_mutex_unlock(&g_lock);
+        if (want != g_share_applied && now_ms() - at >= 1200) {
+            g_share_applied = want;
+            const char *sh = exists(F_SHARE_SH) ? F_SHARE_SH : exists(F_SHARE_SH2) ? F_SHARE_SH2 : NULL;
+            if (!sh) {
+                pthread_mutex_lock(&g_lock);
+                g_cfg.share = g_share_applied = DM_SHARE_OFF;
+                snprintf(g_ui.note, sizeof g_ui.note, "Sharing is not installed: update djAI from the app.");
+                g_ui.note_until = now_ms() + 8000;
+                g_rev++;
+                pthread_mutex_unlock(&g_lock);
+                continue;
+            }
+            say("share: %s", DM_SHARE_WORD[want]);
+            if (want == DM_SHARE_CABLE) {
+                int fd = open(F_WANT_VIEW, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) close(fd);
+            }
+            char cmd[160];
+            snprintf(cmd, sizeof cmd, "sh %s %s >/dev/null 2>&1 </dev/null", sh, DM_SHARE_WORD[want]);
+            if (system(cmd) == -1) { /* the result is read from share.state below */ }
+            pthread_mutex_lock(&g_lock);
+            read_share(&g_env);
+            if (g_cfg.share == want && g_env.share.mode != want) {   /* it did not take */
+                g_cfg.share = g_share_applied = g_env.share.mode;
+                snprintf(g_ui.note, sizeof g_ui.note, "%s",
+                         dm_tr(share_trouble(g_env.share.error)));
+                g_ui.note_until = now_ms() + 10000;
+                say("share: %s did not start (%s)", DM_SHARE_WORD[want], g_env.share.error);
+            }
+            g_rev++;
+            pthread_mutex_unlock(&g_lock);
+        }
+        usleep(200000);
+    }
+    return NULL;
+}
+
 /* Once a second, open or closed. */
 static void every_second(long now, int open_now)
 {
@@ -806,6 +915,11 @@ static void every_second(long now, int open_now)
     pthread_mutex_lock(&g_lock);
     int bat = g_battery;
     int redraw = memcmp(&s, &g_st, sizeof s) != 0 || sd != g_env.sd_gb || bat != g_env.battery;
+    if (open_now) {
+        __typeof__(g_env.share) was = g_env.share;
+        read_share(&g_env);
+        if (memcmp(&was, &g_env.share, sizeof was)) redraw = 1;
+    }
     g_st = s;
     g_env.battery = bat;
     g_cfg.radio = s.radio;
@@ -1057,6 +1171,12 @@ static int start(void)
     if (pthread_create(&g_thread, NULL, worker, NULL) != 0) { g_running = 0; return 1; }
     pthread_t bt;
     if (pthread_create(&bt, NULL, battery_worker, NULL) == 0) pthread_detach(bt);
+    pthread_mutex_lock(&g_lock);
+    read_share(&g_env);                    /* sharing as it runs: kept over a menu restart */
+    g_cfg.share = g_share_applied = g_env.share.mode;
+    pthread_mutex_unlock(&g_lock);
+    pthread_t st;
+    if (pthread_create(&st, NULL, share_worker, NULL) == 0) pthread_detach(st);
     return 0;
 }
 

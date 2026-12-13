@@ -1038,6 +1038,7 @@ cp {stage}/s2_rf_switch.sh /vendor/odji/
 cp {stage}/odji_boot.sh /vendor/odji/
 cp {stage}/uninstall.sh /vendor/odji/
 cp {stage}/gps.default.so.stock /vendor/odji/
+sh -c "cp {stage}/djai_cast {stage}/djai_share.sh /vendor/odji/ 2>/dev/null && chmod 755 /vendor/odji/djai_cast /vendor/odji/djai_share.sh || true"
 cp {stage}/mods/*.so /vendor/odji/mods/
 sh -c "cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true"
 sh -c "cp {stage}/bg/*.jpg {stage}/bg/*.rgb /vendor/odji/bg/ 2>/dev/null || true"

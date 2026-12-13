@@ -132,6 +132,14 @@ if [ "$PROD" = "e3t_zv300" ] && [ -f "$REPO_ROOT/mods/build/mod_menu_inject.so" 
 else
     adb_sh "rm -f /data/local/tmp/odji/mods/mod_menu_inject.so /data/local/tmp/odji/menu-inject-on"
 fi
+# Sharing the picture (menu: Video > Share my picture): the picture server and its switch.
+if [ -f "$REPO_ROOT/mods/build/djai_cast" ] && [ -f "$REPO_ROOT/tools/cast/djai_share.sh" ]; then
+    $ADB push "$REPO_ROOT/mods/build/djai_cast" /data/local/tmp/odji/djai_cast >/dev/null
+    $ADB push "$REPO_ROOT/tools/cast/djai_share.sh" /data/local/tmp/odji/djai_share.sh >/dev/null
+    adb_sh "chmod 755 /data/local/tmp/odji/djai_cast /data/local/tmp/odji/djai_share.sh"
+else
+    echo "  note: djai_cast not built yet (skipping picture sharing)"
+fi
 if [ -d "$REPO_ROOT/mods/mods/analog-menu/themes" ]; then
     for t in "$REPO_ROOT/mods/mods/analog-menu/themes/"*; do
         [ -e "$t" ] && $ADB push "$t" "/data/local/tmp/odji/themes/" >/dev/null

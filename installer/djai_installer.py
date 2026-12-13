@@ -669,6 +669,11 @@ STEPS = {
              "djAI_*.avi — whichever format you chose."],
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
+    "video_wifi": {
+        "label": "Goggles WiFi  (for watching the picture)",
+        "desc":  "The WiFi the goggles join for “My WiFi network”.",
+        "dialog_only": True,
+    },
     "video_screen": {
         "label": "Computer screen to goggles  (PC → goggles, live)",
         "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
@@ -1107,6 +1112,7 @@ def build_gui():
         "video_live":   ("◉", "Watch live"),
         "video_pull":   ("↓", "Get recordings"),
         "video_screen": ("→", "Screen to goggles"),
+        "video_wifi":   ("≋", "Goggles WiFi"),
     }
     HERO_DESC = "Guided: connects the goggles and loads djAI. Nothing permanent."
     SHORT_DESC = {
@@ -1114,6 +1120,7 @@ def build_gui():
         "video_live": "Mirror the goggle display to this computer.",
         "video_pull": "Download your DVR clips as MP4 or AVI.",
         "video_screen": "Show this computer's screen in the goggles.",
+        "video_wifi": "Your WiFi, for sharing the picture from the goggles.",
     }
 
     def is_active(key):
@@ -1125,7 +1132,7 @@ def build_gui():
     # Video features only work once djAI is actually on the goggles, so their
     # tiles stay LOCKED until a status / install / RAM-test run confirms djAI is
     # present. update_chips_from() flips this from the device output.
-    VIDEO_KEYS = ("video_live", "video_pull", "video_screen")
+    VIDEO_KEYS = ("video_live", "video_pull", "video_screen", "video_wifi")
     gate = {"djai": False}
 
     def set_djai_present(v):
@@ -1218,6 +1225,9 @@ def build_gui():
                     color=C_WARN,
                     buttons=(("Check status", "status"), ("OK", "dismiss"))))
                 return
+            if STEPS[key].get("dialog_only"):
+                ask_goggles_wifi()
+                return
             run_step(key)
 
         cv._draw = draw
@@ -1254,6 +1264,8 @@ def build_gui():
     tile_row(("reinstall", "uninstall"), "mini")
     section("Video")
     tile_row(("video_live", "video_pull", "video_screen"))
+    tk.Frame(btns_fr, bg=C_BG, height=8).pack()
+    tile_row(("video_wifi",), "mini")
 
     # ---- log --------------------------------------------------------------
     log_fr = tk.Frame(root, bg=C_BG)
@@ -1567,6 +1579,73 @@ def build_gui():
         dlg.grab_set()
         root.wait_window(dlg)
         return choice["v"]
+
+    def ask_goggles_wifi():
+        """Name and password of the WiFi the goggles join when "Share my picture"
+        is set to "My WiFi network". Written to the goggles only (wifi/join.conf),
+        handed over on stdin, never on a command line or in the log."""
+        dlg = tk.Toplevel(root)
+        dlg.title("Goggles WiFi")
+        dlg.configure(bg=C_PANEL)
+        dlg.transient(root)
+        dlg.resizable(False, False)
+        tk.Label(dlg, text="Your WiFi for the goggles", font=f_cardt, fg=C_ACCENT,
+                 bg=C_PANEL).pack(padx=26, pady=(20, 4))
+        tk.Label(dlg, text="In the goggles: Video › Share my picture › My WiFi network.\n"
+                           "Then open the address the goggles show, on any phone or computer\n"
+                           "in this WiFi. 2.4 GHz is best: it keeps clear of the analog band.",
+                 font=f_card, fg=C_MUTED, bg=C_PANEL, justify="center").pack(
+                     padx=26, pady=(0, 12))
+        fields = {}
+        for lbl, key, secret in (("WiFi name", "ssid", False), ("Password", "psk", True)):
+            r = tk.Frame(dlg, bg=C_PANEL)
+            r.pack(fill="x", padx=26, pady=3)
+            tk.Label(r, text=lbl, width=10, anchor="w", font=f_card, fg=C_TEXT,
+                     bg=C_PANEL).pack(side="left")
+            e = tk.Entry(r, show="•" if secret else "", font=f_card, width=28)
+            e.pack(side="left", fill="x", expand=True)
+            fields[key] = e
+        msg = tk.Label(dlg, text="", font=f_card, fg=C_WARN, bg=C_PANEL)
+        msg.pack(padx=26, pady=(6, 0))
+        row = tk.Frame(dlg, bg=C_PANEL)
+        row.pack(padx=22, pady=(8, 20))
+
+        def save():
+            ssid = fields["ssid"].get().strip()
+            psk = fields["psk"].get()
+            bad = any(c in ssid + psk for c in '"\\\n\r')
+            if not ssid or len(ssid) > 32 or bad or (psk and not 8 <= len(psk) <= 63):
+                msg.config(text="Name 1–32 letters, password 8–63 (or none), no quotes.")
+                return
+            dlg.destroy()
+
+            def _write():
+                try:
+                    r = subprocess.run(
+                        ["adb", "shell", "mkdir -p /data/local/tmp/odji/wifi && "
+                         "umask 077 && cat > /data/local/tmp/odji/wifi/join.conf && echo SAVED"],
+                        input=f"ssid={ssid}\npsk={psk}\n", capture_output=True, text=True,
+                        timeout=10, env=run_env)
+                    ok = "SAVED" in (r.stdout or "")
+                except Exception:
+                    ok = False
+                root.after(0, lambda: log(
+                    f"✓ goggles WiFi set to “{ssid}”" if ok else
+                    "✗ could not reach the goggles: is the cable in?", "ok" if ok else "err"))
+            threading.Thread(target=_write, daemon=True).start()
+
+        b = clickable(row, "Save on the goggles", "#06161b", C_ACCENT, C_ACCENT2, save,
+                      anchor="center", padx=24, pady=8)
+        b.pack(side="left", padx=6)
+        clickable(row, "Cancel", C_TEXT, C_PANEL2, "#27505b", dlg.destroy,
+                  anchor="center", padx=24, pady=8).pack(side="left", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - dlg.winfo_width()) // 2
+        y = root.winfo_rooty() + 130
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        dlg.grab_set()
+        fields["ssid"].focus_set()
 
     def confirm_ready(step_key):
         """Modal shown before any goggles-writing step: the user must affirm the
@@ -2045,11 +2124,23 @@ def build_gui():
                 try:
                     w = subprocess.run(
                         ["adb", "shell",
-                         'f=/tmp/djai-want-screen; [ -e $f ] || exit 0; '
+                         'for f in /tmp/djai-want-screen /tmp/djai-want-view; do '
+                         '[ -e $f ] || continue; '
                          'age=$(( $(date +%s) - $(stat -c %Y $f) )); rm -f $f; '
-                         '[ "$age" -lt 60 ] && echo WANT'],
+                         '[ "$age" -lt 60 ] && echo "WANT $f"; done; true'],
                         capture_output=True, text=True, timeout=4, env=run_env)
-                    if "WANT" in (w.stdout or ""):
+                    if "djai-want-view" in (w.stdout or ""):
+                        # "Share my picture › Through the cable": the goggles serve the
+                        # analog picture on port 8080; bring it here and open it.
+                        subprocess.run(["adb", "forward", "tcp:8080", "tcp:8080"],
+                                       capture_output=True, timeout=4, env=run_env)
+
+                        def _view():
+                            import webbrowser
+                            log("• the goggles share their picture: opening it in the browser", "info")
+                            webbrowser.open("http://127.0.0.1:8080/")
+                        root.after(1500, _view)
+                    if "djai-want-screen" in (w.stdout or ""):
                         def _cast():
                             log("• the goggles asked for this computer's screen", "info")
                             run_step("video_screen")
