@@ -40,6 +40,9 @@ datas += [(str(REPO / "installer" / "installer.py"), "installer")]
 # analog_deploy.py is launched as a --run-py subprocess (not imported), so it is
 # not pulled in by import analysis -- bundle it explicitly for the RAM deploy.
 datas += [(str(REPO / "installer" / "analog_deploy.py"), "installer")]
+# host_steps.py: the connect / ready / recordings / guided-start steps on Windows
+# (also run as --run-py subprocesses, so bundle it explicitly as well).
+datas += [(str(REPO / "installer" / "host_steps.py"), "installer")]
 datas += collect("installer/payload", "installer/payload")
 datas += collect("sdr", "sdr")
 datas += collect("mods", "mods")

@@ -100,6 +100,14 @@ def ensure_permissive():
     if not toolya:
         log("[i] no toolya configured; assuming SELinux already permissive")
         return
+    # Already Permissive (RAM-only, so: since the last goggles start)? Then leave
+    # it: another toolya run takes the USB away from adb, and the goggles would
+    # need yet another replug. getenforce sometimes says "Permission denied" on
+    # these goggles, hence the sysfs fallback; anything unclear runs toolya.
+    mode = sh_out("getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null")
+    if mode in ("Permissive", "0"):
+        log("[i] SELinux is already Permissive - no toolya needed")
+        return
     log("[i] setting SELinux Permissive via toolya (RAM-only)...")
     subprocess.run(ADB + ["kill-server"], stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, **_NOWIN)

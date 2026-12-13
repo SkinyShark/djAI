@@ -57,6 +57,7 @@ else:
 INSTALLER_PY = HERE / "installer.py"
 ANALOG_DEPLOY = HERE / "analog_deploy.py"   # cross-platform RAM deploy (Py port)
 EP_RUN = REPO / "tools" / "eyepiece" / "ep_run.py"  # screen->goggles cast (Py port)
+HOST_STEPS = HERE / "host_steps.py"   # Windows: the /bin/sh steps below, in Python
 RAM_SCRIPT = REPO / "sdr" / "odji_analog_start.sh"
 ASSETS = HERE / "assets"
 
@@ -767,6 +768,23 @@ STEPS = {
             color=C_OK, buttons=(("OK", "dismiss"),)),
     },
 }
+
+# Windows has no /bin/sh, perl or pkill, so the steps written as shell strings
+# above run there as installer/host_steps.py: same logic, same markers. macOS
+# keeps its shell strings as they are.
+if sys.platform == "win32":
+    for _k, _argv in (("auto_connect", ["guided"]), ("auto_deploy", ["after-replug"]),
+                      ("status", ["connect"]), ("video_pull", ["pull", "{PICK}", "{FMT}"])):
+        STEPS[_k].pop("seq", None)
+        STEPS[_k].pop("shell", None)
+        STEPS[_k]["cmd"] = py_argv(HOST_STEPS, *_argv)
+    for _k in ("video_live", "video_pull"):
+        STEPS[_k]["pre_shell"] = py_argv(HOST_STEPS, "ready")
+    # the mirror itself: no shell needed; leftovers are swept when the app closes
+    STEPS["video_live"].pop("shell", None)
+    STEPS["video_live"].pop("pre_clean", None)
+    STEPS["video_live"]["cmd"] = py_argv(REPO / "tools" / "g3_mirror.py",
+                                         "--port", "15900")
 
 GENERIC_FAIL = card(
     "That didn't work",
@@ -1577,7 +1595,9 @@ def build_gui():
             # Optional pre-step (e.g. append live-start). If it fails, stop here
             # so its error (e.g. "no devices") drives the recovery card.
             if step.get("pre_shell"):
-                rc = _run_one(_subst(step["pre_shell"]), True, buf)
+                pre = step["pre_shell"]       # a shell string, or an argv list (Windows)
+                rc = (_run_one([_subst(a) for a in pre], False, buf)
+                      if isinstance(pre, list) else _run_one(_subst(pre), True, buf))
                 if rc != 0:
                     q.put(("done", rc)); return
             # Main step: a multi-command sequence, a shell pipe, or a cmd list.
@@ -1591,7 +1611,7 @@ def build_gui():
                 rc = _run_one(_subst(step["shell"]), True, buf,
                               new_session=not step.get("no_setsid"))
             else:
-                rc = _run_one(step["cmd"], False, buf)
+                rc = _run_one([_subst(a) for a in step["cmd"]], False, buf)
             # Optional cleanup (e.g. append live-stop) — always runs.
             if step.get("post_shell"):
                 _run_one(_subst(step["post_shell"]), True, buf)
@@ -2034,7 +2054,7 @@ def build_gui():
         # permission "djAI"), so we must NOT kill its process group -- that is the
         # GUI's group. Kill the cast tree by pattern instead: ep_send's TERM
         # handler stops ffmpeg, and eyepiece_start.sh's trap restores the goggles.
-        if running.get("no_setsid"):
+        if running.get("no_setsid") and sys.platform != "win32":
             def _sweep(sig):
                 subprocess.run(
                     'pkill -%s -f "eyepiece_start.sh"; '
