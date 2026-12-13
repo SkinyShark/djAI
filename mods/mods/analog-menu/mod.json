@@ -1,9 +1,9 @@
 {
   "id": "analog-menu",
-  "name": "ODJI Analog settings menu",
-  "version": "0.3.0",
+  "name": "djAI menu",
+  "version": "2.0.0",
   "so": "mod_analog_menu.so",
   "type": "app",
   "default": false,
-  "note": "DJI/Kestrel-inspired full settings interface composited into the live 1920x1080 dmabuf surfaces while /data/local/tmp/odji/analog-on exists. Three blades (GOGGLE/ANALOG/AIR), tabs and rows, DIGITAL<->ANALOG with armed interlock + 15 s trial, pending-value editing, 11x8 channel grid + frequency editor, signal bars/dB, stats page, role-based themes (text/data/accent/ground/quiet, six palettes) with hot reload, settings in analog.conf, actions in analog.cmd, status in analog.status. Opt-in touch (analog-touch): tap selects, second tap activates, footer = BACK. BACK restores pixels; no frame suppression. MIT, original code; UX patterns inspired by fpvOS/AnalogAscention (GPL, ideas only)."
+  "note": "The djAI menu: one large glass window with a sidebar (Fly, Record, Picture, Sound, Look, System, DJI O4 home). Opens while /data/local/tmp/odji/analog-on exists; drawn over the DJI screen planes before each display push, or over the analog picture by the video view."
 }

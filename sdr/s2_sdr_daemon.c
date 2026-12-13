@@ -859,6 +859,9 @@ static u32 g_scan_rms[11][8];     /* x100 RMS from last channel scan */
 static s32 g_scan_db[11][8];      /* estimated dBm from last channel scan */
 static u8  g_scan_hit[11][8];     /* 1 = active carrier above noise floor */
 static char g_scan_mask_hex[24] = "0000000000000000000000";
+/* For the menu: what we are tuned to (0-based) and how many scans have finished,
+ * so it can take over and save the channel a scan found. */
+static u32 g_pub_band = 4u, g_pub_ch = 0u, g_scans_done = 0u;
 
 static struct {
     struct sdr_canvas_hdr hdr;
@@ -1742,6 +1745,9 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "air_sw=");    p = buf_str(p, g_rf_hooked ? "s2-volatile-rx\n" : "stock-o4\n");
     p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
     p = buf_str(p, "scan_mask="); p = buf_str(p, g_scan_mask_hex);     p = buf_str(p, "\n");
+    p = buf_str(p, "tuned_band="); p = buf_u64(p, g_pub_band);         p = buf_str(p, "\n");
+    p = buf_str(p, "tuned_ch=");   p = buf_u64(p, g_pub_ch);           p = buf_str(p, "\n");
+    p = buf_str(p, "scan_seq=");   p = buf_u64(p, g_scans_done);         p = buf_str(p, "\n");
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
 
@@ -4593,6 +4599,7 @@ int c_main(int argc, char **argv)
     if (g_rt_dec) apply_rt_dec();
 
     for (;;) {
+        g_pub_band = cur_band; g_pub_ch = cur_ch > 0u ? cur_ch - 1u : 0u;
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
         {
             char mbuf[64];
@@ -4736,6 +4743,7 @@ int c_main(int argc, char **argv)
                                 u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
                                 run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
                                 cur_band = bb; cur_ch = bc + 1u; cur_freq = BAND_FREQ[bb][bc];
+                                g_pub_band = cur_band; g_pub_ch = bc; g_scans_done++;
                                 g_nf_override = 0u;
                                 g_finetune_nf = 0;
                                 u32 nf = mhz_to_nf(cur_freq);

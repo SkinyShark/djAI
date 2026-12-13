@@ -256,7 +256,7 @@ description = "Adds an ODJI row to the N3 stock left sidebar via MxBindableAbstr
 
 [mods.analog-menu]
 id = "analog-menu"
-name = "ODJI Analog settings menu"
+name = "djAI menu"
 path = "mods/mods/analog-menu"
 so = "mod_analog-menu.so"
 build = "mod_analog_menu.so"
@@ -266,9 +266,8 @@ deps = []
 risk = "med"
 default = false
 needs_ui_restart = true
-host_helper = "mods/host/analog_theme.py"
 log = "analog.status"
-description = "Full analog settings UI composited into live dmabuf surfaces while <state>/analog-on exists; blades/tabs/rows, pending + 15 s trial, channel grid, stats, role themes. Host-tested, on-device hooks unverified."
+description = "The djAI menu: one large glass window with a sidebar (Fly, Record, Picture, Sound, Look, System, DJI O4 home), opened while <state>/analog-on exists. Written from scratch in 2.0, host-tested."
 
 [mods.ftp-creds-watch]
 id = "ftp-creds-watch"

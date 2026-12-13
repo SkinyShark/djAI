@@ -1,0 +1,377 @@
+/*
+ * test_djai_menu.c — the djAI menu on a PC: checks, and pictures of the pages.
+ *
+ *   ./test                          run the checks
+ *   ./test shot OUT.ppm PAGE ROW INSIDE VIEW STATE OPACITY [BACKGROUND.ppm] [TINT] [SIDE]
+ *       PAGE 0-6, INSIDE 0|1, VIEW 0 pages 1 list 2 grid 3 clips,
+ *       STATE 0 DJI O4, 1 analog live, 2 analog recording
+ *
+ * License: MIT.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dm_paint.h"
+
+static int g_bad;
+#define CHECK(ok, what) do { if (!(ok)) { printf("FAILED: %s (line %d)\n", what, __LINE__); g_bad++; } } while (0)
+
+static dm_cfg_t c;
+static dm_status_t s;
+static dm_ui_t u;
+static dm_env_t env;
+
+static void fresh(void)
+{
+    dm_cfg_reset(&c);
+    dm_status_reset(&s);
+    memset(&env, 0, sizeof env);
+    env.wall_n = 2;
+    snprintf(env.wall[0], 64, "djai_sharkskin.jpg");
+    snprintf(env.wall[1], 64, "djai_sharkskin_3d.jpg");
+    dm_open(&u, &c, &env, 0);
+}
+
+static int key(int k) { return dm_key(&u, &c, &s, &env, k, 1000); }
+
+static void test_settings(void)
+{
+    char text[2048];
+    fresh();
+    CHECK(c.band == 4 && c.chan == 0 && dm_mhz(&c) == 5658, "starts on Raceband 1");
+    CHECK(c.opacity == 70 && !c.auto_rec && !strcmp(c.wall_idle, DM_WALL_DEFAULT), "start values");
+    c.band = 3; c.chan = 6; c.opacity = 40; c.fine = -2; c.auto_rec = 1; c.antenna = 5;
+    dm_cfg_write(text, sizeof text, &c);
+    CHECK(strstr(text, "band=F\n") && strstr(text, "channel=6\n") && strstr(text, "freq_mhz=5860\n"),
+          "channel is written the way the receiver reads it");
+    CHECK(strstr(text, "finetune=-2\n") && strstr(text, "mode=0\n") && strstr(text, "startup=0\n"),
+          "receiver and boot keys are there");
+    dm_cfg_t back;
+    dm_cfg_reset(&back);
+    dm_cfg_read(text, &back);
+    CHECK(!memcmp(&back, &c, sizeof c), "what is written is read back the same");
+    dm_cfg_reset(&back);
+    dm_cfg_read("band=Z\nchannel=12\nmenu_opacity=5\nhome_bg=stock\nidle_bg=/etc/passwd\nnonsense\n=\n", &back);
+    CHECK(back.band == 4 && back.chan == 0 && back.opacity == 70, "bad values are ignored");
+    CHECK(!strcmp(back.wall_home, DM_WALL_DEFAULT) && !strcmp(back.wall_idle, DM_WALL_DEFAULT),
+          "the stock wallpaper and paths are never taken");
+    dm_cfg_read("antenna=3\nsound_vol=47\n", &back);
+    CHECK(back.antenna == 0 && back.volume == 40, "values we do not offer are rounded to ones we do");
+}
+
+static void test_status(void)
+{
+    fresh();
+    dm_status_read("link=1\nsignal_db=-58\nrecording=1\nrx_bw_mhz=10\n"
+                   "scan_mask=0000000000000400000081\ntuned_band=4\ntuned_ch=2\nscan_seq=7\n", &s);
+    CHECK(s.link && s.dbm == -58 && s.recording && s.bw == 10 && s.scans == 7, "status numbers");
+    CHECK(dm_found(&s, 0, 0) && dm_found(&s, 0, 7) && !dm_found(&s, 0, 1), "scan result, band A");
+    CHECK(dm_found(&s, 4, 2) && !dm_found(&s, 4, 3), "scan result, Raceband 3");
+    CHECK(dm_signal_steps(-95) == 0 && dm_signal_steps(-58) == 3 && dm_signal_steps(-30) == 5, "signal steps");
+}
+
+static void test_fast_paths(void)
+{
+    /* open, OK: analog starts on the last channel */
+    fresh();
+    c.band = 4; c.chan = 2; c.gain = 2;
+    dm_open(&u, &c, &env, 0);
+    CHECK(u.page == DM_FLY && u.inside && u.row[DM_FLY] == 0, "opens on Start analog");
+    int fx = key(DM_OK);
+    CHECK(c.analog && (fx & FX_SAVE) && (fx & FX_CLOSE), "one press starts analog and closes");
+    CHECK(u.cmd_n == 2 && !strcmp(u.cmd[0], "set-mode analog band R ch 3 freq 5732") &&
+          !strcmp(u.cmd[1], "set-gain med"), "the receiver is told the channel and the gain");
+
+    /* open, down, OK: scan */
+    fresh();
+    key(DM_DOWN);
+    fx = key(DM_OK);
+    CHECK(c.analog && (fx & FX_CLOSE) && !strcmp(u.cmd[0], "search common"), "two presses scan");
+    fresh();
+    c.scan_all = 1;
+    key(DM_DOWN); key(DM_OK);
+    CHECK(!strcmp(u.cmd[0], "search all"), "scan covers all 88 when set so");
+
+    /* analog live: open, OK records */
+    fresh();
+    c.analog = 1;
+    dm_open(&u, &c, &env, 0);
+    CHECK(u.row[DM_FLY] == 2, "while live the menu opens on Record now");
+    fx = key(DM_OK);
+    CHECK(!strcmp(u.cmd[0], "record-toggle") && (fx & FX_HAND_REC) && (fx & FX_CLOSE),
+          "one press records and gets out of the way");
+    s.recording = 1;
+    fx = key(DM_OK);
+    CHECK(!strcmp(u.cmd[0], "record-toggle") && !(fx & FX_CLOSE) && u.note[0], "stopping stays in the menu");
+
+    /* recording without analog is refused with a sentence */
+    fresh();
+    u.row[DM_FLY] = 2;
+    fx = key(DM_OK);
+    CHECK(u.cmd_n == 0 && u.note[0] && !fx, "no recording while analog is off");
+}
+
+static void test_moving(void)
+{
+    fresh();
+    key(DM_BACK);
+    CHECK(!u.inside, "Back leaves the page for the sidebar");
+    key(DM_UP);
+    CHECK(u.page == DM_FLY, "the sidebar stops at the top");
+    for (int i = 0; i < 9; i++) key(DM_DOWN);
+    CHECK(u.page == DM_HOME, "the sidebar ends on DJI O4 home");
+    CHECK(key(DM_RIGHT) == 0 && !u.inside, "home has no page to enter");
+    c.analog = 1;
+    int fx = key(DM_OK);
+    CHECK(!c.analog && (fx & FX_CLOSE) && (fx & FX_SAVE) && !strcmp(u.cmd[0], "set-mode digital"),
+          "home leaves analog and closes");
+    fresh();
+    key(DM_BACK);
+    for (int i = 0; i < 9; i++) key(DM_DOWN);
+    fx = key(DM_OK);
+    CHECK((fx & FX_CLOSE) && u.cmd_n == 0, "home just closes when analog is off");
+    fresh();
+    key(DM_BACK);
+    CHECK(key(DM_BACK) & FX_CLOSE, "Back in the sidebar closes the menu");
+
+    /* Left / Right change a value in place */
+    fresh();
+    c.analog = 1;
+    u.row[DM_FLY] = 4;                       /* Channel */
+    key(DM_RIGHT);
+    CHECK(c.chan == 1 && !strcmp(u.cmd[0], "set-mode analog band R ch 2 freq 5695"), "Right: next channel, tuned at once");
+    key(DM_LEFT); key(DM_LEFT);
+    CHECK(c.chan == 0 && u.cmd_n == 0, "the value stops at its end, nothing is sent twice");
+
+    /* OK opens the list */
+    u.row[DM_FLY] = 3;                       /* Band */
+    key(DM_OK);
+    CHECK(u.view == V_LIST && u.item == I_BAND && u.pick == 4, "OK shows all options, cursor on the one set");
+    key(DM_UP);
+    key(DM_OK);
+    CHECK(u.view == V_PAGES && c.band == 3 && !strcmp(u.cmd[0], "set-mode analog band F ch 1 freq 5740"), "choosing from the list");
+    key(DM_OK); key(DM_DOWN); key(DM_BACK);
+    CHECK(c.band == 3 && u.view == V_PAGES, "Back leaves the list without a change");
+}
+
+static void test_pages(void)
+{
+    int items[16];
+    fresh();
+    CHECK(dm_page_items(DM_PICTURE, &env, items) == 10, "no screen refresh line without that screen");
+    env.has_oled = 1;
+    CHECK(dm_page_items(DM_PICTURE, &env, items) == 11, "screen refresh line on the Goggles 3");
+
+    u.page = DM_PICTURE; u.inside = 1; u.row[DM_PICTURE] = 2;       /* Antenna */
+    key(DM_RIGHT);
+    CHECK(c.antenna == 5 && !strcmp(u.cmd[0], "set-antenna 5"), "antenna: both together");
+    u.row[DM_PICTURE] = 5;                                          /* Receiver width */
+    key(DM_LEFT);
+    CHECK(s.bw == 10 && !strcmp(u.cmd[0], "set-rxbw 10"), "receiver width 10 MHz");
+    u.row[DM_PICTURE] = 3;                                          /* Gain while off */
+    key(DM_RIGHT);
+    CHECK(c.gain == 1 && u.cmd_n == 0, "gain is only sent while analog runs");
+
+    u.page = DM_RECORD; u.row[DM_RECORD] = 1;
+    int fx = key(DM_OK);
+    CHECK(c.auto_rec == 1 && (fx & FX_SAVE), "OK flips a switch");
+
+    u.page = DM_SOUND; u.row[DM_SOUND] = 1;                         /* Volume */
+    fx = key(DM_LEFT);
+    CHECK(c.volume == 50 && (fx & FX_FILES) && (fx & FX_HEAR), "volume steps and is heard");
+
+    u.page = DM_LOOK; u.row[DM_LOOK] = 0;                           /* Window */
+    for (int i = 0; i < 12; i++) key(DM_LEFT);
+    CHECK(c.opacity == 20, "the window goes down to 20 %");
+    for (int i = 0; i < 12; i++) key(DM_RIGHT);
+    CHECK(c.opacity == 100, "and up to solid");
+    u.row[DM_LOOK] = 2;                                             /* Home wallpaper */
+    fx = key(DM_RIGHT);
+    CHECK(!strcmp(c.wall_home, "djai_sharkskin_3d.jpg") && (fx & FX_FILES), "wallpaper from the folder");
+    char w[32];
+    dm_wall_title("djai_sharkskin_3d.jpg", w, sizeof w);
+    CHECK(!strcmp(w, "Sharkskin 3d"), "wallpaper names are shown as words");
+    for (int item = 0; item <= I_ABOUT; item++) {
+        char word[64];
+        for (int at = 0; at < dm_count(item, &env); at++) {
+            dm_option(item, at, &c, &env, word, sizeof word);
+            CHECK(word[0] && dm_title(item, &c, &s)[0], "every option has words");
+        }
+    }
+}
+
+static void test_grid_and_clips(void)
+{
+    fresh();
+    u.row[DM_FLY] = 5;
+    key(DM_OK);
+    CHECK(u.view == V_GRID && u.gb == 4 && u.gc == 0, "all channels opens on the current one");
+    key(DM_UP); key(DM_RIGHT); key(DM_RIGHT);
+    int fx = key(DM_OK);
+    CHECK(c.band == 3 && c.chan == 2 && (fx & FX_SAVE) && u.cmd_n == 0 && u.note[0],
+          "picking while analog is off only saves the channel");
+    c.analog = 1;
+    key(DM_OK); key(DM_DOWN);
+    fx = key(DM_OK);
+    CHECK(c.band == 4 && (fx & FX_CLOSE) && !strcmp(u.cmd[0], "set-mode analog band R ch 3 freq 5732"),
+          "picking while live tunes and closes");
+
+    fresh();
+    u.page = DM_RECORD; u.row[DM_RECORD] = 2;
+    fx = key(DM_OK);
+    CHECK(u.view == V_CLIPS && (fx & FX_CLIPS), "my clips asks for the list");
+    CHECK(key(DM_OK) == 0 && u.cmd_n == 0, "nothing to play in an empty list");
+    env.clip_n = 3; env.clip[0] = 12; env.clip[1] = 11; env.clip[2] = 9;
+    key(DM_DOWN);
+    fx = key(DM_OK);
+    CHECK(!strcmp(u.cmd[0], "play 11") && (fx & FX_CLOSE), "OK plays the chosen clip");
+    key(DM_RIGHT);
+    CHECK(u.erase, "Right asks before deleting");
+    key(DM_DOWN);
+    CHECK(!u.erase && u.cmd_n == 0 && u.clip == 1, "any other key keeps the clip");
+    key(DM_RIGHT);
+    fx = key(DM_OK);
+    CHECK(!strcmp(u.cmd[0], "play-del 11") && (fx & FX_CLIPS), "OK after Right deletes");
+    dm_open(&u, &c, &env, 1);
+    CHECK(u.view == V_CLIPS && u.page == DM_RECORD, "after a clip the menu comes back to the clips");
+}
+
+static void test_by_itself(void)
+{
+    dm_autorec_t a = {0};
+    fresh();
+    s.link = 1;
+    CHECK(dm_autorec(&a, 1, &s, 1000) == 0 && dm_autorec(&a, 1, &s, 3000) == 0, "waits for a steady signal");
+    CHECK(dm_autorec(&a, 1, &s, 4000) == 1, "starts after 3 s of signal");
+    s.recording = 1;
+    CHECK(dm_autorec(&a, 1, &s, 5000) == 0, "does not start twice");
+    s.link = 0;
+    CHECK(dm_autorec(&a, 1, &s, 6000) == 0 && dm_autorec(&a, 1, &s, 13000) == 0, "a short drop does not stop it");
+    CHECK(dm_autorec(&a, 1, &s, 14000) == -1, "stops after 8 s without signal");
+    s.recording = 0; s.link = 1;
+    dm_autorec(&a, 1, &s, 20000);
+    a.hands_off = 1;                               /* the pilot pressed Record himself */
+    CHECK(dm_autorec(&a, 1, &s, 30000) == 0, "a recording touched by hand is left alone");
+    s.link = 0;
+    dm_autorec(&a, 1, &s, 31000);
+    CHECK(dm_autorec(&a, 1, &s, 40000) == 0 && !a.hands_off, "until the signal has gone once");
+    CHECK(dm_autorec(&a, 0, &s, 41000) == 0, "off means off");
+
+    int seen = -2;
+    fresh();
+    s.scans = 3; s.scan_band = 1; s.scan_chan = 5;
+    CHECK(!dm_scan_done(&seen, &s, &c) && c.band == 4, "the first reading is only remembered");
+    CHECK(!dm_scan_done(&seen, &s, &c), "no new scan, nothing happens");
+    s.scans = 4;
+    CHECK(dm_scan_done(&seen, &s, &c) && c.band == 1 && c.chan == 5 && c.analog, "a finished scan becomes the last channel");
+}
+
+static void test_paint(void)
+{
+    uint32_t *cv = calloc((size_t)DM_SCREEN_W * DM_SCREEN_H, 4);
+    fresh();
+    env.clip_n = 2; env.clip[0] = 7; env.clip[1] = 3;
+    for (int view = V_PAGES; view <= V_CLIPS; view++)
+        for (int page = 0; page <= DM_HOME; page++)
+            for (int side = 0; side < 2; side++) {
+                u.view = view; u.page = page; u.item = I_BAND; c.side = side;
+                if (view != V_PAGES && page == DM_HOME) continue;
+                dm_paint(cv, &c, &s, &u, &env);
+            }
+    CHECK(cv[0] == 0 && cv[(long)(DM_WIN_Y - 1) * DM_SCREEN_W + 900] == 0 &&
+          cv[(long)(DM_WIN_Y + DM_WIN_H) * DM_SCREEN_W + 900] == 0, "nothing is drawn outside the window");
+    c.opacity = 100; u.view = V_PAGES; u.page = DM_FLY;
+    dm_paint(cv, &c, &s, &u, &env);
+    CHECK((cv[(long)540 * DM_SCREEN_W + 960] >> 24) == 255, "solid means solid");
+    c.opacity = 20;
+    dm_paint(cv, &c, &s, &u, &env);
+    CHECK((cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24) == 51, "20 % lets the picture through");
+    CHECK(dm_text_w(DM_M, "") == 0 && dm_text_w(DM_M, "iii") < dm_text_w(DM_M, "WWW"), "letters have their own widths");
+    free(cv);
+}
+
+/* -------------------------------------------------------------- pictures -- */
+
+static int shot(int argc, char **argv)
+{
+    if (argc < 9) { fprintf(stderr, "see the top of test_djai_menu.c\n"); return 2; }
+    uint32_t *cv = calloc((size_t)DM_SCREEN_W * DM_SCREEN_H, 4);
+    unsigned char *bg = malloc((size_t)DM_SCREEN_W * DM_SCREEN_H * 3);
+    static unsigned short thumb[240 * 135];
+    fresh();
+    int page = atoi(argv[3]), state = atoi(argv[7]);
+    c.band = 4; c.chan = 2;
+    c.analog = state > 0;
+    c.opacity = atoi(argv[8]);
+    c.tint = argc > 10 ? atoi(argv[10]) : 0;
+    c.side = argc > 11 ? atoi(argv[11]) : 0;
+    s.link = state > 0; s.dbm = -58; s.recording = state == 2;
+    dm_status_read("scan_mask=0000000000002500000000\n", &s);
+    env.has_oled = 1;
+    env.clip_n = 5;
+    for (int i = 0; i < 5; i++) env.clip[i] = 42 - i;
+    for (int i = 0; i < 240 * 135; i++)
+        thumb[i] = (unsigned short)(((i / 240) / 9) << 11 | ((i % 240) / 8) << 5 | 9);
+    env.thumb = thumb; env.thumb_ms = 83000;
+    u.page = page; u.inside = atoi(argv[5]); u.view = atoi(argv[6]);
+    if (page < DM_PAGE_N) u.row[page] = atoi(argv[4]);
+    if (u.view == V_LIST) {
+        int items[16];
+        dm_page_items(page, &env, items);
+        u.item = items[u.row[page]];
+        u.pick = dm_current(u.item, &c, &s, &env);
+    }
+    u.gb = c.band; u.gc = c.chan; u.clip = 1;
+
+    /* something to look through: a file, or sky over grass */
+    int have_bg = 0;
+    if (argc > 9 && argv[9][0] != '-') {
+        FILE *f = fopen(argv[9], "rb");
+        int w = 0, h = 0, m = 0;
+        if (f && fscanf(f, "P6 %d %d %d", &w, &h, &m) == 3 && w == DM_SCREEN_W && h == DM_SCREEN_H) {
+            fgetc(f);
+            have_bg = fread(bg, 3, (size_t)w * h, f) == (size_t)w * h;
+        }
+        if (f) fclose(f);
+    }
+    if (!have_bg)
+        for (int y = 0; y < DM_SCREEN_H; y++)
+            for (int x = 0; x < DM_SCREEN_W; x++) {
+                unsigned char *p = bg + ((long)y * DM_SCREEN_W + x) * 3;
+                if (y < 620) { p[0] = 120; p[1] = (unsigned char)(160 - y / 10); p[2] = 210; }
+                else { p[0] = 70; p[1] = (unsigned char)(120 + (y - 620) / 8); p[2] = 60; }
+            }
+    dm_paint(cv, &c, &s, &u, &env);
+    FILE *o = fopen(argv[2], "wb");
+    if (!o) return 1;
+    fprintf(o, "P6\n%d %d\n255\n", DM_SCREEN_W, DM_SCREEN_H);
+    for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++) {
+        unsigned a = cv[i] >> 24;
+        unsigned char px[3];
+        for (int k = 0; k < 3; k++) {
+            unsigned top = (cv[i] >> (16 - 8 * k)) & 255;
+            px[k] = (unsigned char)((top * a + bg[i * 3 + k] * (255 - a)) / 255);
+        }
+        fwrite(px, 1, 3, o);
+    }
+    fclose(o);
+    free(cv); free(bg);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "shot")) return shot(argc, argv);
+    test_settings();
+    test_status();
+    test_fast_paths();
+    test_moving();
+    test_pages();
+    test_grid_and_clips();
+    test_by_itself();
+    test_paint();
+    if (g_bad) { printf("djAI menu: %d check(s) FAILED\n", g_bad); return 1; }
+    printf("djAI menu: all checks passed\n");
+    return 0;
+}

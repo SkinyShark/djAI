@@ -76,7 +76,6 @@ mods/
 └── host/                  Host-side Python helpers
     ├── install_mods.py    Read-only --probe + guarded installer (--yes --i-own-this-device)
     ├── field_daemon.py    Host-side auto-injection, render watchdog, and --dim powersave
-    ├── analog_theme.py    Theme validator and palette scaffolder for analog-menu
     ├── background.py      Prepare/push 1920x1080 home + 2304x1080 idle pictures
     ├── mod_toggle.py      Per-mod enabled/<so> marker CLI
     ├── menu_actions.py    Host poller/trigger for menu.cmd

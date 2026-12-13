@@ -61,11 +61,11 @@ if [ -d "$VENDOR_DIR/bg" ]; then
     done
 fi
 # Default Home Wallpaper on djAI launch: branded djAI sharkskin
-# Seed on first launch, migrate legacy pre-wallpaper config, or heal a missing wallpaper path.
-# Explicit user selection of STOCK DJI (persisted with bg_rev=1) is always preserved.
+# Seed on first launch, or heal a missing wallpaper path. Home and idle always show
+# one of ours: the stock DJI wallpaper is no longer a choice in the menu.
 if [ -f "$STATE_DIR/bg/djai_sharkskin.jpg" ]; then
     if [ ! -f "$STATE_DIR/bg.conf" ]; then
-        printf 'home=%s/bg/djai_sharkskin.jpg\nidle=stock\n' "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
+        printf 'home=%s/bg/djai_sharkskin.jpg\nidle=%s/bg/djai_sharkskin.jpg\n' "$STATE_DIR" "$STATE_DIR" > "$STATE_DIR/bg.conf" 2>/dev/null || true
     else
         HOME_VAL="$(grep '^home=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
         IDLE_VAL="$(grep '^idle=' "$STATE_DIR/bg.conf" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
@@ -74,12 +74,12 @@ if [ -f "$STATE_DIR/bg/djai_sharkskin.jpg" ]; then
         if [ "$HOME_VAL" != "stock" ] && [ -n "$HOME_VAL" ] && [ ! -f "$HOME_VAL" ]; then
             HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
             REWRITE_BG=1
-        elif ! grep -q '^bg_rev=1$' "$STATE_DIR/analog.conf" 2>/dev/null && [ "$HOME_VAL" = "stock" ]; then
+        elif [ "$HOME_VAL" = "stock" ]; then
             HOME_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
             REWRITE_BG=1
         fi
-        if [ "$IDLE_VAL" != "stock" ] && [ ! -f "$IDLE_VAL" ]; then
-            IDLE_VAL="stock"
+        if [ "$IDLE_VAL" = "stock" ] || [ ! -f "$IDLE_VAL" ]; then
+            IDLE_VAL="$STATE_DIR/bg/djai_sharkskin.jpg"
             REWRITE_BG=1
         fi
         if [ "$REWRITE_BG" = "1" ]; then

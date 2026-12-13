@@ -1,0 +1,563 @@
+/*
+ * dm_paint.h — how the djAI menu looks.
+ *
+ * One window of glass over the picture. No boxes, no badges. A single mark
+ * carries everything: the gill, a short slanted stroke.
+ *   one gill      the cursor
+ *   three gills   a switch
+ *   a row         a level (signal, volume, how solid the window is, channels)
+ *
+ * Everything is drawn into a 1920 x 1080 canvas of 0xAARRGGBB pixels that
+ * starts out empty; the caller lays the canvas over the picture.
+ *
+ * License: MIT.
+ */
+#ifndef DM_PAINT_H
+#define DM_PAINT_H
+
+#include <stdint.h>
+#include "dm_core.h"
+#include "dm_glyphs.h"
+
+#define DM_SCREEN_W 1920
+#define DM_SCREEN_H 1080
+
+/* the window, and the sidebar inside it */
+#define DM_WIN_X 160
+#define DM_WIN_Y 70
+#define DM_WIN_W 1600
+#define DM_WIN_H 940
+#define DM_SIDE_W 400
+#define DM_ROW_H 76
+#define DM_LIST_H 62
+#define DM_LIST_ROWS 11
+#define DM_CLIP_ROWS 11
+
+typedef struct { uint32_t ground, ink, soft, mark; } dm_tint_t;
+
+static const dm_tint_t DM_TINT[4] = {
+    { 0x0A1216, 0xE8F5F9, 0x93B0BA, 0x4FC6D9 },   /* Sharkskin */
+    { 0x070B1A, 0xEEF1FF, 0x9AA3C8, 0x7C9BFF },   /* Deep sea */
+    { 0x08130F, 0xEFFAF3, 0x97BBA9, 0x45D6A0 },   /* Reef */
+    { 0x17100B, 0xFFF4EA, 0xC4AD99, 0xFF9F4A },   /* Dusk */
+};
+#define DM_AMBER 0xFFB347u
+#define DM_RED   0xFF5A5Au
+
+/* ------------------------------------------------------------- pixels ---- */
+
+/* Lay colour rgb with strength a (0..255) over one canvas pixel. */
+static inline void dm_dot(uint32_t *d, uint32_t rgb, unsigned a)
+{
+    unsigned da = *d >> 24;
+    if (a == 0) return;
+    if (a >= 255 || da == 0) { *d = ((a > 255 ? 255u : a) << 24) | (rgb & 0xFFFFFFu); return; }
+    unsigned keep = da * (255 - a) / 255;          /* what is left of the old pixel */
+    unsigned oa = a + keep;
+    unsigned r = (((rgb >> 16) & 255) * a + ((*d >> 16) & 255) * keep) / oa;
+    unsigned g = (((rgb >> 8) & 255) * a + ((*d >> 8) & 255) * keep) / oa;
+    unsigned b = ((rgb & 255) * a + (*d & 255) * keep) / oa;
+    *d = (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+static void dm_box(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int a)
+{
+    int x1 = x + w > DM_SCREEN_W ? DM_SCREEN_W : x + w;
+    int y1 = y + h > DM_SCREEN_H ? DM_SCREEN_H : y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (a <= 0) return;
+    for (int py = y; py < y1; py++) {
+        uint32_t *row = cv + (long)py * DM_SCREEN_W;
+        for (int px = x; px < x1; px++) dm_dot(&row[px], rgb, (unsigned)a);
+    }
+}
+
+/* A box with round corners (radius r), edges softened over one pixel. */
+static void dm_pane(uint32_t *cv, int x, int y, int w, int h, int r, uint32_t rgb, int a)
+{
+    for (int j = 0; j < h; j++) {
+        int inset = 0;
+        int dy = j < r ? r - j : (j >= h - r ? j - (h - r - 1) : 0);
+        if (dy > 0) {
+            /* how far the circle has pulled the edge in on this line */
+            int dx = 0;
+            while ((r - dx) * (r - dx) + dy * dy > r * r && dx < r) dx++;
+            inset = dx;
+        }
+        dm_box(cv, x + inset, y + j, w - 2 * inset, 1, rgb, a);
+        if (inset > 0) {
+            dm_box(cv, x + inset - 1, y + j, 1, 1, rgb, a / 2);
+            dm_box(cv, x + w - inset, y + j, 1, 1, rgb, a / 2);
+        }
+    }
+}
+
+static void dm_disc(uint32_t *cv, int cx, int cy, int r, uint32_t rgb)
+{
+    dm_pane(cv, cx - r, cy - r, 2 * r, 2 * r, r, rgb, 255);
+}
+
+/* ---------------------------------------------------------------- text ---- */
+
+static int dm_text_w(int face, const char *s)
+{
+    const dm_face_t *f = &DM_FACE[face];
+    int w = 0;
+    for (; *s; s++) {
+        unsigned ch = (unsigned char)*s;
+        w += f->glyph[(ch < 32 || ch > 126 ? '?' : ch) - 32].step;
+    }
+    return w;
+}
+
+static void dm_stamp(uint32_t *cv, int x, int y, const unsigned char *cover, int w, int h,
+                     uint32_t rgb, int strength)
+{
+    for (int j = 0; j < h; j++) {
+        int py = y + j;
+        if (py < 0 || py >= DM_SCREEN_H) continue;
+        uint32_t *row = cv + (long)py * DM_SCREEN_W;
+        for (int i = 0; i < w; i++) {
+            int px = x + i;
+            unsigned a = cover[j * w + i];
+            if (a && px >= 0 && px < DM_SCREEN_W)
+                dm_dot(&row[px], rgb, a * (unsigned)strength / 255);
+        }
+    }
+}
+
+/* y is the top of a capital letter. A soft dark copy underneath keeps the
+ * letters readable when the window is mostly glass. */
+static int g_dm_shade;      /* 0..255, set once per frame from the opacity */
+
+static void dm_text(uint32_t *cv, int x, int y, int face, const char *s, uint32_t rgb)
+{
+    const dm_face_t *f = &DM_FACE[face];
+    for (int pass = g_dm_shade > 0 ? 0 : 1; pass < 2; pass++) {
+        int pen = x;
+        for (const char *p = s; *p; p++) {
+            unsigned ch = (unsigned char)*p;
+            const dm_glyph_t *g = &f->glyph[(ch < 32 || ch > 126 ? '?' : ch) - 32];
+            if (g->w) {
+                if (pass == 0)
+                    dm_stamp(cv, pen + g->dx + 1, y + g->dy + 2, f->cover + g->at, g->w, g->h,
+                             0x000000, g_dm_shade);
+                else
+                    dm_stamp(cv, pen + g->dx, y + g->dy, f->cover + g->at, g->w, g->h, rgb, 255);
+            }
+            pen += g->step;
+        }
+    }
+}
+
+static void dm_text_right(uint32_t *cv, int right, int y, int face, const char *s, uint32_t rgb)
+{
+    dm_text(cv, right - dm_text_w(face, s), y, face, s, rgb);
+}
+
+/* ---------------------------------------------------------------- gills ---- */
+
+/* One gill: w wide, h tall, leaning to the right. */
+static void dm_gill(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int a)
+{
+    for (int j = 0; j < h; j++)
+        dm_box(cv, x + (h - 1 - j) / 3, y + j, w, 1, rgb, a);
+}
+
+/* n gills in a row; the first "lit" are bright. rise: each one taller than the last. */
+static void dm_gills(uint32_t *cv, int x, int y, int n, int lit, int w, int h, int gap,
+                     int rise, uint32_t on, uint32_t off)
+{
+    for (int i = 0; i < n; i++) {
+        int gh = rise ? h * (i + 2) / (n + 1) : h;
+        dm_gill(cv, x + i * (w + gap), y + h - gh, w, gh, i < lit ? on : off,
+                i < lit ? 255 : 110);
+    }
+}
+
+/* The cursor: one gill, and behind the line a glow that fades out to the right. */
+static void dm_cursor(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int awake)
+{
+    if (awake)
+        for (int i = 0; i < w; i += 2)
+            dm_box(cv, x + i, y, 2, h, rgb, 64 * (w - i) / w);
+    dm_gill(cv, x + 6, y + 10, 8, h - 20, rgb, awake ? 255 : 140);
+}
+
+static int dm_signal_steps(int dbm) { return dm_limit((dbm + 92) / 9, 0, 5); }
+
+/* ------------------------------------------------------------- the parts -- */
+
+typedef struct {
+    uint32_t *cv;
+    const dm_cfg_t *c;
+    const dm_status_t *s;
+    const dm_ui_t *u;
+    const dm_env_t *env;
+    dm_tint_t t;
+    int sx;                 /* left edge of the sidebar */
+    int px, pw;             /* the page: left edge and width */
+} dm_view_t;
+
+static void dm_sidebar(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    int y = DM_WIN_Y;
+    int awake = !v->u->inside && v->u->view == V_PAGES;
+
+    /* the wordmark, exactly as on the banner */
+    dm_stamp(cv, v->sx + 50, y + 44, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
+    dm_gills(cv, v->sx + 50 + DM_MARK_W + 22, y + 46, 3, 3, 7, 50, 9, 0, v->t.mark, v->t.mark);
+
+    for (int p = 0; p < DM_PAGE_N; p++) {
+        int ry = y + 170 + p * 84;
+        int here = p == v->u->page;
+        if (here) dm_cursor(cv, v->sx + 22, ry, DM_SIDE_W - 44, 68, v->t.mark, awake);
+        dm_text(cv, v->sx + 62, ry + 23, DM_M, DM_PAGE_NAME[p], here ? v->t.ink : v->t.soft);
+        if (p == DM_RECORD && v->s->recording)
+            dm_disc(cv, v->sx + DM_SIDE_W - 60, ry + 34, 9, DM_RED);
+    }
+
+    int hy = y + DM_WIN_H - 112;
+    int here = v->u->page == DM_HOME;
+    uint32_t col = v->c->analog ? DM_AMBER : v->t.mark;
+    if (here) dm_cursor(cv, v->sx + 22, hy, DM_SIDE_W - 44, 68, col, awake);
+    dm_text(cv, v->sx + 62, hy + 23, DM_M, DM_PAGE_NAME[DM_HOME], here ? v->t.ink : v->t.soft);
+}
+
+/* The top line of a page: its name, and in plain words what the goggles do. */
+static void dm_header(const dm_view_t *v, const char *title)
+{
+    uint32_t *cv = v->cv;
+    int y = DM_WIN_Y + 52;
+    int right = v->px + v->pw - 56;
+    dm_text(cv, v->px + 56, y, DM_L, title, v->t.ink);
+
+    const char *state = !v->c->analog ? "DJI O4"
+                      : (v->s->link ? "Analog live" : "Analog, no signal");
+    dm_text_right(cv, right, y + 8, DM_S, state, v->c->analog ? v->t.ink : v->t.soft);
+    int x = right - dm_text_w(DM_S, state) - 20;
+    dm_disc(cv, x, y + 16, 7, v->c->analog && v->s->link ? v->t.mark : v->t.soft);
+    if (v->s->recording) {
+        x -= 34;
+        dm_text_right(cv, x, y + 8, DM_S, "Recording", DM_RED);
+        dm_disc(cv, x - dm_text_w(DM_S, "Recording") - 20, y + 16, 7, DM_RED);
+    }
+}
+
+static void dm_footer(const dm_view_t *v, const char *hint)
+{
+    int y = DM_WIN_Y + DM_WIN_H - 56;
+    if (v->u->note[0]) dm_text(v->cv, v->px + 62, y, DM_S, v->u->note, v->t.mark);
+    else dm_text(v->cv, v->px + 62, y, DM_S, hint, v->t.soft);
+}
+
+/* Fly page: the channel, big, with the signal beside it. */
+static void dm_hero(const dm_view_t *v, int y)
+{
+    uint32_t *cv = v->cv;
+    char big[4], mhz[16];
+    snprintf(big, sizeof big, "%c%d", DM_BAND_LETTER[v->c->band], v->c->chan + 1);
+    snprintf(mhz, sizeof mhz, "%d MHz", dm_mhz(v->c));
+    dm_text(cv, v->px + 56, y, DM_XL, big, v->t.ink);
+    int x = v->px + 56 + dm_text_w(DM_XL, big) + 34;
+    dm_text(cv, x, y + 4, DM_L, mhz, v->t.ink);
+    dm_text(cv, x, y + 52, DM_S, v->c->analog ? "Tuned now" : "Your last channel", v->t.soft);
+
+    int right = v->px + v->pw - 56;
+    if (v->c->analog && v->s->link) {
+        char db[16];
+        snprintf(db, sizeof db, "%d dBm", v->s->dbm);
+        dm_gills(cv, right - 5 * 24, y, 5, dm_signal_steps(v->s->dbm), 11, 44, 13, 1,
+                 v->t.mark, v->t.soft);
+        dm_text_right(cv, right, y + 56, DM_S, db, v->t.soft);
+    } else {
+        dm_text_right(cv, right, y + 24, DM_M, v->c->analog ? "No signal" : "Analog is off",
+                      v->t.soft);
+    }
+}
+
+/* What stands at the right end of a line. */
+static void dm_row_value(const dm_view_t *v, int item, char *out, size_t n)
+{
+    out[0] = 0;
+    switch (item) {
+    case I_GO:
+        if (!v->c->analog)
+            snprintf(out, n, "%c%d", DM_BAND_LETTER[v->c->band], v->c->chan + 1);
+        return;
+    case I_SCAN:
+        snprintf(out, n, "%s", v->c->scan_all ? "88 channels" : "48 channels");
+        return;
+    case I_REC: case I_GRID:
+        return;
+    case I_CLIPS:
+        if (v->env->clip_n > 0) snprintf(out, n, "%d", v->env->clip_n);
+        return;
+    case I_BAND:
+        snprintf(out, n, "%s", DM_BAND_NAME[v->c->band]);
+        return;
+    case I_CHAN:
+        snprintf(out, n, "%d", v->c->chan + 1);
+        return;
+    }
+    dm_option(item, dm_current(item, v->c, v->s, v->env), v->c, v->env, out, n);
+}
+
+static void dm_row(const dm_view_t *v, int item, int y, int here)
+{
+    uint32_t *cv = v->cv;
+    int kind = dm_kind(item);
+    int awake = here && v->u->inside;
+    int leaving = item == I_GO && v->c->analog;
+    uint32_t mark = leaving ? DM_AMBER : v->t.mark;
+    int left = v->px + 22, right = v->px + v->pw - 56;
+    int ty = y + 24;
+
+    if (here) dm_cursor(cv, left, y, v->pw - 44, DM_ROW_H - 8, mark, v->u->inside);
+    const char *title = dm_title(item, v->c, v->s);
+    dm_text(cv, left + 40, ty, DM_M, title, here ? v->t.ink : v->t.soft);
+    int free_from = left + 40 + dm_text_w(DM_M, title) + 40;
+
+    char val[64];
+    dm_row_value(v, item, val, sizeof val);
+    uint32_t ink = here ? v->t.ink : v->t.soft;
+
+    if (kind == K_SWITCH) {
+        int on = dm_current(item, v->c, v->s, v->env);
+        dm_gills(cv, right - 3 * 17 + 9, y + 18, 3, on ? 3 : 0, 8, 32, 9, 0, v->t.mark, v->t.soft);
+        dm_text_right(cv, right - 3 * 17 - 14, ty, DM_M, val, on ? ink : v->t.soft);
+        return;
+    }
+    if (kind == K_DO) {
+        dm_text_right(cv, right, ty, DM_M, ">", here ? mark : v->t.soft);
+        dm_text_right(cv, right - 34, ty, DM_M, val, here ? mark : v->t.soft);
+        return;
+    }
+    if (kind == K_NOTE) {
+        dm_text_right(cv, right, ty, DM_M, val, v->t.soft);
+        return;
+    }
+
+    /* a choice or a level: the value, with arrows while the cursor is on it */
+    int vx = right - dm_text_w(DM_M, val) - (awake ? 34 : 0);
+    dm_text(cv, vx, ty, DM_M, val, ink);
+    if (awake) {
+        dm_text_right(cv, right, ty, DM_M, ">", v->t.mark);
+        dm_text_right(cv, vx - 16, ty, DM_M, "<", v->t.mark);
+    }
+    int gills_end = vx - (awake ? 34 : 0) - 34;
+    if (kind == K_LEVEL) {
+        int n = item == I_VOLUME ? 10 : 9;
+        int lit = item == I_VOLUME ? v->c->volume / 10 : (v->c->opacity - 10) / 10;
+        if (gills_end - n * 16 > free_from)
+            dm_gills(cv, gills_end - n * 16, y + 20, n, lit, 7, 28, 9, 0,
+                     here ? v->t.mark : v->t.ink, v->t.soft);
+    } else if (item == I_CHAN && gills_end - 8 * 18 > free_from) {
+        /* the band's eight channels: tall = this one, half = seen by the last scan */
+        for (int ch = 0; ch < DM_CHANS; ch++) {
+            int me = ch == v->c->chan, seen = dm_found(v->s, v->c->band, ch);
+            int h = me ? 34 : (seen ? 22 : 10);
+            dm_gill(cv, gills_end - 8 * 18 + ch * 18, y + 16 + 34 - h, 8, h,
+                    me ? v->t.mark : (seen ? v->t.ink : v->t.soft), me || seen ? 255 : 110);
+        }
+    }
+}
+
+static const char *dm_page_hint(const dm_view_t *v, int item)
+{
+    if (!v->u->inside) return "Up / Down  pages      OK  open      Back  close";
+    switch (dm_kind(item)) {
+    case K_PICK: case K_LEVEL: return "Left / Right  change      OK  all options      Back  pages";
+    case K_SWITCH:             return "OK  switch      Back  pages";
+    case K_NOTE:               return "Back  pages";
+    }
+    return "OK  go      Back  pages";
+}
+
+static void dm_page(const dm_view_t *v)
+{
+    int items[16];
+    int page = v->u->page;
+    dm_header(v, DM_PAGE_NAME[page]);
+
+    if (page == DM_HOME) {
+        int y = DM_WIN_Y + 190;
+        if (v->c->analog) {
+            dm_text(v->cv, v->px + 62, y, DM_M, "Leaves analog and shows the DJI home screen.", v->t.ink);
+            dm_text(v->cv, v->px + 62, y + 54, DM_M, "Your channel stays saved.", v->t.soft);
+        } else {
+            dm_text(v->cv, v->px + 62, y, DM_M, "Closes this menu.", v->t.ink);
+            dm_text(v->cv, v->px + 62, y + 54, DM_M, "You are on the DJI home screen already.", v->t.soft);
+        }
+        dm_footer(v, "OK  go home      Up / Down  pages      Back  close");
+        return;
+    }
+
+    int n = dm_page_items(page, v->env, items);
+    int at = dm_limit(v->u->row[page], 0, n - 1);
+    int y = DM_WIN_Y + 150;
+    int room = 9;
+    if (page == DM_FLY) { dm_hero(v, y + 10); y += 150; room = 7; }
+    int first = at >= room ? at - room + 1 : 0;
+    for (int i = first; i < n && i < first + room; i++, y += DM_ROW_H)
+        dm_row(v, items[i], y, i == at);
+    if (first + room < n)
+        dm_text_right(v->cv, v->px + v->pw - 56, DM_WIN_Y + DM_WIN_H - 56, DM_S, "more below", v->t.mark);
+    else if (first > 0)
+        dm_text_right(v->cv, v->px + v->pw - 56, DM_WIN_Y + DM_WIN_H - 56, DM_S, "more above", v->t.mark);
+    dm_footer(v, dm_page_hint(v, items[at]));
+}
+
+/* All options of one item, in place of the page's lines. */
+static void dm_list(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    int item = v->u->item;
+    int n = dm_count(item, v->env);
+    int now = dm_current(item, v->c, v->s, v->env);
+    int at = dm_limit(v->u->pick, 0, n - 1);
+    int first = at >= DM_LIST_ROWS ? at - DM_LIST_ROWS + 1 : 0;
+    int y = DM_WIN_Y + 150;
+
+    dm_header(v, dm_title(item, v->c, v->s));
+    for (int i = first; i < n && i < first + DM_LIST_ROWS; i++, y += DM_LIST_H) {
+        char word[64];
+        int x = v->px + 62;
+        dm_option(item, i, v->c, v->env, word, sizeof word);
+        if (i == at) dm_cursor(cv, v->px + 22, y, v->pw - 44, DM_LIST_H - 6, v->t.mark, 1);
+        if (item == I_TINT) {
+            dm_gills(cv, x, y + 13, 3, 3, 8, 30, 6, 0, DM_TINT[i].mark, DM_TINT[i].mark);
+            x += 60;
+        }
+        dm_text(cv, x, y + 18, DM_M, word, i == at ? v->t.ink : v->t.soft);
+        if (i == now) dm_text_right(cv, v->px + v->pw - 56, y + 22, DM_S, "set now", v->t.mark);
+    }
+    dm_footer(v, "Up / Down  choose      OK  set      Back  leave as it is");
+}
+
+/* All 88 channels at once. */
+static void dm_grid(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    int col0 = v->px + 250, colw = (v->pw - 250 - 56) / DM_CHANS;
+    int y = DM_WIN_Y + 150;
+    char t[24];
+
+    dm_header(v, "All channels");
+    for (int ch = 0; ch < DM_CHANS; ch++) {
+        snprintf(t, sizeof t, "%d", ch + 1);
+        dm_text_right(cv, col0 + ch * colw + colw - 20, y, DM_S, t, v->t.soft);
+    }
+    y += 40;
+    for (int b = 0; b < DM_BANDS; b++, y += 58) {
+        int row_here = b == v->u->gb;
+        snprintf(t, sizeof t, "%c", DM_BAND_LETTER[b]);
+        dm_text(cv, v->px + 62, y + 16, DM_M, t, row_here ? v->t.ink : v->t.soft);
+        dm_text(cv, v->px + 100, y + 20, DM_S, DM_BAND_NAME[b], v->t.soft);
+        for (int ch = 0; ch < DM_CHANS; ch++) {
+            int x = col0 + ch * colw;
+            int here = row_here && ch == v->u->gc;
+            int mine = b == v->c->band && ch == v->c->chan;
+            if (here) dm_cursor(cv, x, y + 2, colw - 8, 50, v->t.mark, 1);
+            snprintf(t, sizeof t, "%d", DM_MHZ[b][ch]);
+            dm_text_right(cv, x + colw - 20, y + 20, DM_S, t,
+                          mine ? v->t.mark : (here ? v->t.ink : v->t.soft));
+            if (dm_found(v->s, b, ch))        /* seen by the last scan */
+                dm_gill(cv, x + colw - 14, y + 18, 5, 18, v->t.mark, 255);
+        }
+    }
+    dm_footer(v, "Arrows  move      OK  take this channel      Back  leave      Gill = seen by the last scan");
+}
+
+static void dm_clock(unsigned ms, char *out, size_t n)
+{
+    unsigned sec = ms / 1000u;
+    snprintf(out, n, "%u:%02u", sec / 60u, sec % 60u);
+}
+
+/* The recordings: the chosen clip's picture on the left, the list on the right. */
+static void dm_clips(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    int n = v->env->clip_n;
+    int x = v->px + 62, y = DM_WIN_Y + 160;
+    char t[96];
+
+    dm_header(v, "My clips");
+    if (n <= 0) {
+        dm_text(cv, x, y + 30, DM_M, "No clips yet.", v->t.ink);
+        dm_text(cv, x, y + 84, DM_M, "Record one on the Fly page.", v->t.soft);
+        dm_footer(v, "Back  leave");
+        return;
+    }
+    int at = dm_limit(v->u->clip, 0, n - 1);
+
+    /* 240 x 135 shown three times as large */
+    if (v->env->thumb) {
+        for (int j = 0; j < 405; j++) {
+            uint32_t *row = cv + (long)(y + j) * DM_SCREEN_W + x;
+            const unsigned short *src = v->env->thumb + (j / 3) * 240;
+            for (int i = 0; i < 720; i++) {
+                unsigned p = src[i / 3];
+                unsigned r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+                row[i] = 0xFF000000u | ((r * 255 / 31) << 16) | ((g * 255 / 63) << 8) | (b * 255 / 31);
+            }
+        }
+    } else {
+        dm_box(cv, x, y, 720, 405, 0x000000, 150);
+        dm_text(cv, x + 250, y + 190, DM_S, "Making the preview ...", v->t.soft);
+    }
+    snprintf(t, sizeof t, "Clip %04d", v->env->clip[at]);
+    dm_text(cv, x, y + 440, DM_L, t, v->t.ink);
+    if (v->env->thumb && v->env->thumb_ms) {
+        dm_clock(v->env->thumb_ms, t, sizeof t);
+        dm_text(cv, x, y + 494, DM_S, t, v->t.soft);
+    }
+    snprintf(t, sizeof t, "%d of %d", at + 1, n);
+    dm_text_right(cv, x + 720, y + 448, DM_S, t, v->t.soft);
+
+    int lx = x + 720 + 40, lw = v->px + v->pw - 34 - lx;
+    int first = at >= DM_CLIP_ROWS ? at - DM_CLIP_ROWS + 1 : 0;
+    for (int i = first, ry = y; i < n && i < first + DM_CLIP_ROWS; i++, ry += 54) {
+        if (i == at) dm_cursor(cv, lx, ry, lw, 48, v->u->erase ? DM_RED : v->t.mark, 1);
+        snprintf(t, sizeof t, "%04d", v->env->clip[i]);
+        dm_text(cv, lx + 40, ry + 13, DM_M, t, i == at ? v->t.ink : v->t.soft);
+    }
+    if (v->u->erase) {
+        snprintf(t, sizeof t, "Delete clip %04d?   OK  yes, delete      any other key  keep",
+                 v->env->clip[at]);
+        dm_text(cv, v->px + 62, DM_WIN_Y + DM_WIN_H - 56, DM_S, t, DM_RED);
+    } else {
+        dm_footer(v, "Up / Down  choose      OK  play      Right  delete      Back  leave");
+    }
+}
+
+/* ------------------------------------------------------------ the window -- */
+
+/* Clears the window's place on the canvas and draws the menu into it. */
+static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, const dm_ui_t *u,
+                     const dm_env_t *env)
+{
+    dm_view_t v = { cv, c, s, u, env, DM_TINT[dm_limit(c->tint, 0, 3)], 0, 0, 0 };
+    int solid = dm_limit(c->opacity, 20, 100);
+    v.sx = c->side ? DM_WIN_X + DM_WIN_W - DM_SIDE_W : DM_WIN_X;
+    v.px = c->side ? DM_WIN_X : DM_WIN_X + DM_SIDE_W;
+    v.pw = DM_WIN_W - DM_SIDE_W;
+
+    for (int y = DM_WIN_Y; y < DM_WIN_Y + DM_WIN_H; y++)
+        memset(cv + (long)y * DM_SCREEN_W + DM_WIN_X, 0, (size_t)DM_WIN_W * 4);
+
+    g_dm_shade = (100 - solid) * 3;                       /* glass needs a shadow under the letters */
+    dm_pane(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, v.t.ground, 255 * solid / 100);
+    dm_box(cv, v.sx, DM_WIN_Y + 22, DM_SIDE_W, DM_WIN_H - 44, 0x000000, 70 * solid / 100);
+
+    dm_sidebar(&v);
+    if (u->view == V_LIST) dm_list(&v);
+    else if (u->view == V_GRID) dm_grid(&v);
+    else if (u->view == V_CLIPS) dm_clips(&v);
+    else dm_page(&v);
+}
+
+#endif /* DM_PAINT_H */

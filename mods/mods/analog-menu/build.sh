@@ -6,7 +6,7 @@ OUT="${OUT:-../../build}"
 mkdir -p "$OUT"
 if command -v aarch64-linux-android28-clang >/dev/null 2>&1; then
     aarch64-linux-android28-clang -O2 -Wall -Wextra -fPIC -fvisibility=hidden \
-        -I../.. -shared -o "$OUT/mod_analog_menu.so" analog_menu.c
+        -I../.. -shared -o "$OUT/mod_analog_menu.so" djai_menu.c
 elif docker image inspect opendji-mods-builder >/dev/null 2>&1; then
     MODS_DIR="$(cd ../.. && pwd)"
     OUT_DIR="$(cd "$OUT" && pwd)"
@@ -14,10 +14,10 @@ elif docker image inspect opendji-mods-builder >/dev/null 2>&1; then
         sh -c 'aarch64-linux-android28-clang -O2 -Wall -Wextra -fPIC \
                -fvisibility=hidden -I/src -shared \
                -o /out/mod_analog_menu.so \
-               /src/mods/analog-menu/analog_menu.c'
+               /src/mods/analog-menu/djai_menu.c'
 else
     echo "no NDK and no opendji-mods-builder image; syntax check only" >&2
-    gcc -fsyntax-only -I../.. -DODJI_ANALOG_TEST -Wall -Wextra analog_menu.c
+    gcc -fsyntax-only -I../.. -Wall -Wextra djai_menu.c
     exit 0
 fi
 file "$OUT/mod_analog_menu.so"
