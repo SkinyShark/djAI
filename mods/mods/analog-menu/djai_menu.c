@@ -893,6 +893,8 @@ static void read_share(dm_env_t *e)
     value_of(buf, "busy", v, sizeof v);
     e->share.busy = v[0] == '1';
     value_of(buf, "ip", e->share.ip, sizeof e->share.ip);
+    value_of(buf, "port", v, sizeof v);
+    e->share.port = atoi(v);
     value_of(buf, "ssid", e->share.ssid, sizeof e->share.ssid);
     value_of(buf, "psk", e->share.psk, sizeof e->share.psk);
     value_of(buf, "error", e->share.error, sizeof e->share.error);

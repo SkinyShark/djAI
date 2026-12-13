@@ -185,13 +185,16 @@ static void test_fast_paths(void)
     CHECK(!strcmp(w, "Starting ..."), "until it runs it says so");
     c.share = DM_SHARE_HOTSPOT;
     env.share.mode = DM_SHARE_HOTSPOT; env.share.viewers = 2;
-    snprintf(env.share.ip, sizeof env.share.ip, "192.168.43.1");
+    snprintf(env.share.ip, sizeof env.share.ip, "10.0.0.1"); env.share.port = 80;
     snprintf(env.share.ssid, sizeof env.share.ssid, "djAI-75DD");
     snprintf(env.share.psk, sizeof env.share.psk, "k3m9x2pq7a");
     n = dm_page_items(DM_VIDEO, &c, &env, items);
     dm_option(I_WATCH, 0, &c, &env, w, sizeof w);
-    CHECK(n == 4 && items[3] == I_HOTSPOT && !strcmp(w, "192.168.43.1:8080, 2 watching"),
-          "the hotspot: address, viewers, name and password");
+    CHECK(n == 4 && items[3] == I_HOTSPOT && !strcmp(w, "10.0.0.1, 2 watching"),
+          "the hotspot: a short address to type, viewers, name and password");
+    env.share.port = 8080; env.share.viewers = 0;
+    dm_option(I_WATCH, 0, &c, &env, w, sizeof w);
+    CHECK(!strcmp(w, "10.0.0.1:8080"), "another port is shown with the address");
 
     /* recording without analog is refused with a sentence */
     fresh();
@@ -591,7 +594,7 @@ static int shot(int argc, char **argv)
     }
     if (getenv("DM_SHARE")) {                 /* sharing over the hotspot, two watching */
         c.share = env.share.mode = atoi(getenv("DM_SHARE")); env.share.viewers = 2;
-        snprintf(env.share.ip, sizeof env.share.ip, "192.168.43.1");
+        snprintf(env.share.ip, sizeof env.share.ip, "10.0.0.1"); env.share.port = 80;
         snprintf(env.share.ssid, sizeof env.share.ssid, "djAI-75DD");
         snprintf(env.share.psk, sizeof env.share.psk, "k3m9x2pq7a");
     }

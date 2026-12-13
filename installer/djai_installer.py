@@ -2131,8 +2131,8 @@ def build_gui():
                         capture_output=True, text=True, timeout=4, env=run_env)
                     if "djai-want-view" in (w.stdout or ""):
                         # "Share my picture › Through the cable": the goggles serve the
-                        # analog picture on port 8080; bring it here and open it.
-                        subprocess.run(["adb", "forward", "tcp:8080", "tcp:8080"],
+                        # analog picture on port 80; bring it here (8080) and open it.
+                        subprocess.run(["adb", "forward", "tcp:8080", "tcp:80"],
                                        capture_output=True, timeout=4, env=run_env)
 
                         def _view():

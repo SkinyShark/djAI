@@ -353,6 +353,7 @@ typedef struct {
         int mode;                      /* DM_SHARE_ */
         int busy;                      /* being switched right now */
         int viewers;
+        int port;                      /* where the picture server listens (80: no need to type it) */
         char ip[40], ssid[40], psk[24], error[40];
     } share;
     int video;                         /* the analog picture really runs */
@@ -656,10 +657,13 @@ static void dm_option(int item, int at, const dm_cfg_t *c, const dm_env_t *env,
             snprintf(out, n, "%s", dm_tr(c->share ? "Starting ..." : "Switching off ..."));
         else if (env->share.mode == DM_SHARE_CABLE)
             snprintf(out, n, "%s", dm_tr("the djAI app on your computer"));
-        else if (env->share.viewers > 0)
-            snprintf(out, n, dm_tr("%s:8080, %d watching"), env->share.ip, env->share.viewers);
-        else
-            snprintf(out, n, "%s:8080", env->share.ip);
+        else {
+            char at[56];
+            if (env->share.port && env->share.port != 80) snprintf(at, sizeof at, "%s:%d", env->share.ip, env->share.port);
+            else snprintf(at, sizeof at, "%s", env->share.ip[0] ? env->share.ip : "-");
+            if (env->share.viewers > 0) snprintf(out, n, dm_tr("%s, %d watching"), at, env->share.viewers);
+            else snprintf(out, n, "%s", at);
+        }
         return;
     case I_HOTSPOT:   snprintf(out, n, "%s    %s", env->share.ssid, env->share.psk); return;
     case I_LANG:                      /* each language by its own name */

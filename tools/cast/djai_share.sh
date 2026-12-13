@@ -3,9 +3,9 @@
 #
 #   djai_share.sh cable     the picture server only: the djAI app shows it through the cable
 #   djai_share.sh hotspot   + the goggles' own WiFi "djAI-xxxx" on 2.4 GHz (clear of the
-#                             5.8 GHz analog band); watch at http://192.168.43.1:8080
+#                             5.8 GHz analog band); watch at http://10.0.0.1
 #   djai_share.sh join      + joins the WiFi in wifi/join.conf (lines ssid=... and psk=...,
-#                             written by the djAI app); watch at http://<its address>:8080
+#                             written by the djAI app); watch at http://<its address>
 #   djai_share.sh off       all of it off again
 #
 # The result goes to share.state (mode, ip, ssid, psk, error) for the menu. Uses only what
@@ -17,8 +17,8 @@ W=$O/wifi
 CAST="${0%/*}/djai_cast"                       # next to this script (/data/local/tmp/odji or /vendor/odji)
 [ -x "$CAST" ] || CAST="$O/djai_cast"
 IF=wlan0
-AP_IP=192.168.43.1
-PORT=8080
+AP_IP=10.0.0.1            # short to type: the browser needs nothing else (port 80)
+PORT=80
 mkdir -p "$W"
 
 log() { echo "share: $*"; echo "$(date '+%H:%M:%S') $*" >> "$W/share.log"; }
@@ -50,7 +50,8 @@ stop_pid() {
 
 cast_on() {
     if [ -s "$O/cast.pid" ] && kill -0 "$(cat "$O/cast.pid")" 2>/dev/null; then return 0; fi
-    ( cd / && nohup "$CAST" -p $PORT -d "$O" >> "$W/cast.log" 2>&1 < /dev/null & )
+    # the server replaces the subshell (exec): nothing is left holding this script's output
+    ( cd / && exec nohup "$CAST" -p $PORT -d "$O" >> "$W/cast.log" 2>&1 < /dev/null ) &
     i=0; while [ ! -s "$O/cast.pid" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
     [ -s "$O/cast.pid" ] || { log "the picture server did not start (see wifi/cast.log)"; return 1; }
 }
@@ -137,7 +138,7 @@ except-interface=lo
 port=0
 user=root
 dhcp-authoritative
-dhcp-range=192.168.43.10,192.168.43.60,255.255.255.0,12h
+dhcp-range=10.0.0.10,10.0.0.60,255.255.255.0,12h
 dhcp-option=3
 dhcp-option=6
 dhcp-leasefile=$W/dnsmasq.leases

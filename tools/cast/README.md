@@ -5,8 +5,8 @@ In the goggles: **Video › Share my picture**.
 | Choice | What runs on the goggles | Where to watch |
 |---|---|---|
 | Through the cable | the picture server | the djAI app opens it in your browser |
-| Own WiFi hotspot | the server + a WiFi "djAI-xxxx" on 2.4 GHz | join it, open `http://192.168.43.1:8080` |
-| My WiFi network | the server + the goggles join your WiFi | the address the menu shows, `:8080` |
+| Own WiFi hotspot | the server + a WiFi "djAI-xxxx" on 2.4 GHz | join it, type `10.0.0.1` in the browser |
+| My WiFi network | the server + the goggles join your WiFi | the address the menu shows |
 
 Name and password of the hotspot show in the menu. For "My WiFi network", set your
 WiFi once in the djAI app (tile **Goggles WiFi**).
