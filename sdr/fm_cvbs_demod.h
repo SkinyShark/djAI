@@ -89,6 +89,21 @@ typedef struct {
     int        vsync_cooldown;
     int        cur_line;
     int        lines_last_field;
+    /* Predicted vertical cadence (streaming path). Once the field length is learnt, a
+     * broad pulse arriving well before the predicted field end is taken as a noise burst
+     * and ignored, so a mid-field click cannot restart the field (which tears the top of
+     * the picture); a missing field sync is replaced by the prediction. */
+    int        vsync_track;        /* 1 = enabled */
+    int        field_locked;       /* locked onto a stable field length */
+    int        field_len_lock;     /* predicted lines-per-field (interlace floor) */
+    int        field_lock_votes;   /* consecutive fields of consistent length */
+    int        prev_field_lines;   /* previous field's line count */
+    int        field_missed;       /* consecutive substituted (free-run) fields */
+    int        field_out_votes;    /* consecutive early out-of-window pulses */
+    /* Predicted-origin coast (strip path): when the top strip's measured vertical sync is
+     * unreliable, draw the band on the caller's predicted origin instead of dropping it. */
+    int        vcoast_trust;       /* consecutive clean top-strip vertical-sync reads */
+    int        vcoast_run;         /* consecutive fields drawn on the prediction */
     cvbs_std_t detected_std;
 
     /* Continuous-clock subcarrier burst PLL (NTSC + PAL swinging burst) */

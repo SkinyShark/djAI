@@ -146,6 +146,7 @@ void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color)
     d->video_mode     = enable_color ? CVBS_VMODE_QUALITY : CVBS_VMODE_FAST_BW;
     d->detected_std   = CVBS_STD_NTSC;
     d->out_h          = 240;
+    d->vsync_track = 1;   /* predictive field-sync tracking on by default */
 
     /* Nominal NTSC line period = 63.5555 us */
     d->nom_line_samples = (float)sample_rate_hz / 15734.2657f;
@@ -969,25 +970,64 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
         }
         /* Broad V-sync pulse detection (>= 13.0 us continuous sync) */
         if (d->sync_run >= vsync_s && d->vsync_cooldown == 0) {
-            d->vsync_count++;
-            d->lines_last_field = d->cur_line;
-            if (d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
-                if (d->cur_line > 285) {
-                    d->detected_std = CVBS_STD_PAL;
-                    d->nom_line_samples = fs / 15625.0f;
-                    d->out_h = 288;
-                } else {
-                    d->detected_std = CVBS_STD_NTSC;
-                    d->nom_line_samples = fs / 15734.2657f;
-                    d->out_h = 240;
+            /* Predicted-cadence gate: once the field length is locked, a broad pulse that
+             * arrives well before the predicted field end is a noise burst, not a real
+             * field boundary -- ignore it, so a mid-field click cannot restart the field
+             * and tear the top of the picture. Pulses at/after the prediction are taken. */
+            int vs_accept = 1;
+            if (d->vsync_track && d->field_locked &&
+                d->cur_line < d->field_len_lock - 3) {
+                vs_accept = 0;
+                d->vsync_cooldown = 8;   /* step past this pulse without re-counting it */
+                /* Several early pulses that agree mean the field phase truly moved: give
+                 * up the lock and re-acquire rather than fight a stale prediction. */
+                if (++d->field_out_votes >= 3) {
+                    d->field_locked     = 0;
+                    d->field_lock_votes = 0;
+                    d->field_out_votes  = 0;
+                    d->prev_field_lines = 0;
+                    vs_accept = 1;
                 }
             }
-            if (d->cur_line > 100) {
-                d->frames_completed++;
-                field_done = 1;
+            if (vs_accept) {
+                d->field_out_votes = 0;
+                d->field_missed    = 0;
+                d->vsync_count++;
+                /* Field-length lock: two consecutive fields of nearly equal, plausible
+                 * length lock the predicted cadence onto that length (interlace floor). */
+                int lf = d->cur_line;
+                if (lf > 200 && lf < 350) {
+                    if (d->prev_field_lines > 0 &&
+                        lf >= d->prev_field_lines - 1 && lf <= d->prev_field_lines + 1) {
+                        if (++d->field_lock_votes >= 2) {
+                            d->field_locked   = 1;
+                            d->field_len_lock = (lf < d->prev_field_lines)
+                                                    ? lf : d->prev_field_lines;
+                        }
+                    } else {
+                        d->field_lock_votes = 0;
+                    }
+                    d->prev_field_lines = lf;
+                }
+                d->lines_last_field = d->cur_line;
+                if (d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
+                    if (d->cur_line > 285) {
+                        d->detected_std = CVBS_STD_PAL;
+                        d->nom_line_samples = fs / 15625.0f;
+                        d->out_h = 288;
+                    } else {
+                        d->detected_std = CVBS_STD_NTSC;
+                        d->nom_line_samples = fs / 15734.2657f;
+                        d->out_h = 240;
+                    }
+                }
+                if (d->cur_line > 100) {
+                    d->frames_completed++;
+                    field_done = 1;
+                }
+                d->cur_line = 0;
+                d->vsync_cooldown = 180;
             }
-            d->cur_line = 0;
-            d->vsync_cooldown = 180;
         }
     } else {
         d->sync_int -= 2.0f;
@@ -1064,7 +1104,18 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
             }
         }
         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
-        if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
+        /* Reaching the predicted field end with no in-window V-sync: substitute the
+         * prediction (free-run) so the field still ends on time; repeated misses mean the
+         * locked length is wrong, so re-acquire. Without a lock, fall back to the std cap. */
+        int field_cap = (d->vsync_track && d->field_locked)
+                            ? (d->field_len_lock + 3)
+                            : (d->detected_std == CVBS_STD_PAL ? 313 : 263);
+        if (d->cur_line >= field_cap) {
+            if (d->vsync_track && d->field_locked && ++d->field_missed >= 3) {
+                d->field_locked     = 0;
+                d->field_lock_votes = 0;
+                d->prev_field_lines = 0;
+            }
             d->cur_line = 0;
             d->frames_completed++;
             field_done = 1;
@@ -4091,9 +4142,27 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 
     PROF_T(ps1);
     PROF_ADD(0, ps0, ps1);
+    /* When the top strip's measured vertical sync is unreliable but the predicted origin
+     * has earned trust, draw the band on that prediction instead of dropping the whole strip
+     * (which flashes the top of the picture). Bounded, so a dead signal still falls back to
+     * full recovery. */
+    #define TOP_VS_COAST_OR_FAIL(code_, arg_)  do {                               \
+            if (d->vcoast_trust >= 4 && d->vcoast_run < 2 &&                       \
+                d->tbc_pred_field_lines > 250.0) {                                \
+                v_rel = *io_vsync_rel;                                             \
+                d->tbc_field_lines = d->tbc_pred_field_lines;                      \
+                d->strip_pred = 1;                                                 \
+                d->vcoast_run++;                                                   \
+                goto top_vs_resolved;                                             \
+            }                                                                      \
+            d->strip_fail = (code_); d->strip_fail_arg = (arg_);                   \
+            d->vcoast_trust = 0; d->vcoast_run = 0;                                \
+            return 0;                                                              \
+        } while (0)
     if (strip_idx == 0) {
         /* Top Strip: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
         int pre_l = 5;
+        int vs_meas_ok = 0;
         double scan_t0 = v_rel - (double)pre_l * L_exact;
         while (scan_t0 < 24.0) { scan_t0 += L_exact; pre_l--; }
         int n_vscan = 18;
@@ -4131,22 +4200,21 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                 if (len_h >= 4 && len_h <= 9 && hsum > best_hsum) { best_hsum = hsum; best_h0 = h; }
                 h += len_h;
             }
-            if (best_h0 < 0) { d->strip_fail = 4; d->strip_fail_arg = 0; return 0; }
+            if (best_h0 < 0) { TOP_VS_COAST_OR_FAIL(4, 0); }
             double s_vs = tbc_refine_broad_start(bb, count, sign, thr4, scan_t0 + (double)best_h0 * hL, hL);
             if (s_vs < 0.0) s_vs = scan_t0 + (double)best_h0 * hL;
             int hdiff = 0;
             const int field_b = tbc_ntsc_field_b(bb, count, sign, sync_thr, fs, s_vs, L_exact, &hdiff);
-            if (field_b < 0) { d->strip_fail = 9; d->strip_fail_arg = hdiff; return 0; }
+            if (field_b < 0) { TOP_VS_COAST_OR_FAIL(9, hdiff); }
             const double v_new = s_vs - (field_b ? 3.5 : 4.0) * L_exact;
             const double jump  = (v_new - v_rel) / L_exact;
             /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
             if (jump < -4.6 || jump > 4.6) {
-                d->strip_fail = 5;
-                d->strip_fail_arg = (int)(jump * 2.0);
-                return 0;
+                TOP_VS_COAST_OR_FAIL(5, (int)(jump * 2.0));
             }
             v_rel = v_new;
             d->tbc_field_lines = field_b ? 262.0 : 263.0;
+            vs_meas_ok = 1;
         } else {
             float vduty[24];
             for (int m = 0; m < n_vscan; m++) {
@@ -4179,18 +4247,23 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                     m = j;
                 }
             }
-            if (best_vsum < 0.45f || best_vlen < 1) { d->strip_fail = 4; return 0; } /* V-sync missing or DMA paused -> full TBC! */
+            if (best_vsum < 0.45f || best_vlen < 1) { TOP_VS_COAST_OR_FAIL(4, 0); } /* V-sync missing or DMA paused */
 
             float vs_nom_cent = is_pal ? 3.50f : 4.50f;
             float orig_f = best_vcent - vs_nom_cent;
             int vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
             /* Reject wild jumps (> 4 lines) so a 6 ms DMA pause triggers full TBC recovery */
             int d_orig = vs_m - pre_l;
-            if (d_orig < -4 || d_orig > 4) { d->strip_fail = 5; d->strip_fail_arg = d_orig; return 0; }
+            if (d_orig < -4 || d_orig > 4) { TOP_VS_COAST_OR_FAIL(5, d_orig); }
 
             v_rel = scan_t0 + (double)vs_m * L_exact;
             d->tbc_field_lines = 312.5;
+            vs_meas_ok = 1;
         }
+    top_vs_resolved:;
+        /* A clean measured sync builds trust in the prediction for later coasting. */
+        if (vs_meas_ok) { if (d->vcoast_trust < 8) d->vcoast_trust++; d->vcoast_run = 0; }
+
         /* Render active lines [0 .. strip_y1 + 2] (extra 2 bottom rows for zero-seam post-proc/bilinear) */
         int last_y = is_quality ? (strip_y1 + 2) : strip_y1;
         if (last_y >= active_h) last_y = active_h - 1;
@@ -4358,6 +4431,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     d->color_locked       = any_color_ok;
     if (max_u_amp > 0.0f) d->last_burst_amp = max_u_amp * max_u_amp;
     (void)field_lines;
+    #undef TOP_VS_COAST_OR_FAIL
     return 1;
 }
 
