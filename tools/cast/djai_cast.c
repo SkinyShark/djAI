@@ -12,9 +12,13 @@
  * Live output runs only while someone watches. A slow viewer skips pictures and always
  * gets the newest one; it never holds back the others or the daemon.
  *
- * usage: djai_cast [-p port] [-f max_fps] [-d dir]
+ * usage: djai_cast [-p port] [-f max_fps] [-d dir] [-c address]
  *        dir holds analog.cmd and live.mjpg (default /data/local/tmp/odji); this program
  *        writes cast.pid there, and cast.state ("viewers=N fps=N") while it runs.
+ *        -c: on the goggles' own hotspot, where every name points here. Phones check for
+ *        internet when they join (captive.apple.com, connectivitycheck.gstatic.com, ...);
+ *        those checks, and anything else not ours, are sent to http://<address>/, so the
+ *        phone opens the picture page by itself.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -55,6 +60,7 @@ typedef struct {
 static const char *g_dir = "/data/local/tmp/odji";
 static int g_port = 8080;
 static int g_fps = 30;
+static const char *g_captive;          /* -c: our address on the own hotspot */
 static volatile sig_atomic_t g_stop;
 
 static unsigned char g_in[DC_IN_CAP];  /* bytes from the FIFO, not yet a whole picture */
@@ -193,6 +199,42 @@ static void answer(dc_client_t *c, const char *status, const char *type, const v
     c->state = C_DONE;
 }
 
+/* The Host the browser asked for, without a port; "" if none. */
+static void host_of(const char *req, char *out, size_t n)
+{
+    out[0] = 0;
+    for (const char *p = req; (p = strchr(p, '\n')) != NULL; p++) {
+        if (strncasecmp(p + 1, "Host:", 5)) continue;
+        const char *v = p + 6;
+        while (*v == ' ' || *v == '\t') v++;
+        size_t m = strcspn(v, ":\r\n");
+        if (m >= n) m = n - 1;
+        memcpy(out, v, m);
+        out[m] = 0;
+        return;
+    }
+}
+
+/* Own hotspot: a phone checking for internet, or any other name, goes to our page. */
+static int send_home(dc_client_t *c, const char *url)
+{
+    if (!g_captive) return 0;
+    char host[128];
+    host_of(c->req, host, sizeof host);
+    int ours = !strcmp(url, "/") || !strcmp(url, "/index.html") || !strcmp(url, "/live.mjpg") ||
+               !strcmp(url, "/live") || !strcmp(url, "/frame.jpg");
+    if (ours && (!host[0] || !strcmp(host, g_captive))) return 0;
+    char h[256];
+    int hn = g_port == 80
+        ? snprintf(h, sizeof h, "HTTP/1.0 302 Found\r\nLocation: http://%s/\r\nCache-Control: no-cache\r\n"
+                   "Content-Length: 0\r\nConnection: close\r\n\r\n", g_captive)
+        : snprintf(h, sizeof h, "HTTP/1.0 302 Found\r\nLocation: http://%s:%d/\r\nCache-Control: no-cache\r\n"
+                   "Content-Length: 0\r\nConnection: close\r\n\r\n", g_captive, g_port);
+    queue(c, h, (size_t)hn, "", 0, "", 0);
+    c->state = C_DONE;
+    return 1;
+}
+
 static void request(dc_client_t *c)
 {
     c->req[c->req_n] = 0;
@@ -203,6 +245,7 @@ static void request(dc_client_t *c)
     }
     char *q = strchr(url, '?');
     if (q) *q = 0;
+    if (send_home(c, url)) return;
     if (!strcmp(url, "/") || !strcmp(url, "/index.html")) {
         answer(c, "200 OK", "text/html; charset=utf-8", PAGE, sizeof PAGE - 1);
     } else if (!strcmp(url, "/live.mjpg") || !strcmp(url, "/live")) {
@@ -259,11 +302,12 @@ static int listen_on(int port)
 int main(int argc, char **argv)
 {
     int o;
-    while ((o = getopt(argc, argv, "p:f:d:")) != -1) {
+    while ((o = getopt(argc, argv, "p:f:d:c:")) != -1) {
         if (o == 'p') g_port = atoi(optarg);
         else if (o == 'f') g_fps = atoi(optarg);
         else if (o == 'd') g_dir = optarg;
-        else { fprintf(stderr, "usage: djai_cast [-p port] [-f max_fps] [-d dir]\n"); return 2; }
+        else if (o == 'c') g_captive = optarg;
+        else { fprintf(stderr, "usage: djai_cast [-p port] [-f max_fps] [-d dir] [-c address]\n"); return 2; }
     }
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_stop);

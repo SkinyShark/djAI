@@ -48,10 +48,12 @@ stop_pid() {
     rm -f "$f"
 }
 
+# (re)starts the picture server; "$1" = our address on the own hotspot (send phones' checks home)
 cast_on() {
-    if [ -s "$O/cast.pid" ] && kill -0 "$(cat "$O/cast.pid")" 2>/dev/null; then return 0; fi
+    stop_pid "$O/cast.pid"
+    set -- ${1:+-c "$1"}
     # the server replaces the subshell (exec): nothing is left holding this script's output
-    ( cd / && exec nohup "$CAST" -p $PORT -d "$O" >> "$W/cast.log" 2>&1 < /dev/null ) &
+    ( cd / && exec nohup "$CAST" -p $PORT -d "$O" "$@" >> "$W/cast.log" 2>&1 < /dev/null ) &
     i=0; while [ ! -s "$O/cast.pid" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
     [ -s "$O/cast.pid" ] || { log "the picture server did not start (see wifi/cast.log)"; return 1; }
 }
@@ -66,6 +68,13 @@ wifi_off() {
         ip addr flush dev $IF 2>/dev/null
         ip link set $IF down 2>/dev/null
     fi
+    # unload what we loaded, newest first: the goggles go back to how they were
+    if [ -s "$W/loaded" ]; then
+        for m in $(sed '1!G;h;$!d' "$W/loaded"); do
+            rmmod "$m" 2>> "$W/share.log" && log "WiFi driver $m unloaded"
+        done
+        rm -f "$W/loaded"
+    fi
 }
 
 # The WiFi driver sleeps until it is loaded; the goggles keep the module ready.
@@ -74,6 +83,7 @@ driver_up() {
     for m in cfg80211 uwe5622_bsp_sdio sprdwl_ng; do
         [ -d /sys/module/$m ] && continue
         insmod /system/lib/modules/$m.ko 2>> "$W/share.log" || { log "the WiFi driver $m does not load"; return 1; }
+        echo "$m" >> "$W/loaded"            # ours to unload again when sharing stops
     done
     i=0; while [ ! -d /sys/class/net/$IF ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
     [ -d /sys/class/net/$IF ] || { log "no $IF after loading the driver (dmesg | grep -i sprd)"; return 1; }
@@ -135,12 +145,15 @@ EOF
 interface=$IF
 bind-interfaces
 except-interface=lo
-port=0
 user=root
+no-resolv
+no-hosts
+# every name is the goggles: a phone that joins checks for internet, lands on the picture
+address=/#/$AP_IP
 dhcp-authoritative
 dhcp-range=10.0.0.10,10.0.0.60,255.255.255.0,12h
-dhcp-option=3
-dhcp-option=6
+dhcp-option=3,$AP_IP
+dhcp-option=6,$AP_IP
 dhcp-leasefile=$W/dnsmasq.leases
 EOF
     /system/bin/dnsmasq -C "$W/dnsmasq.conf" -x "$W/dnsmasq.pid" >> "$W/share.log" 2>&1 \
@@ -214,7 +227,7 @@ case "$mode" in
         wifi_off
         if radio_taken; then log "the WiFi is in use by the goggles"; fail "WiFi in use"; fi
         driver_up || fail "no WiFi"
-        cast_on || fail "no picture server"
+        if [ "$mode" = hotspot ]; then cast_on $AP_IP; else cast_on; fi || fail "no picture server"
         if [ "$mode" = hotspot ]; then hotspot_on || fail "no hotspot"
         else join_on || fail "could not join"
         fi ;;

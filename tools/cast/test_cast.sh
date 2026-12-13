@@ -53,4 +53,17 @@ sleep 3.5
 [ "$(tail -1 "$W/analog.cmd")" = live-stop ] || { echo "FAILED: live output not switched off"; bad=1; }
 kill $CAST; wait $CAST 2>/dev/null || true
 [ ! -e "$W/cast.pid" ] || { echo "FAILED: cast.pid left behind"; bad=1; }
+
+# own hotspot (-c): phones checking for internet, and other names, are sent to the page
+mkdir -p "$W/c"
+"$W/djai_cast" -p $((PORT + 1)) -d "$W/c" -c 127.0.0.1 2>"$W/c.log" &
+CAST=$!
+sleep 0.4
+U="http://127.0.0.1:$((PORT + 1))"
+got() { curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$@"; }
+[ "$(got -H 'Host: captive.apple.com' "$U/hotspot-detect.html")" = "302 $U/" ] || { echo "FAILED: iPhone check not sent to the page"; bad=1; }
+[ "$(got -H 'Host: connectivitycheck.gstatic.com' "$U/generate_204")" = "302 $U/" ] || { echo "FAILED: Android check not sent to the page"; bad=1; }
+[ "$(got -H 'Host: example.com' "$U/")" = "302 $U/" ] || { echo "FAILED: another name not sent to the page"; bad=1; }
+curl -s "$U/" | grep -q "live.mjpg" || { echo "FAILED: the page at our own address"; bad=1; }
+kill $CAST; wait $CAST 2>/dev/null || true
 [ $bad = 0 ] && echo "djai_cast: all checks passed ($n pictures in 2 s)" || { cat "$W/cast.log"; exit 1; }
