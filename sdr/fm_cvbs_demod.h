@@ -163,6 +163,27 @@ typedef struct {
     int      strip_fail_arg;  /* detail: V-sync jump in lines (5) / locked lines (8) */
 } fm_cvbs_demod_t;
 
+/* Receive-diversity combiner (two co-timed antenna chains -> one stream).
+ * Both chains observe the same transmitter with independent noise. The chains
+ * share one synthesiser, so a chain differs only by a static complex gain; a
+ * slowly-tracked weight re-aligns the secondary chain's phase and amplitude
+ * onto the primary before summing, which lifts SNR by up to 3 dB. The reference
+ * follows the stronger chain with hysteresis so a fading chain never drags the
+ * output down. The sum's amplitude is irrelevant to the FM demod downstream. */
+typedef struct {
+    float w_re, w_im;     /* tracked weight aligning the secondary chain onto the primary */
+    float p0_slow;        /* smoothed power of chain 0 (for the reference pick) */
+    float p1_slow;        /* smoothed power of chain 1 */
+    int   primary;        /* 0 = chain 0 is the reference, 1 = chain 1 */
+    int   primed;         /* 0 until the first block seeds the tracker */
+} fm_cvbs_div_t;
+
+void fm_cvbs_div_reset(fm_cvbs_div_t *s);
+/* Combine two co-timed interleaved-i8 IQ streams (a, b) into one i8 IQ stream (out),
+ * count = IQ samples (each stream is 2*count int8). out may alias a. */
+void fm_cvbs_div_combine_i8(fm_cvbs_div_t *s, const int8_t *a, const int8_t *b,
+                            int8_t *out, uint32_t count);
+
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);

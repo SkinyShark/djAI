@@ -1125,6 +1125,88 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
     return field_done;
 }
 
+void fm_cvbs_div_reset(fm_cvbs_div_t *s)
+{
+    s->w_re = 1.0f; s->w_im = 0.0f;
+    s->p0_slow = 0.0f; s->p1_slow = 0.0f;
+    s->primary = 0; s->primed = 0;
+}
+
+void fm_cvbs_div_combine_i8(fm_cvbs_div_t *s, const int8_t *a, const int8_t *b,
+                            int8_t *out, uint32_t count)
+{
+    if (count == 0u) return;
+
+    /* One pass over the block: per-chain power and the cross term a * conj(b),
+     * which carries the chains' relative gain and phase (shared synthesiser, so
+     * the difference is a single static complex factor over the block). */
+    double p0 = 0.0, p1 = 0.0, cr = 0.0, ci = 0.0;
+    for (uint32_t k = 0; k < count; k++) {
+        float ai = (float)a[2u * k], aq = (float)a[2u * k + 1u];
+        float bi = (float)b[2u * k], bq = (float)b[2u * k + 1u];
+        p0 += (double)(ai * ai + aq * aq);
+        p1 += (double)(bi * bi + bq * bq);
+        cr += (double)(ai * bi + aq * bq);   /* Re(a * conj(b)) */
+        ci += (double)(aq * bi - ai * bq);   /* Im(a * conj(b)) */
+    }
+
+    /* Smoothed per-chain power picks the reference, with hysteresis so noise on
+     * the balance point does not flap the choice (the +1 floors near-silence). */
+    float inv_n = 1.0f / (float)count;
+    float pm0 = (float)p0 * inv_n, pm1 = (float)p1 * inv_n;
+    if (!s->primed) { s->p0_slow = pm0; s->p1_slow = pm1; }
+    else {
+        s->p0_slow += 0.125f * (pm0 - s->p0_slow);
+        s->p1_slow += 0.125f * (pm1 - s->p1_slow);
+    }
+    int new_primary = s->primary;
+    if (s->primary == 0) { if (s->p1_slow > 1.5f * s->p0_slow + 1.0f) new_primary = 1; }
+    else                 { if (s->p0_slow > 1.5f * s->p1_slow + 1.0f) new_primary = 0; }
+
+    /* Weight aligning the secondary chain onto the primary: w = C_ref,sec / P_sec.
+     * Chain 0 as primary -> w = (a*conj(b)) / P1 aligns b onto a; chain 1 as
+     * primary swaps the roles, and C_{b,a} = conj(C_{a,b}). */
+    float tgt_re, tgt_im;
+    if (new_primary == 0) {
+        float inv = 1.0f / ((float)p1 + 1.0f);
+        tgt_re = (float)cr * inv; tgt_im = (float)ci * inv;
+    } else {
+        float inv = 1.0f / ((float)p0 + 1.0f);
+        tgt_re = (float)cr * inv; tgt_im = -(float)ci * inv;
+    }
+
+    /* Seed on the first block or a reference flip, otherwise ease toward the
+     * target so slow antenna fades track without per-block jumps. */
+    if (!s->primed || new_primary != s->primary) {
+        s->w_re = tgt_re; s->w_im = tgt_im;
+    } else {
+        s->w_re += 0.125f * (tgt_re - s->w_re);
+        s->w_im += 0.125f * (tgt_im - s->w_im);
+    }
+    s->primary = new_primary;
+    s->primed = 1;
+
+    /* out = (primary + w * secondary) / (1 + |w|): unit signal gain, so a lone
+     * surviving chain stays full-scale while two aligned chains average down and
+     * their independent noise falls with them. Amplitude is free for the FM demod. */
+    float wr = s->w_re, wi = s->w_im;
+    float norm = 1.0f / (1.0f + fast_sqrtf(wr * wr + wi * wi));
+    const int8_t *pri = (s->primary == 0) ? a : b;
+    const int8_t *sec = (s->primary == 0) ? b : a;
+    for (uint32_t k = 0; k < count; k++) {
+        float pri_i = (float)pri[2u * k], pri_q = (float)pri[2u * k + 1u];
+        float sec_i = (float)sec[2u * k], sec_q = (float)sec[2u * k + 1u];
+        float oi = norm * (pri_i + (wr * sec_i - wi * sec_q));
+        float oq = norm * (pri_q + (wr * sec_q + wi * sec_i));
+        int ii = (int)(oi < 0.0f ? oi - 0.5f : oi + 0.5f);
+        int iq = (int)(oq < 0.0f ? oq - 0.5f : oq + 0.5f);
+        if (ii > 127) ii = 127; else if (ii < -128) ii = -128;
+        if (iq > 127) iq = 127; else if (iq < -128) iq = -128;
+        out[2u * k] = (int8_t)ii;
+        out[2u * k + 1u] = (int8_t)iq;
+    }
+}
+
 int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count)
 {
     int fields = 0;
