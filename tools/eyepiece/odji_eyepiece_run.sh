@@ -34,6 +34,8 @@ EYEPIECE_DISP_TS=now "$BRIDGE" -H -b -1 -l "$LOG" &
 BPID=$!
 sleep 2
 gui_hide
+touch /tmp/djai-screen-on          # the djAI menu waits for this, then gets out of the way
 wait "$BPID"
 # bridge has exited (Back / disconnect / unplug) -> always restore the interface.
+rm -f /tmp/djai-screen-on
 gui_restore

@@ -66,6 +66,8 @@
 #define F_SCAN       "/tmp/djai-scan.txt"         /* a scan is running, with how far it got */
 #define F_SCAN_STOP  "/tmp/djai-scan-stop"        /* asks the receiver to call the scan off */
 #define F_KEYS_OURS  DIR_STATE "/overlay-on"      /* DJI gets no keys while this exists */
+#define F_WANT_SCREEN "/tmp/djai-want-screen"   /* the djAI app on the computer sends its screen */
+#define F_SCREEN_ON   "/tmp/djai-screen-on"     /* ... and it is showing now */
 #define F_UI_HERE    "/tmp/djai-ui"               /* the receiver leaves its own screens out */
 
 #define MAX_PLANES 8
@@ -663,11 +665,23 @@ static void act(int fx, int was_analog)
     else if (g_tick && g_ui.beep) g_tick(g_ui.beep - 1);
     if (fx & FX_CLIPS) find_clips();
     if (fx & FX_REMOVE) start_removal();
-    if ((fx & FX_CLOSE) && starts && !video_running()) {
+    if (fx & FX_SCREEN) {
+        /* Ask the computer, stay open until its screen shows (or give up after 45 s). */
+        int fd = open(F_WANT_SCREEN, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) close(fd);
+        pthread_mutex_lock(&g_lock);
+        g_env.waiting = DM_WAIT_SCREEN;
+        snprintf(g_ui.note, sizeof g_ui.note, "The djAI app on your computer sends its screen now.");
+        g_ui.note_until = now_ms() + 45000;
+        g_rev++;
+        pthread_mutex_unlock(&g_lock);
+        g_wait_since = now_ms();
+        say("computer screen asked");
+    } else if ((fx & FX_CLOSE) && starts && !video_running()) {
         /* Stay open until the picture (or the scan) is there: no DJI screen in between and,
          * if the radio still has to switch, no extra screen either; the header says it. */
         pthread_mutex_lock(&g_lock);
-        g_env.waiting = 1;
+        g_env.waiting = DM_WAIT_PICTURE;
         g_rev++;
         pthread_mutex_unlock(&g_lock);
         g_wait_since = now_ms();
@@ -842,9 +856,17 @@ static void *worker(void *unused)
         if (video != g_env.video || g_env.waiting) {
             pthread_mutex_lock(&g_lock);
             if (video != g_env.video) { g_env.video = video; g_rev++; }
-            if (g_env.waiting && (video || g_env.scan.on || !open_now || now - g_wait_since >= 60000)) {
-                if ((video || g_env.scan.on) && open_now) { unlink(F_OPEN); open_now = 0; }
-                g_env.waiting = 0;
+            int there = g_env.waiting == DM_WAIT_SCREEN ? exists(F_SCREEN_ON) : (video || g_env.scan.on);
+            int limit = g_env.waiting == DM_WAIT_SCREEN ? 45000 : 60000;
+            if (g_env.waiting && (there || !open_now || now - g_wait_since >= limit)) {
+                if (there && open_now) { unlink(F_OPEN); open_now = 0; }
+                else if (open_now && g_env.waiting == DM_WAIT_SCREEN) {
+                    unlink(F_WANT_SCREEN);           /* nobody took it: do not start by surprise later */
+                    snprintf(g_ui.note, sizeof g_ui.note,
+                             "No answer. Open the djAI app on your computer, then try again.");
+                    g_ui.note_until = now + 10000;
+                }
+                g_env.waiting = DM_WAIT_NONE;
                 g_rev++;
             }
             pthread_mutex_unlock(&g_lock);

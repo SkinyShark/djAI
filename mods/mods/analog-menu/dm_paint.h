@@ -332,7 +332,8 @@ static void dm_header(const dm_view_t *v, const char *title)
 
     int ready = !v->c->analog && v->c->radio;      /* switched quietly, picture still off */
     int switching = v->env->radio.state == DM_RADIO_SETUP;
-    const char *state = switching ? "Getting analog ready"
+    const char *state = v->env->waiting == DM_WAIT_SCREEN ? "Waiting for your computer"
+                      : switching ? "Getting analog ready"
                       : v->env->waiting ? "Starting analog"
                       : v->c->analog ? (v->s->link ? "Analog live" : "Analog, no signal")
                       : ready ? "Analog ready" : "DJI O4";
@@ -410,7 +411,7 @@ static void dm_row_value(const dm_view_t *v, int item, char *out, size_t n)
     case I_SCAN:
         snprintf(out, n, "%s", v->c->scan_all ? "88 channels" : "48 channels");
         return;
-    case I_REC: case I_GRID: case I_REMOVE:
+    case I_REC: case I_GRID: case I_SCREEN: case I_REMOVE:
         return;
     case I_CLIPS:
         if (v->env->clip_n > 0) snprintf(out, n, "%d", v->env->clip_n);

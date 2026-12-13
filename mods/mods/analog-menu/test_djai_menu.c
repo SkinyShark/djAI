@@ -128,7 +128,7 @@ static void test_fast_paths(void)
     CHECK(u.row[DM_FLY] == 0, "while live the menu opens on Back to the picture");
     int items[16];
     int n = dm_page_items(DM_FLY, &c, &env, items);
-    CHECK(n == 6 && items[0] == I_GO && items[1] == I_SCAN && items[2] == I_REC &&
+    CHECK(n == 7 && items[6] == I_SCREEN && items[0] == I_GO && items[1] == I_SCAN && items[2] == I_REC &&
           !strcmp(dm_title(I_GO, &c, &s), "Back to the picture"), "the first line leads back to the picture");
     fx = key(DM_OK);
     CHECK((fx & FX_CLOSE) && u.cmd_n == 0 && c.analog, "OK there only closes the menu, the picture keeps running");
@@ -150,6 +150,18 @@ static void test_fast_paths(void)
         dm_paint(wcv, &wc, &s, &wu, &we);
         CHECK((wcv[0] >> 24) == 255, "waiting for the picture: still our whole screen, no DJI in between");
     }
+
+    /* the computer screen: analog ends first, then the computer is asked */
+    fresh();
+    c.analog = 1; c.radio = 1;
+    u.row[DM_FLY] = 6;
+    fx = key(DM_OK);
+    CHECK((fx & FX_SCREEN) && !c.analog && !c.radio && u.cmd_n == 1 && !strcmp(u.cmd[0], "set-mode digital"),
+          "Computer screen ends analog first, then asks the computer");
+    fresh();
+    u.row[DM_FLY] = 6;
+    fx = key(DM_OK);
+    CHECK((fx & FX_SCREEN) && u.cmd_n == 0, "from the DJI home it only asks the computer");
 
     /* recording without analog is refused with a sentence */
     fresh();

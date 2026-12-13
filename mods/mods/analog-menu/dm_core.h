@@ -272,7 +272,7 @@ static const char *const DM_PAGE_NAME[DM_PAGE_N] = {
 };
 
 enum {
-    I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID,
+    I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, I_SCREEN,
     I_AUTOREC, I_CLIPS, I_CLIPVIEW,
     I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW, I_FINE, I_SCANSET,
     I_INFOBAR, I_ANTHUD, I_OLED,
@@ -305,6 +305,9 @@ typedef struct {
     int best_band, best_chan, best_dbm;
 } dm_scan_t;
 
+/* What the open menu waits for. */
+enum { DM_WAIT_NONE, DM_WAIT_PICTURE, DM_WAIT_SCREEN };
+
 /* What the window shows. */
 enum { DM_SHOW_NONE, DM_SHOW_MENU, DM_SHOW_RADIO, DM_SHOW_SCAN };
 
@@ -332,8 +335,7 @@ typedef struct {
     int sd_gb;                         /* free on the SD card, -1 = no card */
     int battery;                       /* goggles battery in %, -1 = not known */
     int video;                         /* the analog picture really runs */
-    int waiting;                       /* Start or Scan pressed, the picture is not there yet:
-                                        * the menu stays open meanwhile, no extra screen */
+    int waiting;                       /* see DM_WAIT_: the menu stays open meanwhile, no extra screen */
 } dm_env_t;
 
 /* The receiver's radio file: "STATE|PCT|LINE1|LINE2". Returns 1 if it says something. */
@@ -392,7 +394,7 @@ static const char *dm_page_name(int page, const dm_cfg_t *c)
 static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *out)
 {
     (void)c;                     /* every page shows the same lines, live or not */
-    static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, -1 };
+    static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, I_SCREEN, -1 };
     static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, I_CLIPVIEW, -1 };
     static const int picture[] = { I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW,
                                    I_FINE, I_SCANSET, I_INFOBAR, I_ANTHUD, I_OLED, -1 };
@@ -412,7 +414,8 @@ static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *
 static int dm_kind(int item)
 {
     switch (item) {
-    case I_GO: case I_SCAN: case I_REC: case I_GRID: case I_CLIPS: case I_REMOVE: return K_DO;
+    case I_GO: case I_SCAN: case I_REC: case I_GRID: case I_SCREEN: case I_CLIPS: case I_REMOVE:
+        return K_DO;
     case I_AUTOREC: case I_INFOBAR: case I_BEEP_MENU: case I_BEEP_DJI: case I_WARN_DJI:
         return K_SWITCH;
     case I_VOLUME: case I_OPACITY: return K_LEVEL;
@@ -430,6 +433,7 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_BAND:      return "Band";
     case I_CHAN:      return "Channel";
     case I_GRID:      return "All channels";
+    case I_SCREEN:    return "Computer screen";
     case I_AUTOREC:   return "Record by itself";
     case I_CLIPS:     return "My clips";
     case I_CLIPVIEW:  return "My clips shown as";
@@ -635,6 +639,7 @@ enum { DM_UP, DM_DOWN, DM_LEFT, DM_RIGHT, DM_OK, DM_BACK };
 #define FX_HAND_REC  16    /* recording was started or stopped by hand */
 #define FX_HEAR      32    /* play the chosen beep once */
 #define FX_REMOVE    64    /* take djAI off the goggles */
+#define FX_SCREEN    128   /* ask the djAI app on the computer to send its screen */
 
 #define DM_CMD_MAX 6
 
@@ -775,6 +780,12 @@ static void dm_do(int item, dm_cfg_t *c, const dm_status_t *s, dm_ui_t *u, long 
         dm_tune(u, c);
         dm_send(u, "set-gain %s", DM_GAIN_WORD[c->gain]);
         u->fx |= FX_SAVE | FX_CLOSE;
+        break;
+    case I_SCREEN:
+        /* The computer screen needs the goggles' own picture path: analog ends first
+         * (the radio goes back to DJI O4), then the djAI app on the computer is asked. */
+        dm_go_home(c, u);
+        u->fx |= FX_SCREEN;
         break;
     case I_SCAN:
         c->analog = 1;

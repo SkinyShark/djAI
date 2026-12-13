@@ -2038,6 +2038,24 @@ def build_gui():
                 adb_state = ""
             if adb_state == "device":
                 now = "device"
+                # "Computer screen" in the djAI menu on the goggles: it leaves a
+                # request file; start the screen cast as if the tile was clicked.
+                # Only a fresh request (< 60 s) counts, so an old one never starts
+                # a cast by surprise when the app opens later.
+                try:
+                    w = subprocess.run(
+                        ["adb", "shell",
+                         'f=/tmp/djai-want-screen; [ -e $f ] || exit 0; '
+                         'age=$(( $(date +%s) - $(stat -c %Y $f) )); rm -f $f; '
+                         '[ "$age" -lt 60 ] && echo WANT'],
+                        capture_output=True, text=True, timeout=4, env=run_env)
+                    if "WANT" in (w.stdout or ""):
+                        def _cast():
+                            log("• the goggles asked for this computer's screen", "info")
+                            run_step("video_screen")
+                        root.after(0, _cast)
+                except Exception:
+                    pass
             else:
                 try:
                     g = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
