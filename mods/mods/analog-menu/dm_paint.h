@@ -121,16 +121,32 @@ static void dm_disc(uint32_t *cv, int cx, int cy, int r, uint32_t rgb)
 
 /* ---------------------------------------------------------------- text ---- */
 
-static int dm_text_w(int face, const char *s)
+/* The next letter of a UTF-8 string, and its glyph: printable ASCII and Latin-1
+ * (accents, umlauts); anything else shows as '?'. */
+static const dm_glyph_t *dm_next_glyph(const dm_face_t *f, const char **sp)
+{
+    const unsigned char *s = (const unsigned char *)*sp;
+    unsigned cp = *s++;
+    if (cp >= 0xC0 && cp < 0xE0 && (*s & 0xC0) == 0x80) cp = (cp & 0x1F) << 6 | (*s++ & 0x3F);
+    else if (cp >= 0x80) {                         /* longer or broken sequences: skip them whole */
+        while ((*s & 0xC0) == 0x80) s++;
+        cp = '?';
+    }
+    *sp = (const char *)s;
+    int at = cp >= 32 && cp <= 126 ? (int)cp - 32 : cp >= 160 && cp <= 255 ? 95 + (int)cp - 160 : '?' - 32;
+    return &f->glyph[at];
+}
+
+static int dm_text_w_raw(int face, const char *s)
 {
     const dm_face_t *f = &DM_FACE[face];
     int w = 0;
-    for (; *s; s++) {
-        unsigned ch = (unsigned char)*s;
-        w += f->glyph[(ch < 32 || ch > 126 ? '?' : ch) - 32].step;
-    }
+    while (*s) w += dm_next_glyph(f, &s)->step;
     return w;
 }
+
+/* How wide a text is, in the language shown (see dm_lang.h). */
+static int dm_text_w(int face, const char *s) { return dm_text_w_raw(face, dm_tr(s)); }
 
 static void dm_stamp(uint32_t *cv, int x, int y, const unsigned char *cover, int w, int h,
                      uint32_t rgb, int strength)
@@ -165,14 +181,13 @@ static uint32_t dm_mix(uint32_t a, uint32_t b, int t)
  * letters readable when the window is mostly glass. */
 static int g_dm_shade;      /* 0..255, set once per frame from the opacity */
 
-static void dm_text(uint32_t *cv, int x, int y, int face, const char *s, uint32_t rgb)
+static void dm_text_raw(uint32_t *cv, int x, int y, int face, const char *s, uint32_t rgb)
 {
     const dm_face_t *f = &DM_FACE[face];
     for (int pass = g_dm_shade > 0 ? 0 : 1; pass < 2; pass++) {
         int pen = x;
-        for (const char *p = s; *p; p++) {
-            unsigned ch = (unsigned char)*p;
-            const dm_glyph_t *g = &f->glyph[(ch < 32 || ch > 126 ? '?' : ch) - 32];
+        for (const char *p = s; *p; ) {
+            const dm_glyph_t *g = dm_next_glyph(f, &p);
             if (g->w) {
                 if (pass == 0)
                     dm_stamp(cv, pen + g->dx + 1, y + g->dy + 2, f->cover + g->at, g->w, g->h,
@@ -186,6 +201,12 @@ static void dm_text(uint32_t *cv, int x, int y, int face, const char *s, uint32_
 }
 
 /* Dark letters on a bright fill: no shadow under them. */
+/* A text in the language shown: the English text is looked up in dm_lang.h. */
+static void dm_text(uint32_t *cv, int x, int y, int face, const char *s, uint32_t rgb)
+{
+    dm_text_raw(cv, x, y, face, dm_tr(s), rgb);
+}
+
 static void dm_text_flat(uint32_t *cv, int x, int y, int face, const char *s, uint32_t rgb)
 {
     int keep = g_dm_shade;
@@ -196,7 +217,8 @@ static void dm_text_flat(uint32_t *cv, int x, int y, int face, const char *s, ui
 
 static void dm_text_right(uint32_t *cv, int right, int y, int face, const char *s, uint32_t rgb)
 {
-    dm_text(cv, right - dm_text_w(face, s), y, face, s, rgb);
+    s = dm_tr(s);
+    dm_text_raw(cv, right - dm_text_w_raw(face, s), y, face, s, rgb);
 }
 
 /* ---------------------------------------------------------------- gills ---- */
@@ -350,7 +372,7 @@ static void dm_header(const dm_view_t *v, const char *title)
         x -= 44;
     }
     uint32_t sd_ink = v->env->sd_gb >= 0 ? v->t.ink : DM_AMBER;
-    if (v->env->sd_gb >= 0) snprintf(t, sizeof t, "%d GB free", v->env->sd_gb);
+    if (v->env->sd_gb >= 0) snprintf(t, sizeof t, dm_tr("%d GB free"), v->env->sd_gb);
     else snprintf(t, sizeof t, "No SD card");
     dm_text_right(cv, x, y + 8, DM_S, t, sd_ink);
     x -= dm_text_w(DM_S, t) + 14 + 24;
@@ -659,7 +681,7 @@ static void dm_clips(const dm_view_t *v)
     if (v->c->clip_grid && !v->u->erase) {
         /* all previews: 4 across, 3 down, the chosen one framed in the mark colour */
         int first = dm_grid_first(at, n);
-        snprintf(t, sizeof t, "%d of %d", at + 1, n);
+        snprintf(t, sizeof t, dm_tr("%d of %d"), at + 1, n);
         dm_text_right(cv, v->px + v->pw - 56, DM_WIN_Y + 128, DM_S, t, v->t.soft);
         for (int k = 0; k < DM_GRID_N && first + k < n; k++) {
             int i = first + k;
@@ -719,7 +741,7 @@ static void dm_clips(const dm_view_t *v)
         dm_clock(v->env->thumb_ms, t, sizeof t);
         dm_text(cv, x, y + 494, DM_S, t, v->t.soft);
     }
-    snprintf(t, sizeof t, "%d of %d", at + 1, n);
+    snprintf(t, sizeof t, dm_tr("%d of %d"), at + 1, n);
     dm_text_right(cv, x + 720, y + 448, DM_S, t, v->t.soft);
 
     int lx = x + 720 + 40, lw = v->px + v->pw - 34 - lx;
@@ -730,7 +752,7 @@ static void dm_clips(const dm_view_t *v)
         dm_text(cv, lx + 40, ry + 13, DM_M, t, i == at ? v->t.ink : v->t.soft);
     }
     if (v->u->erase) {
-        snprintf(t, sizeof t, "Delete clip %04d?   OK  yes, delete      any other key  keep",
+        snprintf(t, sizeof t, dm_tr("Delete clip %04d?   OK  yes, delete      any other key  keep"),
                  v->env->clip[at]);
         dm_text(cv, v->px + 62, DM_WIN_Y + DM_WIN_H - 56, DM_S, t, DM_RED);
     } else {
@@ -786,7 +808,7 @@ static void dm_scan_view(const dm_view_t *v)
     dm_stamp(cv, x, y, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
     dm_text(cv, x + DM_MARK_W + 56, y + 16, DM_L, "Scanning",
             dm_mix(v->t.soft, v->t.ink, 60 + v->env->pulse * 195 / 255));
-    if (sc->total > 0) snprintf(t, sizeof t, "%d of %d channels", sc->done, sc->total);
+    if (sc->total > 0) snprintf(t, sizeof t, dm_tr("%d of %d channels"), sc->done, sc->total);
     else snprintf(t, sizeof t, "Starting");
     dm_text_right(cv, right, y + 26, DM_M, t, v->t.soft);
 
@@ -835,6 +857,7 @@ static int dm_over_video(const dm_cfg_t *c, const dm_env_t *env)
 static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, const dm_ui_t *u,
                      const dm_env_t *env)
 {
+    dm_lang_use(c, env);
     dm_view_t v = { cv, c, s, u, env,
                     { DM_GROUND, DM_INK, DM_SOFT, DM_ACCENT[dm_limit(c->tint, 0, DM_ACCENT_N - 1)] }, 0, 0, 0 };
     int busy = env->show == DM_SHOW_RADIO || env->show == DM_SHOW_SCAN;

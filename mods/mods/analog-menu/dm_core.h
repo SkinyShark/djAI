@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dm_lang.h"
+
 /* ------------------------------------------------------------- channels -- */
 
 #define DM_BANDS 11
@@ -59,6 +61,7 @@ typedef struct {
     int infobar;           /* line of text at the top of the picture */
     int ant_hud;           /* 0 off, 1 left, 2 right */
     int startup;           /* 0 = DJI O4, 1 = like last time */
+    int lang;              /* 0 = like DJI, else 1 + DM_LANG_ */
     /* ours */
     int gain;              /* 0 auto, 1 low, 2 medium, 3 high, 4 max */
     int scan_all;          /* 0 = the 48 usual channels, 1 = all 88 */
@@ -94,6 +97,7 @@ static const dm_field_t DM_FIELDS[] = {
     DM_F("banner",          infobar,    0, 1, 1),
     DM_F("ant_hud",         ant_hud,    0, 2, 0),
     DM_F("startup",         startup,    0, 1, 0),
+    DM_F("menu_lang",       lang,       0, DM_LANG_N, 0),
     DM_F("gain",            gain,       0, 4, 0),
     DM_F("scan_bands",      scan_all,   0, 1, 0),
     DM_F("auto_rec",        auto_rec,   0, 1, 0),
@@ -278,7 +282,7 @@ enum {
     I_INFOBAR, I_ANTHUD, I_OLED,
     I_BEEP_MENU, I_BEEP_DJI, I_WARN_DJI, I_VOLUME, I_TONE,
     I_OPACITY, I_TINT, I_WALL_HOME, I_WALL_IDLE, I_SIDE,
-    I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT
+    I_LANG, I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT
 };
 
 enum { K_DO, K_SWITCH, K_PICK, K_LEVEL, K_NOTE };
@@ -334,6 +338,7 @@ typedef struct {
     const uint32_t *wall_px;           /* the home wallpaper, 1920 x 1080, or NULL */
     int sd_gb;                         /* free on the SD card, -1 = no card */
     int battery;                       /* goggles battery in %, -1 = not known */
+    int dji_lang;                      /* the language set in DJI O4, as DM_LANG_ */
     int video;                         /* the analog picture really runs */
     int waiting;                       /* see DM_WAIT_: the menu stays open meanwhile, no extra screen */
 } dm_env_t;
@@ -400,7 +405,7 @@ static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *
                                    I_FINE, I_SCANSET, I_INFOBAR, I_ANTHUD, I_OLED, -1 };
     static const int sound[]   = { I_BEEP_MENU, I_VOLUME, I_TONE, I_BEEP_DJI, I_WARN_DJI, -1 };
     static const int look[]    = { I_OPACITY, I_TINT, I_WALL_HOME, I_WALL_IDLE, I_SIDE, -1 };
-    static const int sys[]     = { I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT, -1 };
+    static const int sys[]     = { I_LANG, I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT, -1 };
     static const int *const all[DM_PAGE_N] = { fly, record, picture, sound, look, sys };
     int n = 0;
     if (page < 0 || page >= DM_PAGE_N) return 0;
@@ -458,6 +463,7 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_WALL_HOME: return "Home wallpaper";
     case I_WALL_IDLE: return "Idle wallpaper";
     case I_SIDE:      return "Sidebar";
+    case I_LANG:      return "Language";
     case I_STARTUP:   return "After power on";
     case I_CALBANNER: return "O4 calibration notice";
     case I_REMOVE:    return "Remove djAI";
@@ -467,6 +473,13 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
 }
 
 static const int DM_ANT_VALUE[4] = { 0, 5, 1, 2 };
+
+/* The language the menu shows: the one chosen, or the one DJI O4 is set to. */
+static void dm_lang_use(const dm_cfg_t *c, const dm_env_t *env)
+{
+    g_dm_lang = c->lang > 0 && c->lang <= DM_LANG_N ? c->lang - 1
+              : env->dji_lang >= 0 && env->dji_lang < DM_LANG_N ? env->dji_lang : DM_LANG_EN;
+}
 
 /* How many options an item has. */
 static int dm_count(int item, const dm_env_t *env)
@@ -484,6 +497,7 @@ static int dm_count(int item, const dm_env_t *env)
     case I_TONE:      return 6;
     case I_TINT:      return DM_ACCENT_N;
     case I_CALBANNER: return 3;
+    case I_LANG:      return DM_LANG_N + 1;
     case I_VOLUME:    return 11;
     case I_OPACITY:   return 9;
     case I_WALL_HOME: case I_WALL_IDLE: return env->wall_n > 0 ? env->wall_n : 1;
@@ -541,6 +555,7 @@ static int dm_current(int item, const dm_cfg_t *c, const dm_status_t *s, const d
     case I_WALL_HOME: return dm_wall_index(env, c->wall_home);
     case I_WALL_IDLE: return dm_wall_index(env, c->wall_idle);
     case I_SIDE:      return c->side;
+    case I_LANG:      return c->lang;
     case I_STARTUP:   return c->startup;
     case I_CALBANNER: return c->cal_banner;
     }
@@ -605,6 +620,10 @@ static void dm_option(int item, int at, const dm_cfg_t *c, const dm_env_t *env,
         else snprintf(out, n, "Sharkskin");
         return;
     case I_ABOUT:     snprintf(out, n, "Version 2"); return;
+    case I_LANG:                      /* each language by its own name */
+        if (at == 0) snprintf(out, n, "%s (%s)", dm_tr("Like DJI"), DM_LANG_NAME[env->dji_lang]);
+        else snprintf(out, n, "%s", DM_LANG_NAME[at - 1]);
+        return;
     case I_AUTOREC:   w = rec[at]; break;
     case I_CLIPVIEW:  w = clipv[at]; break;
     case I_VMODE:     w = vmode[at]; break;
@@ -685,7 +704,7 @@ static void dm_say(dm_ui_t *u, long now, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(u->note, sizeof u->note, fmt, ap);
+    vsnprintf(u->note, sizeof u->note, dm_tr(fmt), ap);   /* in the language shown */
     va_end(ap);
     u->note_until = now + 2600;
 }
@@ -753,6 +772,7 @@ static void dm_choose(int item, int at, dm_cfg_t *c, dm_status_t *s, const dm_en
         u->fx |= FX_FILES;
         break;
     case I_SIDE:      c->side = at; break;
+    case I_LANG:      c->lang = at; dm_lang_use(c, env); break;
     case I_STARTUP:   c->startup = at; break;
     case I_CALBANNER: c->cal_banner = at; u->fx |= FX_FILES; break;
     default:          u->fx &= ~FX_SAVE; break;

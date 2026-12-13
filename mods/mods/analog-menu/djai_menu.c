@@ -688,6 +688,53 @@ static void act(int fx, int was_analog)
     } else if (fx & FX_CLOSE) unlink(F_OPEN);
 }
 
+/* The language DJI O4 is set to, read from its own settings (/data/us.db, the
+ * SQLite library of the goggles, read only). DJI keeps it as a number; only the
+ * numbers seen on real goggles are known here, any other shows English and is
+ * written to the log so it can be added. -1 = could not read it. */
+static int dji_language_value(void)
+{
+    static void *lib;
+    static int (*op)(const char *, void **, int, const char *);
+    static int (*prep)(void *, const char *, int, void **, const char **);
+    static int (*step)(void *);
+    static int (*col)(void *, int);
+    static int (*fin)(void *);
+    static int (*cls)(void *);
+    if (!lib) {
+        lib = dlopen("libsqlite.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return -1;
+        op = (int (*)(const char *, void **, int, const char *))dlsym(lib, "sqlite3_open_v2");
+        prep = (int (*)(void *, const char *, int, void **, const char **))dlsym(lib, "sqlite3_prepare_v2");
+        step = (int (*)(void *))dlsym(lib, "sqlite3_step");
+        col = (int (*)(void *, int))dlsym(lib, "sqlite3_column_int");
+        fin = (int (*)(void *))dlsym(lib, "sqlite3_finalize");
+        cls = (int (*)(void *))dlsym(lib, "sqlite3_close");
+    }
+    if (!op || !prep || !step || !col || !fin || !cls) return -1;
+    void *db = 0, *st = 0;
+    int v = -1;
+    if (op("/data/us.db", &db, 1 /* read only */, 0) == 0
+        && prep(db, "SELECT value FROM user_settings_kv WHERE name='language'", -1, &st, 0) == 0
+        && step(st) == 100 /* a row */)
+        v = col(st, 0);
+    if (st) fin(st);
+    if (db) cls(db);
+    return v;
+}
+
+static int dji_language(void)
+{
+    static int last = -2;
+    int v = dji_language_value();
+    int lang = v == 1 ? DM_LANG_DE : DM_LANG_EN;
+    if (v != last) {
+        say("DJI language value %d: menu in %s when set to Like DJI", v, DM_LANG_NAME[lang]);
+        last = v;
+    }
+    return lang;
+}
+
 static void on_open(void)
 {
     char buf[2048];
@@ -701,6 +748,7 @@ static void on_open(void)
     load_wall();
     g_env.sd_gb = sd_free_gb();
     g_env.battery = g_battery;
+    g_env.dji_lang = dji_language();
     find_planes();
     find_walls();
     int to_clips = exists(F_TO_CLIPS);

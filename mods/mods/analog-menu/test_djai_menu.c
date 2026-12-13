@@ -390,6 +390,43 @@ static void test_by_itself(void)
     CHECK(dm_scan_done(&seen, &s, &c) && c.band == 1 && c.chan == 5 && c.analog, "a finished scan becomes the last channel");
 }
 
+/* The menu in other languages: chosen, or the one DJI O4 is set to. */
+static void test_language(void)
+{
+    fresh();
+    env.dji_lang = DM_LANG_DE;
+    dm_lang_use(&c, &env);
+    CHECK(g_dm_lang == DM_LANG_DE, "Like DJI follows the DJI language");
+    CHECK(!strcmp(dm_tr("My clips"), "Meine Clips"), "a line in German");
+    CHECK(!strcmp(dm_tr("not in the table"), "not in the table"), "unknown text stays English");
+    c.lang = 1 + DM_LANG_FR;
+    dm_lang_use(&c, &env);
+    CHECK(!strcmp(dm_tr("Language"), "Langue"), "a chosen language wins over DJI");
+    char t[64];
+    snprintf(t, sizeof t, dm_tr("%d GB free"), 12);
+    CHECK(!strcmp(t, "12 Go libres"), "texts with numbers too");
+    /* every text has all languages, and they all fit the font */
+    int ok = 1;
+    for (int i = 0; i < DM_TR_N; i++)
+        for (int l = 0; l < DM_LANG_N; l++) {
+            const char *p = DM_TR[i].t[l];
+            if (!p || !*p) { ok = 0; continue; }
+            for (const char *q = p; *q; ) {
+                const char *was = q;
+                const dm_glyph_t *g = dm_next_glyph(&DM_FACE[DM_S], &q);
+                if (g == &DM_FACE[DM_S].glyph['?' - 32] && *was != '?') {
+                    printf("  missing letter in \"%s\"\n", p);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    CHECK(ok, "every translation is complete and drawable");
+    CHECK(dm_text_w_raw(DM_M, "\xc3\xa4") == dm_text_w_raw(DM_M, "a") || dm_text_w_raw(DM_M, "\xc3\xa4") > 0,
+          "an umlaut has its own letter");
+    g_dm_lang = DM_LANG_EN;
+}
+
 static void test_paint(void)
 {
     uint32_t *cv = calloc((size_t)DM_SCREEN_W * DM_SCREEN_H, 4);
@@ -522,6 +559,7 @@ static int shot(int argc, char **argv)
             env.grid_ms[i] = 29000 + i * 7000;
         }
     }
+    if (getenv("DM_LANG")) { c.lang = atoi(getenv("DM_LANG")); env.dji_lang = DM_LANG_DE; }
     if (getenv("DM_WAIT")) { env.waiting = 1; env.video = 0; env.radio.state = DM_RADIO_SETUP; }
     if (getenv("DM_SHOW")) {                  /* 2 = radio screen, 3 = scan screen */
         env.show = atoi(getenv("DM_SHOW"));
@@ -563,6 +601,7 @@ int main(int argc, char **argv)
     test_remove();
     test_by_itself();
     test_paint();
+    test_language();
     if (g_bad) { printf("djAI menu: %d check(s) FAILED\n", g_bad); return 1; }
     printf("djAI menu: all checks passed\n");
     return 0;

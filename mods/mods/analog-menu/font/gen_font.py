@@ -13,7 +13,8 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ALL = ''.join(chr(c) for c in range(32, 127))
+# Printable ASCII, then Latin-1 (accents and umlauts for the other menu languages).
+ALL = ''.join(chr(c) for c in range(32, 127)) + ''.join(chr(c) for c in range(160, 256))
 # name, pixel size, weight, characters
 SIZES = [
     ('S', 22, 500, ALL),
@@ -52,7 +53,7 @@ def main():
             ImageDraw.Draw(im).text((-bb[0], -bb[1]), c, font=f, fill=255)
             table.append((len(cover), w, h, bb[0], bb[1] - top, step))
             cover += im.tobytes()
-        o.append('static const dm_glyph_t DM_GLYPH_%s[95] = {' % name)
+        o.append('static const dm_glyph_t DM_GLYPH_%s[%d] = {' % (name, len(ALL)))
         o += ['    {%d,%d,%d,%d,%d,%d},' % t for t in table]
         o.append('};')
         o.append('static const unsigned char DM_COVER_%s[%d] = {' % (name, len(cover)))
