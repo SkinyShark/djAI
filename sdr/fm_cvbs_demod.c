@@ -4291,10 +4291,11 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             return 0;                                                              \
         } while (0)
     if (strip_idx == 0) {
-        /* PAL runs a fixed 312.5-line field, so its cadence needs no learning. When the caller
-         * leaves the predicted field length unset (it only forecasts for NTSC), the top strip
-         * fills in the PAL constant itself, so the vertical coast below guards PAL the same as NTSC. */
-        if (is_pal && d->tbc_pred_field_lines < 250.0 && d->tbc_L_exact > 200.0)
+        /* PAL runs a fixed 312.5-line field, so its cadence needs no learning. A caller that never
+         * forecasts leaves the field at 0 (init); then the top strip fills in the PAL constant
+         * itself so the vertical coast still guards PAL. A forecasting caller writes its prediction
+         * or -1 ("none now", e.g. after 6 predicted fields) and stays the authority. */
+        if (is_pal && d->tbc_pred_field_lines == 0.0 && d->tbc_L_exact > 200.0)
             d->tbc_pred_field_lines = 312.5;
         /* Top Strip: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
         int pre_l = 5;
