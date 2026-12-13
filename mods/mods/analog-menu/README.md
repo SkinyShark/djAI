@@ -5,7 +5,9 @@ stick **up** to open it, press **Back** to close it.
 
 One large glass window. On the left the pages and, at the bottom, the way
 back to DJI O4; on the right the page itself.
-How see-through the window is can be set (20 % to solid).
+Over the analog picture the window is always solid. Over the DJI home
+(the sharkskin wallpaper) it is only lightly see-through, 90 % by default;
+that can be set from 20 % to solid.
 
 ## Look
 

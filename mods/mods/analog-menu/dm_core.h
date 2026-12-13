@@ -100,7 +100,7 @@ static const dm_field_t DM_FIELDS[] = {
     DM_F("dji_warnings",    warn_dji,   0, 1, 1),
     DM_F("sound_vol",       volume,     0, 100, 60),
     DM_F("sound_pack",      tone,       0, 5, 1),
-    DM_F("menu_opacity",    opacity,    20, 100, 70),
+    DM_F("menu_opacity",    opacity,    20, 100, 90),
     DM_F("menu_tint",       tint,       0, 3, 0),
     DM_F("menu_side",       side,       0, 1, 0),
     DM_F("hide_cam_cal",    cal_banner, 0, 2, 1),
@@ -147,7 +147,9 @@ static void dm_cfg_read(const char *text, dm_cfg_t *c)
 {
     char key[32], val[96];
     const char *p = text;
+    int mhz = 0;
     while ((p = dm_next_line(p, key, sizeof key, val, sizeof val)) != NULL) {
+        if (!strcmp(key, "freq_mhz")) { mhz = atoi(val); continue; }
         if (!strcmp(key, "band")) {
             for (int b = 0; b < DM_BANDS; b++)
                 if (DM_BAND_LETTER[b] == val[0]) c->band = b;
@@ -163,6 +165,16 @@ static void dm_cfg_read(const char *text, dm_cfg_t *c)
             if (end != val && n >= f->lo && n <= f->hi) *dm_field_ptr(c, f) = (int)n;
             break;
         }
+    }
+    /* The receiver tunes to freq_mhz when it is there, so the menu does too:
+     * same band first, then any band. */
+    if (mhz && dm_mhz(c) != mhz) {
+        int hit = 0;
+        for (int k = 0; k < DM_CHANS && !hit; k++)
+            if (DM_MHZ[c->band][k] == mhz) { c->chan = k; hit = 1; }
+        for (int b = 0; b < DM_BANDS && !hit; b++)
+            for (int k = 0; k < DM_CHANS && !hit; k++)
+                if (DM_MHZ[b][k] == mhz) { c->band = b; c->chan = k; hit = 1; }
     }
     c->opacity -= c->opacity % 10;
     c->volume -= c->volume % 10;
@@ -351,7 +363,7 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_WARN_DJI:  return "DJI warning tones";
     case I_VOLUME:    return "Volume";
     case I_TONE:      return "Beep sound";
-    case I_OPACITY:   return "Window";
+    case I_OPACITY:   return "Window on home";
     case I_TINT:      return "Colours";
     case I_WALL_HOME: return "Home wallpaper";
     case I_WALL_IDLE: return "Idle wallpaper";

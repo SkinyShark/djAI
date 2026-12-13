@@ -40,7 +40,7 @@ static void test_settings(void)
     char text[2048];
     fresh();
     CHECK(c.band == 4 && c.chan == 0 && dm_mhz(&c) == 5658, "starts on Raceband 1");
-    CHECK(c.opacity == 70 && !c.auto_rec && !strcmp(c.wall_idle, DM_WALL_DEFAULT), "start values");
+    CHECK(c.opacity == 90 && !c.auto_rec && !strcmp(c.wall_idle, DM_WALL_DEFAULT), "start values");
     c.band = 3; c.chan = 6; c.opacity = 40; c.fine = -2; c.auto_rec = 1; c.antenna = 5;
     dm_cfg_write(text, sizeof text, &c);
     CHECK(strstr(text, "band=F\n") && strstr(text, "channel=6\n") && strstr(text, "freq_mhz=5860\n"),
@@ -53,11 +53,20 @@ static void test_settings(void)
     CHECK(!memcmp(&back, &c, sizeof c), "what is written is read back the same");
     dm_cfg_reset(&back);
     dm_cfg_read("band=Z\nchannel=12\nmenu_opacity=5\nhome_bg=stock\nidle_bg=/etc/passwd\nnonsense\n=\n", &back);
-    CHECK(back.band == 4 && back.chan == 0 && back.opacity == 70, "bad values are ignored");
+    CHECK(back.band == 4 && back.chan == 0 && back.opacity == 90, "bad values are ignored");
     CHECK(!strcmp(back.wall_home, DM_WALL_DEFAULT) && !strcmp(back.wall_idle, DM_WALL_DEFAULT),
           "the stock wallpaper and paths are never taken");
     dm_cfg_read("antenna=3\nsound_vol=47\n", &back);
     CHECK(back.antenna == 0 && back.volume == 40, "values we do not offer are rounded to ones we do");
+    dm_cfg_reset(&back);
+    dm_cfg_read("band=A\nchannel=1\nfreq_mhz=5865\n", &back);
+    CHECK(back.band == 0 && back.chan == 0, "the frequency wins over a channel number that does not fit");
+    dm_cfg_reset(&back);
+    dm_cfg_read("band=A\nchannel=1\nfreq_mhz=5732\n", &back);
+    CHECK(back.band == 4 && back.chan == 2, "a frequency from another band moves the band too");
+    dm_cfg_reset(&back);
+    dm_cfg_read("band=A\nchannel=1\nfreq_mhz=5863\n", &back);
+    CHECK(back.band == 0 && back.chan == 1, "a frequency off the table keeps the channel");
 }
 
 static void test_status(void)
@@ -316,7 +325,10 @@ static void test_paint(void)
     c.opacity = 100; u.view = V_PAGES; u.page = DM_FLY;
     dm_paint(cv, &c, &s, &u, &env);
     CHECK((cv[(long)540 * DM_SCREEN_W + 960] >> 24) == 255, "solid means solid");
-    c.opacity = 20;
+    c.opacity = 20; c.analog = 1;
+    dm_paint(cv, &c, &s, &u, &env);
+    CHECK((cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24) == 255, "over the analog picture the window is solid");
+    c.analog = 0;
     dm_paint(cv, &c, &s, &u, &env);
     unsigned glass = cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24;
     CHECK(glass >= 51 && glass < 70, "20 % lets the picture through");

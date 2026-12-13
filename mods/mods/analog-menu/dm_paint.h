@@ -622,7 +622,8 @@ static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, cons
                      const dm_env_t *env)
 {
     dm_view_t v = { cv, c, s, u, env, DM_TINT[dm_limit(c->tint, 0, 3)], 0, 0, 0 };
-    int solid = dm_limit(c->opacity, 20, 100);
+    /* over the analog picture the window is solid; only over the DJI home it is glass */
+    int solid = c->analog ? 100 : dm_limit(c->opacity, 20, 100);
     v.sx = c->side ? DM_WIN_X + DM_WIN_W - DM_SIDE_W : DM_WIN_X;
     v.px = c->side ? DM_WIN_X : DM_WIN_X + DM_SIDE_W;
     v.pw = DM_WIN_W - DM_SIDE_W;
