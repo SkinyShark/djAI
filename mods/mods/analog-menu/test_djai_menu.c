@@ -31,6 +31,7 @@ static void fresh(void)
     snprintf(env.wall[0], 64, "djai_sharkskin.jpg");
     snprintf(env.wall[1], 64, "djai_sharkskin_3d.jpg");
     dm_open(&u, &c, &env, 0);
+    u.inside = 1;                            /* most checks work inside the page */
 }
 
 static int key(int k) { return dm_key(&u, &c, &s, &env, k, 1000); }
@@ -102,7 +103,9 @@ static void test_fast_paths(void)
     fresh();
     c.band = 4; c.chan = 2; c.gain = 2;
     dm_open(&u, &c, &env, 0);
-    CHECK(u.page == DM_FLY && u.inside && u.row[DM_FLY] == 0, "opens on Start analog");
+    CHECK(u.page == DM_FLY && !u.inside, "from the DJI home it opens in the sidebar, on Fly");
+    key(DM_RIGHT);
+    CHECK(u.inside && u.row[DM_FLY] == 0 && u.cmd_n == 0, "Right goes into the page, on Start analog");
     int fx = key(DM_OK);
     CHECK(c.analog && (fx & FX_SAVE) && (fx & FX_CLOSE), "one press starts analog and closes");
     CHECK(u.cmd_n == 2 && !strcmp(u.cmd[0], "set-mode analog band R ch 3 freq 5732") &&

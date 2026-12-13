@@ -673,14 +673,16 @@ static const char *const DM_GAIN_WORD[5] = { "auto", "low", "med", "high", "max"
 static void dm_open(dm_ui_t *u, const dm_cfg_t *c, const dm_env_t *env, int show_clips)
 {
     memset(u, 0, sizeof *u);
-    (void)c;
     u->page = DM_FLY;
-    u->inside = 1;
+    /* From the DJI home the cursor starts in the sidebar, on Fly; over the live picture
+     * it starts in the page, on Back to the picture. */
+    u->inside = c->analog ? 1 : 0;
     u->row[DM_FLY] = 0;                          /* Back to the picture / Start analog */
     if (show_clips && env->clip_n > 0) {
         u->page = DM_RECORD;
         u->row[DM_RECORD] = 2;
         u->view = V_CLIPS;
+        u->inside = 1;
     }
 }
 

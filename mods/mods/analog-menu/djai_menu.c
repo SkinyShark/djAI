@@ -46,7 +46,6 @@
 #define F_SETTINGS   DIR_STATE "/analog.conf"
 #define F_COMMANDS   DIR_STATE "/analog.cmd"
 #define F_STATUS     DIR_STATE "/analog.status"
-#define F_CLIPLIST   DIR_STATE "/playlist.txt"
 #define F_TO_CLIPS   DIR_STATE "/open-gallery"    /* Back during playback: reopen on the clips */
 #define F_SOUNDS     DIR_STATE "/sounds.mode"
 #define F_CAL        DIR_STATE "/cal-hide.mode"
@@ -293,25 +292,34 @@ static int sd_free_gb(void)
 static int newest_first(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
 
 /* Ask the receiver for a fresh list of clips and wait for it (up to 1 s). */
+/* The recordings on the card: djAI_NNNN.avi in DCIM/djAI. Read straight from the card,
+ * so the list is there at once even while the receiver is busy (switching the radio, a
+ * scan). Clips with no picture in them (a recording that never got a frame) are left
+ * out. The receiver is still asked for the list: it makes the missing previews. */
 static void find_clips(void)
 {
-    char buf[256 * 6];
-    unlink(F_CLIPLIST);
+    static const char *const dirs[] = { "/mnt/media_rw/sdcard0/DCIM/djAI", "/sdcard/DCIM/djAI" };
     command("play-list");
     g_env.clip_n = 0;
-    for (int tries = 0; tries < 200; tries++) {
-        if (slurp(F_CLIPLIST, buf, sizeof buf) >= 0) {
-            char *p = buf;
-            while (*p && g_env.clip_n < DM_CLIP_MAX) {
-                char *end;
-                long v = strtol(p, &end, 10);
-                if (end == p) { p++; continue; }
-                if (v > 0) g_env.clip[g_env.clip_n++] = (int)v;
-                p = end;
+    for (unsigned d = 0; d < sizeof dirs / sizeof dirs[0] && g_env.clip_n == 0; d++) {
+        DIR *dir = opendir(dirs[d]);
+        if (!dir) continue;
+        struct dirent *e;
+        while ((e = readdir(dir)) && g_env.clip_n < DM_CLIP_MAX) {
+            const char *n = e->d_name;
+            if (strncmp(n, "djAI_", 5) || strlen(n) != 13 || strcmp(n + 9, ".avi")) continue;
+            int num = 0, ok = 1;
+            for (int i = 5; i < 9; i++) {
+                if (n[i] < '0' || n[i] > '9') ok = 0;
+                num = num * 10 + (n[i] - '0');
             }
-            break;
+            char path[128];
+            struct stat st;
+            snprintf(path, sizeof path, "%s/%s", dirs[d], n);
+            if (!ok || num <= 0 || stat(path, &st) != 0 || st.st_size < 16 * 1024) continue;
+            g_env.clip[g_env.clip_n++] = num;
         }
-        usleep(5000);
+        closedir(dir);
     }
     qsort(g_env.clip, (size_t)g_env.clip_n, sizeof g_env.clip[0], newest_first);
     g_thumb_clip = -1;
