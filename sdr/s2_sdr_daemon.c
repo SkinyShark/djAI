@@ -3384,27 +3384,25 @@ static void demod_worker_main(void)
                 const int lapped = (wr_now > win_start + (u64)(BB_RING_SZ - 32768u)) ? 1 : 0;
                 s_bh_strip[next_slice & 7]++;
                 { u32 lg = (u32)((double)(wr_now - win_end) / L); if (lg > s_bh_max) s_bh_max = lg; s_bh_sum += lg; s_bh_n++; }
-                if (!lapped && !is_pal && next_field_l > 250.0) {
+                if (!lapped && next_field_l > 250.0) {
                     /* Too far behind to catch up: stay locked and skip ahead to the field at the live
-                     * edge. The field origins are known (263/262 lines alternating), so no V-sync
-                     * search is needed; strip 0 re-checks the V-sync position anyway. */
+                     * edge. The field origins are known (NTSC 263/262 alternating, PAL 312.5), so no
+                     * V-sync search is needed; strip 0 re-checks the V-sync position anyway. */
                     do {
                         stream_vsync_abs += next_field_l * L;
-                        next_field_l = 525.0 - next_field_l;
+                        next_field_l = (is_pal ? 625.0 : 525.0) - next_field_l;
                     } while (stream_vsync_abs + 85.0 * L < (double)wr_now);
                     next_slice = 0;
                     s_rs_behind++;
                     s_resync_cnt++;
                     continue;
                 }
-                /* Ring lapped (or PAL) -> jump straight to live edge (ZERO stale lag!) */
+                /* Ring lapped -> jump straight to live edge (ZERO stale lag!) */
                 slice_locked = 0;
                 s_resync_cnt++;
-                if (!is_pal) {
-                    relock_pos   = wr_now - (u64)(24.0 * L);
-                    relock_limit = relock_pos + (u64)(330.0 * L);
-                    relock_wait  = 0ULL;
-                }
+                relock_pos   = wr_now - (u64)(24.0 * L);
+                relock_limit = relock_pos + (u64)((is_pal ? 390.0 : 330.0) * L);
+                relock_wait  = 0ULL;
                 if (lapped) s_rs_lap++; else s_rs_behind++;
                 continue;
             }
@@ -3450,9 +3448,10 @@ static void demod_worker_main(void)
             }
             double v_rel = stream_vsync_abs - (double)win_start;
             /* strip 0 may run on the predicted origin when a gap hides the V-sync, but not for more
-             * than 6 fields in a row without a measurement */
-            g_demod.tbc_pred_field_lines = (next_slice == 0 && g_gapfill && !is_pal && s_s0_pred < 6u &&
-                                            next_field_l > 250.0) ? next_field_l : 0.0;
+             * than 6 fields in a row without a measurement. -1 = "forecasting, but no prediction
+             * now" (0 would read as "caller never forecasts" and let the decoder use its own). */
+            g_demod.tbc_pred_field_lines = (next_slice == 0 && g_gapfill && s_s0_pred < 6u &&
+                                            next_field_l > 250.0) ? next_field_l : -1.0;
             g_demod.strip_pred = 0;
             int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
                                                     next_slice, num_strips, &v_rel);
@@ -3472,7 +3471,7 @@ static void demod_worker_main(void)
                 if (sl_ok) { if (!sl_pred) s_s0_miss = 0u; }   /* a predicted strip proves nothing about the origin */
                 else if (!win_hole) s_s0_miss++;
             }
-            if (!sl_ok && g_gapfill && !is_pal && s_fw_run < (u32)num_strips &&
+            if (!sl_ok && g_gapfill && s_fw_run < (u32)num_strips &&
                 !(next_slice == 0 && s_s0_miss >= 3u)) {
                 /* Flywheel: the hook keeps the sample timeline across its DMA gaps, so the next strip
                  * is where the prediction says. Keep the old picture in this band and go on; strip 0
@@ -3484,14 +3483,14 @@ static void demod_worker_main(void)
                 if (is_last_st) {
                     /* publish the field anyway (old content in the failed bands) so the display
                      * cadence and the DVR/live output stay at the field rate */
-                    g_demod.blit_yoff_q8 = (next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8;
+                    g_demod.blit_yoff_q8 = is_pal ? 0 : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
                     render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, g_pipe_dbm, cur_ant,
                                            g_pipe_hsync, ++g_shm_seq_counter, 1, (const s8 *)g_slice_buf,
                                            win_len, next_slice, num_strips);
                     ++g_pipe_frames;
-                    if (next_field_l < 250.0) next_field_l = 262.5;
+                    if (next_field_l < 250.0) next_field_l = is_pal ? 312.5 : 262.5;
                     stream_vsync_abs += next_field_l * L;
-                    next_field_l = 525.0 - next_field_l;
+                    next_field_l = (is_pal ? 625.0 : 525.0) - next_field_l;
                     next_slice = 0;
                 } else {
                     next_slice++;
@@ -3499,19 +3498,19 @@ static void demod_worker_main(void)
                 continue;
             }
             if (!sl_ok) {
-                /* Sample gap (stream boundary) or signal fade: relock on the next field's V-sync (NTSC),
+                /* Sample gap (stream boundary) or signal fade: relock on the next field's V-sync,
                  * else 1-field full TBC recovery */
                 slice_locked = 0;
                 s_s0_miss = 0u;
                 s_s0_pred = 0u;
                 s_resync_cnt++;
                 s_rs_dec++;
-                if (!is_pal) {
+                {
                     /* Search past this field's own V-sync: from a failed strip 0 the finder would
                      * return the same origin again and the same strip would fail in a loop */
                     relock_pos   = win_start;
                     if (stream_vsync_abs + 24.0 * L > (double)relock_pos) relock_pos = (u64)(stream_vsync_abs + 24.0 * L);
-                    relock_limit = relock_pos + (u64)(330.0 * L);
+                    relock_limit = relock_pos + (u64)((is_pal ? 390.0 : 330.0) * L);
                     relock_wait  = 0ULL;
                 }
                 if (g_demod.strip_fail >= 0 && g_demod.strip_fail < 10) s_sf[g_demod.strip_fail]++;
@@ -3657,7 +3656,7 @@ static void demod_worker_main(void)
             continue;
         }
 
-        /* ---- FAST V-RELOCK (NTSC): after a failed or late strip, find the next field's V-sync in the
+        /* ---- FAST V-RELOCK: after a failed or late strip, find the next field's V-sync in the
          * incoming samples (cheap) and go on with its strip 0, instead of waiting for a fresh field and
          * decoding it fully (10-19 ms), which cost 2-3 fields per failure. Gives up after ~1.25 fields. ---- */
         if (!slice_locked && relock_pos != 0ULL && g_demod.tbc_L_exact > 200.0) {
