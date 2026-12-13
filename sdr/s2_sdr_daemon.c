@@ -860,7 +860,9 @@ static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile anal
 static u32 g_radio_tries   = 0u;      /* switch-backs in a row that did not last */
 static u64 g_radio_lost_us = 0u;      /* when the radio was found reset; 0 = not lost */
 static u64 g_radio_back_us = 0u;      /* when it was last switched back */
-static const u32 RADIO_RETRY_S[] = { 10u, 30u, 60u, 120u, 300u };   /* 10 s: let the stock images land first */
+/* 10 s: let the stock images land first. At most 2 min: a quad switched on later should not
+ * wait long, and each try only reloads the radio's RAM (nothing is written for good). */
+static const u32 RADIO_RETRY_S[] = { 10u, 30u, 60u, 120u };
 static u32 radio_retry_s(void)
 {
     u32 n = sizeof(RADIO_RETRY_S) / sizeof(RADIO_RETRY_S[0]);
@@ -2261,7 +2263,7 @@ static void render_radio_lost(u32 freq_mhz, u32 wait_s)
     if (wait_s) { q = buf_str(q, "SWITCHING IT BACK TO ANALOG IN "); q = buf_u64(q, wait_s); q = buf_str(q, " S"); }
     else q = buf_str(q, "SWITCHING IT BACK TO ANALOG NOW...");
     px_text_buf(dst, 124, 184, l2, 0xff7de3ff);
-    px_text_buf(dst, 124, 212, "SWITCH YOUR QUAD ON, OR HOLD UP FOR THE MENU", 0xffb6ff3b);
+    px_text_buf(dst, 124, 212, "SWITCH YOUR QUAD ON - OR HOLD UP FOR THE MENU", 0xffb6ff3b);
     shm_commit_draw_buf(slot, 2u, freq_mhz, -110, 0u, 0u, ++g_scan_seq);
 }
 
