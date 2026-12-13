@@ -101,7 +101,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes(<=327680), a1=ant(0/1), a2=bw(0/4/5) | 0x80000000|(gain_idx<<16), a3=flags */
 #define CMD_SET_RX_GAIN      16u  /* a0=idx(0..11, 10=stock, 0xff=restore) or 0x80000000|(r21<<8)|r25, a1=rfic_mask(0=both) */
 #define CMD_MEMBENCH         17u  /* a0=addr, a1=bytes, a2=mode(0=LDM8,1=2xLDM4,2=LDR stride16) -> {cycles, ms, sum, mode} */
-#define CMD_IQ_STREAM_X4     19u  /* a0=frames, a1=ant_mask (0 = all four), a2=samples a frame (0 = 4096) -> framed 4-receiver stream, see run_iq_stream_x4 */
+#define CMD_IQ_STREAM_X4     19u  /* a0=frames, a1=ant_mask (0 = all four), a2=samples a frame (0 = 3000, at most what fits one USB pool buffer) -> framed 4-receiver stream, see run_iq_stream_x4 */
 #define CMD_STREAM_STATS     18u  /* -> 16 words: loop_cyc, pack_cyc, tx_cyc, tx_calls, produced, spin, txfull(+bigreq), overruns,
                                      *    warm_cont, warm_snap, snap_by_lag, snap_by_time, last_snap_lag, last_snap_us, last_snap_ms, cont_max_lag */
 
@@ -2567,6 +2567,7 @@ static void x4_copy(const uint32_t *src, uint32_t *dst, uint32_t words)   /* wor
 {
     while (words) {
         uint32_t a, b, c, d, e, f, g, h;
+        __asm__ volatile("pld [%0, #256]" :: "r"(src));
         __asm__ volatile("ldmia %0!, {%1, %2, %3, %4}" : "+r"(src), "=r"(a), "=r"(b), "=r"(c), "=r"(d) :: "memory");
         __asm__ volatile("ldmia %0!, {%1, %2, %3, %4}" : "+r"(src), "=r"(e), "=r"(f), "=r"(g), "=r"(h) :: "memory");
         dst[0] = a; dst[1] = b; dst[2] = c; dst[3] = d; dst[4] = e; dst[5] = f; dst[6] = g; dst[7] = h;
@@ -2580,7 +2581,11 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     const uint32_t base = get_live_dump_base();
     ant_mask &= 0x0fu;
     if (ant_mask == 0u || popcount4(ant_mask) < 3u) ant_mask = 0x0fu;
-    if (n == 0u || n > 8000u) n = 4096u;
+    /* A frame goes out as one request of the widened USB pool: it has to fit one buffer, with room to
+     * spare (a frame filling the whole buffer costs a second, short transfer) */
+    const uint32_t n_max = ((USB_REQ_BIG_SZ - 512u - 16u) / 8u) & ~3u;
+    if (n == 0u) n = 3000u;
+    if (n > n_max) n = n_max;
     n &= ~3u;                                       /* whole 32-byte lines */
     if (frames == 0u) frames = 256u;
     const uint32_t need = n * 8u, frame_bytes = 16u + need;
@@ -2616,6 +2621,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
         VTASK_DELAY(1);
     }
 
+    usb_tx_pool_upgrade(dev);
     struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_X4, n, frames * frame_bytes + 32u };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto x4_stop;
     {

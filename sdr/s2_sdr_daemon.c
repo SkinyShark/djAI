@@ -5035,14 +5035,14 @@ int c_main(int argc, char **argv)
                             g_play_gen++;
                         } else if (starts_with(line, "x4-test")) {
                             /* "x4-test [frames [samples]]": the hook's framed four-receiver stream (default
-                             * 512 frames of 4096). Checks every frame header, logs the rate, lost samples
+                             * 512 frames of 3000, a frame per USB pool buffer). Checks every frame header, logs the rate, lost samples
                              * and the M7's copy / USB share; keeps the first frames in x4test.bin. */
                             const char *xa = line + 7;
-                            s32 xfr = 512, xn = 4096;
+                            s32 xfr = 512, xn = 3000;
                             if (*xa == ' ') { xfr = parse_dec(++xa); while (*xa && *xa != ' ') xa++; }
                             if (*xa == ' ') { xn = parse_dec(++xa); }
                             if (xfr < 1 || xfr > 100000) xfr = 512;
-                            if (xn < 512 || xn > 8000) xn = 4096;
+                            if (xn < 512 || xn > 3004) xn = 3000;
                             xn &= ~3;
                             const u32 xfb = 16u + (u32)xn * 8u;
                             const u32 xper = (0x00100000u / xfb) * xfb;    /* whole frames per read */
