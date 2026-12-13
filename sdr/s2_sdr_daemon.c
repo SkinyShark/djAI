@@ -166,6 +166,7 @@ struct linux_dirent64 {
 #define CMD_RESTORE_DIGITAL  14u
 #define CMD_IQ_FIELD_FM      15u
 #define CMD_SET_RX_GAIN      16u
+#define CMD_IQ_STREAM_X4     19u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -5032,6 +5033,55 @@ int c_main(int argc, char **argv)
                             g_play_paused = 0; __atomic_store_n(&g_play_want, 1, __ATOMIC_RELEASE);
                             { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
                             g_play_gen++;
+                        } else if (starts_with(line, "x4-test")) {
+                            /* "x4-test [frames [samples]]": the hook's framed four-receiver stream (default
+                             * 512 frames of 4096). Checks every frame header, logs the rate, lost samples
+                             * and the M7's copy / USB share; keeps the first frames in x4test.bin. */
+                            const char *xa = line + 7;
+                            s32 xfr = 512, xn = 4096;
+                            if (*xa == ' ') { xfr = parse_dec(++xa); while (*xa && *xa != ' ') xa++; }
+                            if (*xa == ' ') { xn = parse_dec(++xa); }
+                            if (xfr < 1 || xfr > 100000) xfr = 512;
+                            if (xn < 512 || xn > 8000) xn = 4096;
+                            xn &= ~3;
+                            const u32 xfb = 16u + (u32)xn * 8u;
+                            const u32 xper = (0x00100000u / xfb) * xfb;    /* whole frames per read */
+                            struct odji_req xreq = { ODJI_MAGIC, CMD_IQ_STREAM_X4, (u32)xfr, 15u, (u32)xn, 0u };
+                            u64 x0 = now_us();
+                            u32 xtot = (u32)xfr * xfb, xgot = 0u, xbad = 0u, xseq = 0u, xlost = 0u, xst[8] = {0};
+                            int xok = (fd >= 0) &&
+                                      (!g_prereq_stream || prereq_flush(fd, 3000u) == 0) &&
+                                      bulk_xfer(fd, EP_OUT, &xreq, sizeof(xreq), 2000) == (s64)sizeof(xreq) &&
+                                      bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 3000) == 0 &&
+                                      rsp.magic == ODJI_MAGIC && rsp.cmd == CMD_IQ_STREAM_X4;
+                            while (xok && xgot < xtot) {
+                                u32 blk = xtot - xgot;
+                                if (blk > xper) blk = xper;
+                                if (bulk_read_exact(fd, g_iq_buf, blk, 3000) != 0) { xok = 0; break; }
+                                for (u32 o = 0u; o < blk; o += xfb) {
+                                    const u32 *xh = (const u32 *)(const void *)(g_iq_buf + o);
+                                    if (xh[0] != 0x31463458u || xh[1] != xseq) xbad++;
+                                    xseq = xh[1] + 1u;
+                                    xlost += xh[2];
+                                }
+                                if (xgot == 0u)
+                                    write_file_atomic(ODJI_DIR "/x4test.tmp", ODJI_DIR "/x4test.bin", g_iq_buf, blk);
+                                xgot += blk;
+                            }
+                            u64 xus = now_us() - x0;
+                            if (xok) (void)bulk_read_exact(fd, (u8 *)xst, sizeof(xst), 3000);
+                            char xb[300], *xp = xb;
+                            xp = buf_str(xp, "[x4-test] frames="); xp = buf_u64(xp, xst[1]);
+                            xp = buf_str(xp, " bytes="); xp = buf_u64(xp, xgot);
+                            xp = buf_str(xp, " kB_per_s="); xp = buf_u64(xp, xus ? ((u64)xgot * 1000ULL) / xus : 0ULL);
+                            xp = buf_str(xp, " bad_hdr="); xp = buf_u64(xp, xbad);
+                            xp = buf_str(xp, " lost_samples="); xp = buf_u64(xp, xlost);
+                            xp = buf_str(xp, " copy_pm="); xp = buf_u64(xp, xst[3] ? ((u64)xst[4] * 1000ULL) / xst[3] : 0ULL);
+                            xp = buf_str(xp, " usb_pm="); xp = buf_u64(xp, xst[3] ? ((u64)xst[5] * 1000ULL) / xst[3] : 0ULL);
+                            xp = buf_str(xp, " max_backlog="); xp = buf_u64(xp, xst[6]);
+                            xp = buf_str(xp, " cached="); xp = buf_u64(xp, xst[7]);
+                            xp = buf_str(xp, xok ? " ok\n" : " FAILED\n");
+                            sys_write(1, xb, (size_t)(xp - xb));
                         } else if (starts_with(line, "usb-bench")) {
                             /* "usb-bench [MiB [zc [KiB]]]": how fast the hook moves bytes to us (its RX dump
                              * region as the source), read back synchronously in 1 MiB pieces. zc = 1: the
