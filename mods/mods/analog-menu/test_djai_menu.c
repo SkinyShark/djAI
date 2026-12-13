@@ -383,11 +383,14 @@ static void test_paint(void)
     CHECK((cv[5] & 0xFFFFFF) == 0xFFFFFF, "outside the window the wallpaper is plain");
     env.wall_px = NULL;
     free(white);
-    int eye = 0;
-    for (int y = DM_WIN_Y + 40; y < DM_WIN_Y + 140; y++)
-        for (int x = DM_WIN_X + 50 + DM_MARK_W; x < DM_WIN_X + 330; x++)
-            eye |= (cv[(long)y * DM_SCREEN_W + x] & 0xFFFFFF) == 0x040506u;
-    CHECK(eye, "the shark eye with its dark pupil sits beside the wordmark");
+    env.battery = 87; env.sd_gb = 114;
+    dm_paint(cv, &c, &s, &u, &env);
+    int lit = 0;
+    for (int y = DM_WIN_Y + 50; y < DM_WIN_Y + 100; y++)
+        for (int x = DM_WIN_X + DM_WIN_W - 260; x < DM_WIN_X + DM_WIN_W - 40; x++)
+            lit |= (cv[(long)y * DM_SCREEN_W + x] & 0xFFFFFF) == DM_ACCENT[0];
+    CHECK(lit, "the battery icon in the top bar is filled in the accent colour");
+    env.battery = -1;
     int teal = 0;
     for (int i = 0; i < DM_ACCENT_N; i++) {
         unsigned r = DM_ACCENT[i] >> 16 & 255, g = DM_ACCENT[i] >> 8 & 255, b = DM_ACCENT[i] & 255;
@@ -463,7 +466,6 @@ static int shot(int argc, char **argv)
     env.wall_px = wall;
     env.sd_gb = 114;
     env.battery = 87;
-    if (getenv("DM_EYE")) g_dm_eye = atoi(getenv("DM_EYE"));
     if (getenv("DM_WAIT")) { env.waiting = 1; env.video = 0; env.radio.state = DM_RADIO_SETUP; }
     if (getenv("DM_SHOW")) {                  /* 2 = radio screen, 3 = scan screen */
         env.show = atoi(getenv("DM_SHOW"));

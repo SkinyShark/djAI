@@ -5429,15 +5429,26 @@ int c_main(int argc, char **argv)
                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
             }
             /* Radio switched to analog but no picture (standby, or ready while the djAI menu
-             * is open): say hello every 4 s, so the hook stays awake and the next start or
-             * scan needs no switching. If it stopped answering, the status says so and the
-             * menu switches it again (quietly) the next time it opens. */
+             * is open): every 4 s fetch one short field of picture data. A plain ping is not
+             * enough: after some idle minutes the hook still answered it but the picture
+             * stream broke, and the next start had to switch the radio all over again. The
+             * fetch keeps the capture path busy, and if it breaks anyway the status says so
+             * at once, so the menu switches the radio again quietly the next time it opens. */
             if (g_rf_hooked && fd >= 0 && (idle_ticks % 80u) == 0u) {
+                static u32 s_keep_n;
                 struct odji_rsp krsp;
-                u32 kinfo[8] = {0};
-                if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &krsp, kinfo, sizeof(kinfo), 500) != 0 &&
-                    s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &krsp, kinfo, sizeof(kinfo), 1000) != 0) {
-                    out_str("[sdr] keepalive: hook stopped answering in standby\n");
+                int ok = s2_cmd(fd, CMD_IQ_STREAM_I8, 0u, 1u, RAW_IQ8_FIELD_BYTES, 0xffu,
+                                &krsp, g_iq_buf, sizeof(g_iq_buf), 1500) == 0 && krsp.len > 0;
+                if (!ok) {                       /* a second try after a breath */
+                    sleep_ms(200);
+                    ok = s2_cmd(fd, CMD_IQ_STREAM_I8, 0u, 1u, RAW_IQ8_FIELD_BYTES, 0xffu,
+                                &krsp, g_iq_buf, sizeof(g_iq_buf), 2000) == 0 && krsp.len > 0;
+                }
+                if (ok) {
+                    if ((s_keep_n++ % 15u) == 0u) out_str("[sdr] keepalive: picture path ok\n");
+                } else {
+                    out_str("[sdr] keepalive: picture path broke in standby, radio needs switching\n");
+                    s_keep_n = 0u;
                     close_sparrow2_bulk10(fd);
                     fd = -1;
                     g_rf_hooked = 0;

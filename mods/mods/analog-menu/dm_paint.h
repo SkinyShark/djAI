@@ -245,80 +245,32 @@ static void dm_veil(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int 
     }
 }
 
-/* The shark eye beside the wordmark, after a real one: a pale grey lid ring, a dark
- * groove, a grey iris with fine fibres, an upright dark pupil with a bright edge and
- * a wet glint. g_dm_eye 1 draws the pupil edge in the accent colour.
- * (cx, cy) is the centre, r the radius; drawn with 4 x 4 samples a pixel. */
-static int g_dm_eye = 0;
-
-static float dm_atan2(float y, float x)            /* good to a few tenths of a degree */
+/* Small line icons for what the DJI screen showed: a battery that fills, an SD card. */
+static void dm_icon_battery(uint32_t *cv, int x, int y, int pct, uint32_t line, uint32_t fill)
 {
-    float ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
-    float mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax;
-    if (mx == 0.0f) return 0.0f;
-    float t = mn / mx, t2 = t * t;
-    float a = ((-0.0464964749f * t2 + 0.15931422f) * t2 - 0.327622764f) * t2 * t + t;
-    if (ay > ax) a = 1.57079637f - a;
-    if (x < 0) a = 3.14159274f - a;
-    return y < 0 ? -a : a;
+    const int w = 40, h = 22, t = 3;
+    dm_box(cv, x, y, w, t, line, 255);
+    dm_box(cv, x, y + h - t, w, t, line, 255);
+    dm_box(cv, x, y, t, h, line, 255);
+    dm_box(cv, x + w - t, y, t, h, line, 255);
+    dm_box(cv, x + w, y + 7, 4, h - 14, line, 255);             /* the knob */
+    int inner = w - 2 * t - 4;
+    int lit = inner * (pct < 0 ? 0 : pct > 100 ? 100 : pct) / 100;
+    if (pct > 0 && lit < 3) lit = 3;
+    dm_box(cv, x + t + 2, y + t + 2, lit, h - 2 * t - 4, fill, 255);
 }
 
-static float dm_sin(float a)                       /* a smooth wave, any angle */
+static void dm_icon_sd(uint32_t *cv, int x, int y, uint32_t line)
 {
-    const float tau = 6.28318531f;
-    a -= tau * (float)(int)(a / tau);
-    if (a < 0) a += tau;
-    if (a > 3.14159274f) a -= tau;                  /* now -pi .. pi */
-    float b = 1.27323954f * a - 0.405284735f * a * (a < 0 ? -a : a);
-    return 0.225f * (b * (b < 0 ? -b : b) - b) + b;
-}
-
-static uint32_t dm_scale(uint32_t c, float f)
-{
-    if (f < 0) f = 0;
-    unsigned r = (unsigned)(((c >> 16) & 255) * f), g = (unsigned)(((c >> 8) & 255) * f), b = (unsigned)((c & 255) * f);
-    return (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (b > 255 ? 255 : b);
-}
-
-static void dm_eye(uint32_t *cv, int cx, int cy, int r, uint32_t mark, uint32_t ink)
-{
-    const float R = (float)r;
-    const uint32_t edge = g_dm_eye ? mark : 0xD8E0E4u;
-    for (int py = -r - 1; py <= r + 1; py++)
-        for (int px = -r - 1; px <= r + 1; px++) {
-            unsigned rs = 0, gs = 0, bs = 0, n = 0;
-            for (int sy = 0; sy < 4; sy++)
-                for (int sx = 0; sx < 4; sx++) {
-                    float x = px + (sx + 0.5f) / 4 - 0.5f, y = py + (sy + 0.5f) / 4 - 0.5f;
-                    float d2 = x * x + y * y;
-                    if (d2 > R * R) continue;
-                    float d = __builtin_sqrtf(d2) / R, ang = dm_atan2(y, x);
-                    float ex = x / (0.19f * R), ey = y / (0.52f * R);      /* the pupil */
-                    float rx = x / (0.27f * R), ry = y / (0.60f * R);      /* its bright edge */
-                    float gx = x - 0.24f * R, gy = y + 0.36f * R;          /* the glint */
-                    uint32_t c;
-                    if (gx * gx + gy * gy <= 0.0081f * R * R) c = ink;
-                    else if (d >= 0.78f) {                                  /* the pale lid ring */
-                        float top = 0.5f - 0.5f * y / R;                    /* 1 at the top, 0 below */
-                        float f = (0.62f + 0.38f * top) * (0.93f + 0.07f * dm_sin(ang * 38.0f));
-                        if (d > 0.93f) f *= 1.0f - (d - 0.93f) * 5.0f;      /* rounds off outside */
-                        c = dm_scale(0xC6D0D6u, f);
-                    } else if (d >= 0.70f) c = 0x14191Cu;                  /* the groove */
-                    else if (ex * ex + ey * ey <= 1.0f) c = 0x040506u;      /* the pupil */
-                    else if (rx * rx + ry * ry <= 1.0f) c = edge;
-                    else {                                                  /* the iris and its fibres */
-                        float t = (d - 0.30f) / 0.40f;
-                        float f = (1.05f - 0.40f * t) * (0.84f + 0.16f * dm_sin(ang * 52.0f + 2.5f * dm_sin(ang * 9.0f)));
-                        if (y < -0.30f * R) f *= 0.85f;                     /* shade of the upper lid */
-                        c = dm_scale(0x7E8A94u, f);
-                    }
-                    rs += (c >> 16) & 255; gs += (c >> 8) & 255; bs += c & 255; n++;
-                }
-            if (!n) continue;
-            int X = cx + px, Y = cy + py;
-            if (X < 0 || Y < 0 || X >= DM_SCREEN_W || Y >= DM_SCREEN_H) continue;
-            dm_dot(cv + (long)Y * DM_SCREEN_W + X, ((rs / n) << 16) | ((gs / n) << 8) | (bs / n), n * 255 / 16);
-        }
+    const int w = 24, h = 30, t = 3, cut = 9;
+    dm_box(cv, x, y + cut, t, h - cut, line, 255);              /* left */
+    dm_box(cv, x, y + h - t, w, t, line, 255);                  /* bottom */
+    dm_box(cv, x + w - t, y, t, h, line, 255);                  /* right */
+    dm_box(cv, x + cut, y, w - cut, t, line, 255);              /* top */
+    for (int i = 0; i <= cut; i++)                              /* the cut corner */
+        dm_box(cv, x + i, y + cut - i, t, t, line, 255);
+    for (int k = 0; k < 3; k++)                                 /* the contacts */
+        dm_box(cv, x + 10 + k * 4, y + 6, 2, 7, line, 255);
 }
 
 /* The cursor: a leaning bar behind the line. Fainter while the keys work elsewhere. */
@@ -348,20 +300,8 @@ static void dm_sidebar(const dm_view_t *v)
     int y = DM_WIN_Y;
     int awake = !v->u->inside && v->u->view == V_PAGES;
 
-    /* the wordmark, exactly as on the banner, and the shark eye beside it */
+    /* the wordmark, exactly as on the banner */
     dm_stamp(cv, v->sx + 50, y + 44, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
-    dm_eye(cv, v->sx + 50 + DM_MARK_W + 54, y + 44 + 34, 32, v->t.mark, v->t.ink);
-
-    /* what the DJI screen showed (it stays hidden while the menu is open) */
-    int sy = y + DM_WIN_H - 136 - 96;
-    char line[48];
-    if (v->env->sd_gb >= 0) snprintf(line, sizeof line, "SD card  %d GB free", v->env->sd_gb);
-    else snprintf(line, sizeof line, "No SD card");
-    dm_text(cv, v->sx + 50, sy, DM_S, line, v->env->sd_gb >= 0 ? v->t.soft : DM_AMBER);
-    if (v->env->battery >= 0) {
-        snprintf(line, sizeof line, "Goggles  %d %%", v->env->battery);
-        dm_text(cv, v->sx + 50, sy + 44, DM_S, line, v->env->battery > 15 ? v->t.soft : DM_AMBER);
-    }
 
     /* the chosen page: a solid fill in the mark colour, dark letters on it */
     for (int p = 0; p <= DM_PAGE_N; p++) {
@@ -396,8 +336,28 @@ static void dm_header(const dm_view_t *v, const char *title)
                       : v->env->waiting ? "Starting analog"
                       : v->c->analog ? (v->s->link ? "Analog live" : "Analog, no signal")
                       : ready ? "Analog ready" : "DJI O4";
-    dm_text_right(cv, right, y + 8, DM_S, state, v->c->analog || ready ? v->t.ink : v->t.soft);
-    int x = right - dm_text_w(DM_S, state) - 20;
+    /* The bar at the top: what the DJI screen showed (it stays hidden while the menu is
+     * open), right to left: goggles battery, SD card, then what the radio does. */
+    char t[32];
+    int x = right;
+    if (v->env->battery >= 0) {
+        int low = v->env->battery <= 15;
+        snprintf(t, sizeof t, "%d %%", v->env->battery);
+        dm_text_right(cv, x, y + 8, DM_S, t, low ? DM_AMBER : v->t.ink);
+        x -= dm_text_w(DM_S, t) + 14 + 44;
+        dm_icon_battery(cv, x, y + 9, v->env->battery, low ? DM_AMBER : v->t.soft, low ? DM_AMBER : v->t.mark);
+        x -= 44;
+    }
+    uint32_t sd_ink = v->env->sd_gb >= 0 ? v->t.ink : DM_AMBER;
+    if (v->env->sd_gb >= 0) snprintf(t, sizeof t, "%d GB free", v->env->sd_gb);
+    else snprintf(t, sizeof t, "No SD card");
+    dm_text_right(cv, x, y + 8, DM_S, t, sd_ink);
+    x -= dm_text_w(DM_S, t) + 14 + 24;
+    dm_icon_sd(cv, x, y + 5, v->env->sd_gb >= 0 ? v->t.soft : DM_AMBER);
+    x -= 44;
+
+    dm_text_right(cv, x, y + 8, DM_S, state, v->c->analog || ready ? v->t.ink : v->t.soft);
+    x -= dm_text_w(DM_S, state) + 20;
     dm_disc(cv, x, y + 16, 7, (v->c->analog && v->s->link) || ready ? v->t.mark : v->t.soft);
     if (v->s->recording) {
         x -= 34;
@@ -781,8 +741,7 @@ static void dm_scan_view(const dm_view_t *v)
     char t[64], big[4];
 
     dm_stamp(cv, x, y, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
-    dm_eye(cv, x + DM_MARK_W + 54, y + 34, 32, v->t.mark, v->t.ink);
-    dm_text(cv, x + DM_MARK_W + 150, y + 16, DM_L, "Scanning",
+    dm_text(cv, x + DM_MARK_W + 56, y + 16, DM_L, "Scanning",
             dm_mix(v->t.soft, v->t.ink, 60 + v->env->pulse * 195 / 255));
     if (sc->total > 0) snprintf(t, sizeof t, "%d of %d channels", sc->done, sc->total);
     else snprintf(t, sizeof t, "Starting");
