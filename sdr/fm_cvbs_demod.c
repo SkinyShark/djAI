@@ -11,6 +11,7 @@
  */
 
 #include "fm_cvbs_demod.h"
+#include "dj_watermark.h"
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -5256,3 +5257,5 @@ int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t c
 {
     return fm_cvbs_process_bb_i8(d, phase, count);
 }
+
+const char *fm_cvbs_build_tag(void) { return dj_prov_build(); }

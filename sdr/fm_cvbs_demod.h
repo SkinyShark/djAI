@@ -182,6 +182,8 @@ typedef enum {
 void fm_cvbs_set_picture(fm_cvbs_demod_t *d, cvbs_picture_t mode);
 /* the mode fm_cvbs_init gives every decoder from now on (a setting that outlives re-inits) */
 void fm_cvbs_set_picture_default(cvbs_picture_t mode);
+/* the decoder build's provenance tag */
+const char *fm_cvbs_build_tag(void);
 
 /* Receive-diversity combiner (two co-timed antenna chains -> one stream).
  * Both chains observe the same transmitter with independent noise. The chains
