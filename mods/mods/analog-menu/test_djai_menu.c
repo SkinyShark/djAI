@@ -118,14 +118,19 @@ static void test_fast_paths(void)
     key(DM_DOWN); key(DM_OK);
     CHECK(!strcmp(u.cmd[0], "search all"), "scan covers all 88 when set so");
 
-    /* analog live: open, OK records */
+    /* analog live: open, OK goes back to the picture, Down + OK records */
     fresh();
     c.analog = 1;
     dm_open(&u, &c, &env, 0);
-    CHECK(u.row[DM_FLY] == 1, "while live the menu opens on Record now");
+    CHECK(u.row[DM_FLY] == 0, "while live the menu opens on Back to the picture");
     int items[16];
     int n = dm_page_items(DM_FLY, &c, &env, items);
-    CHECK(n == 5 && items[0] == I_SCAN && items[1] == I_REC, "no way back to DJI on the Fly page while live");
+    CHECK(n == 6 && items[0] == I_GO && items[1] == I_SCAN && items[2] == I_REC &&
+          !strcmp(dm_title(I_GO, &c, &s), "Back to the picture"), "the first line leads back to the picture");
+    fx = key(DM_OK);
+    CHECK((fx & FX_CLOSE) && u.cmd_n == 0 && c.analog, "OK there only closes the menu, the picture keeps running");
+    dm_open(&u, &c, &env, 0);
+    key(DM_DOWN); key(DM_DOWN);
     fx = key(DM_OK);
     CHECK(!strcmp(u.cmd[0], "record-toggle") && (fx & FX_HAND_REC) && (fx & FX_CLOSE),
           "one press records and gets out of the way");
@@ -180,14 +185,14 @@ static void test_moving(void)
     /* Left / Right change a value in place */
     fresh();
     c.analog = 1;
-    u.row[DM_FLY] = 3;                       /* Channel (live: no Start analog line) */
+    u.row[DM_FLY] = 4;                       /* Channel */
     key(DM_RIGHT);
     CHECK(c.chan == 1 && !strcmp(u.cmd[0], "set-mode analog band R ch 2 freq 5695"), "Right: next channel, tuned at once");
     key(DM_LEFT); key(DM_LEFT);
     CHECK(c.chan == 0 && u.cmd_n == 0, "the value stops at its end, nothing is sent twice");
 
     /* OK opens the list */
-    u.row[DM_FLY] = 2;                       /* Band */
+    u.row[DM_FLY] = 3;                       /* Band */
     key(DM_OK);
     CHECK(u.view == V_LIST && u.item == I_BAND && u.pick == 4, "OK shows all options, cursor on the one set");
     key(DM_UP);
@@ -254,7 +259,7 @@ static void test_grid_and_clips(void)
     CHECK(c.band == 3 && c.chan == 2 && (fx & FX_SAVE) && u.cmd_n == 0 && u.note[0],
           "picking while analog is off only saves the channel");
     c.analog = 1;
-    u.row[DM_FLY] = 4;                       /* All channels while live */
+    u.row[DM_FLY] = 5;                       /* All channels while live */
     key(DM_OK); key(DM_DOWN);
     fx = key(DM_OK);
     CHECK(c.band == 4 && (fx & FX_CLOSE) && !strcmp(u.cmd[0], "set-mode analog band R ch 3 freq 5732"),
@@ -351,7 +356,9 @@ static void test_paint(void)
           cv[(long)(DM_WIN_Y - 1) * DM_SCREEN_W + 900] >> 24 == 255, "the whole screen is covered: DJI and video stay hidden");
     c.analog = 1; c.side = 0; u.view = V_PAGES; u.page = DM_FLY;
     dm_paint(cv, &c, &s, &u, &env);
-    CHECK((cv[(long)(DM_WIN_Y + 300) * DM_SCREEN_W + 1000] >> 24) == 255, "over the analog picture it is solid too");
+    CHECK((cv[(long)(DM_WIN_Y + 820) * DM_SCREEN_W + 900] >> 24) == 255 && (cv[0] >> 24) == 0 &&
+          (cv[(long)540 * DM_SCREEN_W + 40] >> 24) == 0,
+          "over the live picture the window is solid and the picture stays visible around it");
     c.analog = 0;
     uint32_t *white = malloc((size_t)DM_SCREEN_W * DM_SCREEN_H * 4);
     for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++) white[i] = 0xFFFFFF;

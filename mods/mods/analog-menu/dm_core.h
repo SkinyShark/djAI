@@ -379,6 +379,7 @@ static const char *dm_page_name(int page, const dm_cfg_t *c)
  * shows only while analog is off. */
 static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *out)
 {
+    (void)c;                     /* every page shows the same lines, live or not */
     static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, -1 };
     static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, -1 };
     static const int picture[] = { I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW,
@@ -391,7 +392,6 @@ static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *
     if (page < 0 || page >= DM_PAGE_N) return 0;
     for (const int *p = all[page]; *p >= 0; p++) {
         if (*p == I_OLED && !env->has_oled) continue;
-        if (*p == I_GO && c->analog) continue;
         out[n++] = *p;
     }
     return n;
@@ -412,7 +412,7 @@ static int dm_kind(int item)
 static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
 {
     switch (item) {
-    case I_GO:        return c->analog ? "Back to DJI O4" : "Start analog";
+    case I_GO:        return c->analog ? "Back to the picture" : "Start analog";
     case I_SCAN:      return "Scan and lock";
     case I_REC:       return s->recording ? "Stop recording" : "Record now";
     case I_BAND:      return "Band";
@@ -670,9 +670,10 @@ static const char *const DM_GAIN_WORD[5] = { "auto", "low", "med", "high", "max"
 static void dm_open(dm_ui_t *u, const dm_cfg_t *c, const dm_env_t *env, int show_clips)
 {
     memset(u, 0, sizeof *u);
+    (void)c;
     u->page = DM_FLY;
     u->inside = 1;
-    u->row[DM_FLY] = c->analog ? 1 : 0;          /* Record now / Start analog */
+    u->row[DM_FLY] = 0;                          /* Back to the picture / Start analog */
     if (show_clips && env->clip_n > 0) {
         u->page = DM_RECORD;
         u->row[DM_RECORD] = 2;
@@ -739,7 +740,7 @@ static void dm_do(int item, dm_cfg_t *c, const dm_status_t *s, dm_ui_t *u, long 
 {
     switch (item) {
     case I_GO:
-        if (c->analog) { dm_go_home(c, u); break; }
+        if (c->analog) { u->fx |= FX_CLOSE; break; }   /* the picture runs: just get out of its way */
         c->analog = 1;
         dm_tune(u, c);
         dm_send(u, "set-gain %s", DM_GAIN_WORD[c->gain]);

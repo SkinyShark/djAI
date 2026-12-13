@@ -27,6 +27,12 @@
 #define DM_WIN_Y 70
 #define DM_WIN_W 1600
 #define DM_WIN_H 940
+/* The dark veil reaches a little past the window; over the live picture only this
+ * part of the screen is ours (the picture stays visible around it). */
+#define DM_VEIL_X (DM_WIN_X - 60)
+#define DM_VEIL_Y (DM_WIN_Y - 40)
+#define DM_VEIL_W (DM_WIN_W + 120)
+#define DM_VEIL_H (DM_WIN_H + 80)
 #define DM_SIDE_W 400
 #define DM_ROW_H 76
 #define DM_LIST_H 62
@@ -223,13 +229,16 @@ static void dm_slant(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int
         dm_box(cv, x + (h - 1 - j) / 3, y + j, w - lean, 1, rgb, a);
 }
 
-/* No sheet at all: a dark veil with soft edges, darkest on the left. */
+/* No sheet at all: a dark veil, even all the way across, with soft edges only in its
+ * outer 60 pixels (callers make it a little larger than the window, so every word sits
+ * on the full dark). */
 static void dm_veil(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int a)
 {
+    const int edge = 60;
     for (int j = 0; j < h; j++) {
-        int ey = j < 60 ? j * 255 / 60 : (h - 1 - j < 60 ? (h - 1 - j) * 255 / 60 : 255);
+        int ey = j < edge ? j * 255 / edge : (h - 1 - j < edge ? (h - 1 - j) * 255 / edge : 255);
         for (int i = 0; i < w; i += 4) {
-            int ex = i < 90 ? i * 255 / 90 : (i > w * 2 / 3 ? (w - i) * 255 / (w / 3) : 255);
+            int ex = i < edge ? i * 255 / edge : (w - 1 - i < edge ? (w - 1 - i) * 255 / edge : 255);
             int k = a * ex / 255 * ey / 255;
             dm_box(cv, x + i, y + j, 4, 1, rgb, k);
         }
@@ -432,7 +441,7 @@ static void dm_row(const dm_view_t *v, int item, int y, int here)
     uint32_t *cv = v->cv;
     int kind = dm_kind(item);
     int awake = here && v->u->inside;
-    int leaving = (item == I_GO && v->c->analog) || item == I_REMOVE;
+    int leaving = item == I_REMOVE;
     uint32_t mark = leaving ? DM_AMBER : v->t.mark;
     int left = v->px + 22, right = v->px + v->pw - 56;
     int ty = y + 24;
@@ -784,6 +793,12 @@ static void dm_scan_view(const dm_view_t *v)
 /* ------------------------------------------------------------ the window -- */
 
 /* Clears the window's place on the canvas and draws the menu into it. */
+/* The menu over the live picture (not a busy screen): only the window is covered. */
+static int dm_over_video(const dm_cfg_t *c, const dm_env_t *env)
+{
+    return c->analog && env->show != DM_SHOW_RADIO && env->show != DM_SHOW_SCAN;
+}
+
 static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, const dm_ui_t *u,
                      const dm_env_t *env)
 {
@@ -795,13 +810,20 @@ static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, cons
     v.px = c->side ? DM_WIN_X : DM_WIN_X + DM_SIDE_W;
     v.pw = DM_WIN_W - DM_SIDE_W;
 
-    /* The whole screen is ours: our wallpaper hides the DJI screen and the video. */
-    for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++)
-        cv[i] = 0xFF000000u | (env->wall_px ? env->wall_px[i] & 0xFFFFFFu : DM_GROUND);
-
-    g_dm_shade = (100 - solid) * 3;                       /* a shadow under the letters at the soft edges */
-    int a = 255 * solid / 100;
-    dm_veil(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, v.t.ground, a < 235 ? a : 235);
+    if (dm_over_video(c, env)) {
+        /* Over the live picture: the picture stays visible around the window, the window
+         * itself is solid dark so every word reads. */
+        memset(cv, 0, (size_t)DM_SCREEN_W * DM_SCREEN_H * 4);
+        g_dm_shade = 0;
+        dm_veil(cv, DM_VEIL_X, DM_VEIL_Y, DM_VEIL_W, DM_VEIL_H, v.t.ground, 255);
+    } else {
+        /* Over the DJI home: the whole screen is ours, our wallpaper hides the DJI screen. */
+        for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++)
+            cv[i] = 0xFF000000u | (env->wall_px ? env->wall_px[i] & 0xFFFFFFu : DM_GROUND);
+        g_dm_shade = (100 - solid) * 3;                   /* a shadow under the letters at the soft edges */
+        int a = 255 * solid / 100;
+        dm_veil(cv, DM_VEIL_X, DM_VEIL_Y, DM_VEIL_W, DM_VEIL_H, v.t.ground, a < 235 ? a : 235);
+    }
     if (busy) {
         if (env->show == DM_SHOW_RADIO) dm_radio_view(&v);
         else dm_scan_view(&v);

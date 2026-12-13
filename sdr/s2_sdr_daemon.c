@@ -5419,6 +5419,22 @@ int c_main(int argc, char **argv)
             if ((++idle_ticks % 20u) == 0u) {
                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
             }
+            /* Radio switched to analog but no picture (standby, or ready while the djAI menu
+             * is open): say hello every 4 s, so the hook stays awake and the next start or
+             * scan needs no switching. If it stopped answering, the status says so and the
+             * menu switches it again (quietly) the next time it opens. */
+            if (g_rf_hooked && fd >= 0 && (idle_ticks % 80u) == 0u) {
+                struct odji_rsp krsp;
+                u32 kinfo[8] = {0};
+                if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &krsp, kinfo, sizeof(kinfo), 500) != 0 &&
+                    s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &krsp, kinfo, sizeof(kinfo), 1000) != 0) {
+                    out_str("[sdr] keepalive: hook stopped answering in standby\n");
+                    close_sparrow2_bulk10(fd);
+                    fd = -1;
+                    g_rf_hooked = 0;
+                    write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                }
+            }
             sleep_ms(50);
         }
     }

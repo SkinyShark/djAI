@@ -33,6 +33,10 @@
 #include <sys/system_properties.h>
 #endif
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 #include "api.h"
 #include "dm_paint.h"
 
@@ -92,6 +96,7 @@ static long g_scan_asked_at;
 static volatile unsigned long g_rev = 1;
 static unsigned long g_painted_rev;
 static unsigned long g_mixed_rev;   /* painted picture last put over the DJI screen */
+static int g_show_video;             /* the shown picture is the menu over the live picture */
 
 /* The DJI screen planes, and what lay under the window before we covered it. */
 static unsigned long g_plane[MAX_PLANES];
@@ -378,6 +383,34 @@ static void find_planes(void)
 static uint32_t *plane_row(int i, int y) { return (uint32_t *)g_plane[i] + (long)y * DM_SCREEN_W; }
 
 
+/* Lay one row of the canvas (src) over dst. */
+static void lay_over(uint32_t *dst, const uint32_t *src, int n)
+{
+    int x = 0;
+#ifdef __ARM_NEON
+    const uint16x8_t round = vdupq_n_u16(128);
+    for (; x + 8 <= n; x += 8) {
+        uint8x8x4_t s = vld4_u8((const uint8_t *)(src + x));
+        uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + x));
+        uint8x8_t a = s.val[3], keep = vmvn_u8(a);
+        for (int k = 0; k < 3; k++) {
+            uint16x8_t m = vmlal_u8(vmlal_u8(round, s.val[k], a), d.val[k], keep);
+            d.val[k] = vshrn_n_u16(vsraq_n_u16(m, m, 8), 8);    /* divide by 255 */
+        }
+        d.val[3] = vdup_n_u8(255);
+        vst4_u8((uint8_t *)(dst + x), d);
+    }
+#endif
+    for (; x < n; x++) {
+        uint32_t s = src[x], d = dst[x], a = s >> 24, keep = 255 - a, o = 0xFF000000u;
+        for (int sh = 0; sh < 24; sh += 8) {
+            uint32_t m = ((s >> sh) & 255) * a + ((d >> sh) & 255) * keep + 128;
+            o |= ((m + (m >> 8)) >> 8) << sh;
+        }
+        dst[x] = o;
+    }
+}
+
 /* Before each display push: put the menu back over whatever DJI drew. */
 static void before_push(void)
 {
@@ -416,6 +449,7 @@ static void refresh(void)
 
     pthread_mutex_lock(&g_lock);
     uint32_t *t = g_show; g_show = g_spare; g_spare = t;
+    g_show_video = dm_over_video(&c, &g_env);
     g_open = 1;
     g_painted_rev = rev;
     pthread_mutex_unlock(&g_lock);
@@ -490,13 +524,20 @@ ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride
     if (!fb || stride < DM_SCREEN_W) return 0;
     pthread_mutex_lock(&g_lock);
     if (!g_open || !g_show) { pthread_mutex_unlock(&g_lock); return 0; }
-    for (int j = 0; j < DM_SCREEN_H; j++)           /* the menu is solid: it hides the video */
-        memcpy(fb + (long)j * stride, g_show + (long)j * DM_SCREEN_W, (size_t)DM_SCREEN_W * 4);
+    int rx = 0, ry = 0, rw = DM_SCREEN_W, rh = DM_SCREEN_H;
+    if (g_show_video) {                             /* the window over the picture, picture around */
+        rx = DM_VEIL_X; ry = DM_VEIL_Y; rw = DM_VEIL_W; rh = DM_VEIL_H;
+        for (int j = 0; j < rh; j++)
+            lay_over(fb + (long)(ry + j) * stride + rx, g_show + (long)(ry + j) * DM_SCREEN_W + rx, rw);
+    } else {                                        /* a busy screen: all of it is ours */
+        for (int j = 0; j < DM_SCREEN_H; j++)
+            memcpy(fb + (long)j * stride, g_show + (long)j * DM_SCREEN_W, (size_t)DM_SCREEN_W * 4);
+    }
     pthread_mutex_unlock(&g_lock);
-    if (x) *x = 0;
-    if (y) *y = 0;
-    if (w) *w = DM_SCREEN_W;
-    if (h) *h = DM_SCREEN_H;
+    if (x) *x = rx;
+    if (y) *y = ry;
+    if (w) *w = rw;
+    if (h) *h = rh;
     return 1;
 }
 
