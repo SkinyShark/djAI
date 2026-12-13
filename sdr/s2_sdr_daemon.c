@@ -5033,12 +5033,16 @@ int c_main(int argc, char **argv)
                             { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
                             g_play_gen++;
                         } else if (starts_with(line, "capture")) {
-                            if (fd >= 0 && s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, 0x0cu, 0xffffu,
+                            /* "capture [mask]": receiver chain mask 1..15 (decimal), default 12 = chains 2+3 */
+                            s32 cm = (line[7] == ' ') ? parse_dec(line + 8) : 12;
+                            if (cm < 1 || cm > 15) cm = 12;
+                            if (fd >= 0 && s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, (u32)cm, 0xffffu,
                                        &rsp, g_iq_buf, sizeof(g_iq_buf), 5000) == 0) {
                                 char cpath[96], *cp = cpath;
                                 cp = buf_str(cp, ODJI_DIR "/capture_");
                                 cp = buf_u64(cp, cur_freq);
-                                cp = buf_str(cp, "MHz.iq");
+                                if (cm != 12) { cp = buf_str(cp, "MHz_m"); cp = buf_u64(cp, (u64)cm); cp = buf_str(cp, ".iq"); }
+                                else cp = buf_str(cp, "MHz.iq");
                                 write_file_atomic(ODJI_DIR "/capture.tmp", cpath, g_iq_buf, rsp.len);
                             }
                         }
