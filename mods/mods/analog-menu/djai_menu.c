@@ -341,7 +341,15 @@ static void measure_rec_rate(const char *dir, const int *clip, int n)
     }
 }
 
-static int newest_first(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
+/* Newest first by when it was recorded: the receiver reuses free numbers, so a new clip
+ * can have a lower number than an old one. */
+typedef struct { int num; long long when; } clip_age_t;
+static int newest_first(const void *a, const void *b)
+{
+    const clip_age_t *x = a, *y = b;
+    if (x->when != y->when) return x->when < y->when ? 1 : -1;
+    return y->num - x->num;
+}
 
 /* Ask the receiver for a fresh list of clips and wait for it (up to 1 s). */
 /* The recordings on the card: djAI_NNNN.avi in DCIM/djAI. Read straight from the card,
@@ -352,6 +360,7 @@ static void find_clips(void)
 {
     static const char *const dirs[] = { "/mnt/media_rw/sdcard0/DCIM/djAI", "/sdcard/DCIM/djAI" };
     command("play-list");
+    static clip_age_t age[DM_CLIP_MAX];
     g_env.clip_n = 0;
     for (unsigned d = 0; d < sizeof dirs / sizeof dirs[0] && g_env.clip_n == 0; d++) {
         DIR *dir = opendir(dirs[d]);
@@ -369,15 +378,17 @@ static void find_clips(void)
             struct stat st;
             snprintf(path, sizeof path, "%s/%s", dirs[d], n);
             if (!ok || num <= 0 || stat(path, &st) != 0 || st.st_size < 16 * 1024) continue;
-            g_env.clip[g_env.clip_n++] = num;
+            age[g_env.clip_n].num = num;
+            age[g_env.clip_n].when = (long long)st.st_mtime;
+            g_env.clip_n++;
         }
         closedir(dir);
         if (g_env.clip_n > 0) {
-            qsort(g_env.clip, (size_t)g_env.clip_n, sizeof g_env.clip[0], newest_first);
+            qsort(age, (size_t)g_env.clip_n, sizeof age[0], newest_first);
+            for (int i = 0; i < g_env.clip_n; i++) g_env.clip[i] = age[i].num;
             measure_rec_rate(dirs[d], g_env.clip, g_env.clip_n);
         }
     }
-    qsort(g_env.clip, (size_t)g_env.clip_n, sizeof g_env.clip[0], newest_first);
     g_thumb_clip = -1;
     g_env.thumb = NULL;
 }

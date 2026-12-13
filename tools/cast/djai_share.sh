@@ -26,6 +26,7 @@ log() { echo "share: $*"; echo "$(date '+%H:%M:%S') $*" >> "$W/share.log"; }
 # off with a reason, unless a step already gave a more exact one
 fail() {
     wifi_off
+    stop_pid "$O/cast.pid"
     grep -q '^error=' "$O/share.state" 2>/dev/null || state "mode=off" "error=$1"
     exit 1
 }
