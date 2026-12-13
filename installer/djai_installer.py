@@ -55,6 +55,8 @@ else:
     HERE = Path(__file__).resolve().parent
     REPO = HERE.parent
 INSTALLER_PY = HERE / "installer.py"
+ANALOG_DEPLOY = HERE / "analog_deploy.py"   # cross-platform RAM deploy (Py port)
+EP_RUN = REPO / "tools" / "eyepiece" / "ep_run.py"  # screen->goggles cast (Py port)
 RAM_SCRIPT = REPO / "sdr" / "odji_analog_start.sh"
 ASSETS = HERE / "assets"
 
@@ -94,6 +96,19 @@ if _deps is not None:
             os.environ["PATH"] = str(_bd) + os.pathsep + os.environ.get("PATH", "")
     except Exception:
         pass
+
+# Turnkey binaries shipped inside the frozen app (adb.exe + its DLLs, toolya.exe,
+# ...) live under tools/bin in _MEIPASS. Put that on PATH NOW so the GUI's own
+# shutil.which("adb") and every child process find them with no runtime download
+# -- on Windows there is no Homebrew fallback, so a bundled adb is what makes the
+# app work out of the box.
+if getattr(sys, "frozen", False):
+    for _bbd in (REPO / "tools" / "bin", REPO / "bin"):
+        try:
+            if _bbd.is_dir() and str(_bbd) not in os.environ.get("PATH", "").split(os.pathsep):
+                os.environ["PATH"] = str(_bbd) + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
 
 # ----------------------------------------------------------------------------
 # djAI palette (same teal family as the home wallpaper / theme).
@@ -316,6 +331,46 @@ if getattr(sys, "frozen", False):
     PY = '"%s" --run-py' % sys.executable
     USB_PY = PY
     TOOLPY_CMD = PY
+
+
+def py_argv(script, *args):
+    """argv LIST to run a bundled Python script as a subprocess -- in a frozen
+    app (via djai_app.py's --run-py) or from a dev checkout. Unlike PY (a shell
+    STRING with the flag baked in), this is a proper list for cmd steps that run
+    with shell=False, so it needs no /bin/sh and works identically on Windows."""
+    exe = sys.executable or "python3"
+    if getattr(sys, "frozen", False):
+        return [exe, "--run-py", str(script), *args]
+    return [exe, str(script), *args]
+
+
+# Hide the console window Windows would otherwise flash for a cleanup subprocess.
+_NOWIN = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+
+
+def _kill_proc_tree(proc, hard=False):
+    """Terminate a child process AND its descendants, cross-platform.
+    Windows: taskkill /T walks the whole tree, so a step's adb / --run-py /
+    media children die with it (os.killpg does not exist there). POSIX: kill the
+    process group the child leads (steps start with start_new_session=True)."""
+    if not proc:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           timeout=6, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, **_NOWIN)
+            return
+        import signal
+        os.killpg(os.getpgid(proc.pid),
+                  signal.SIGKILL if hard else signal.SIGTERM)
+    except Exception:
+        try:
+            proc.kill() if hard else proc.terminate()
+        except Exception:
+            pass
+
+
 if _LOGF is not None:
     try:
         _LOGF.write("# GUI python : %s\n# USB  python : %s\n# tool python: %s\n"
@@ -432,6 +487,21 @@ def STAGE_FROM_MAIN(run_cmd):
     )
 
 
+# Permanent install / uninstall dispatch. installer.py is already cross-platform
+# (pyusb DUML + adb, bundled payload), so on Windows we run it straight from the
+# bundle -- the only non-portable part was STAGE_FROM_MAIN's /bin/sh staging that
+# fetches the goggles code from main (git/curl/tar), which cmd.exe cannot run.
+# macOS keeps that staging, so its from-main install behaviour is unchanged;
+# Windows installs the version the app ships, exactly like "Test analog" does.
+if sys.platform == "win32":
+    _INSTALL_RUN = {"cmd": py_argv(INSTALLER_PY, "--yes")}
+    _UNINSTALL_RUN = {"cmd": py_argv(INSTALLER_PY, "--uninstall", "--yes")}
+else:
+    _INSTALL_RUN = {"shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --yes")}
+    _UNINSTALL_RUN = {
+        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --uninstall --yes")}
+
+
 STEPS = {
     "auto_connect": {
         "label": "▶  Start analog (guided)  —  djAI onto the goggles",
@@ -498,14 +568,10 @@ STEPS = {
         # start uses -- so "Test analog" works on its own instead of silently
         # needing the guided button. Permissive is RAM-only; a reboot restores it.
         "needs_toolya": True,
-        "pre_shell": (
-            'adb kill-server >/dev/null 2>&1; "{TOOLYA}" selinux permissive --yes; '
-            'adb start-server >/dev/null 2>&1; sleep 2; adb reconnect >/dev/null 2>&1; sleep 1; '
-            'if [ "$(adb get-state 2>/dev/null)" != "device" ]; then '
-            'echo "[!] ADB dropped after setting SELinux Permissive (normal on these goggles)."; '
-            'echo "[!] Replug the USB-C cable once, then click Test analog again."; exit 7; fi'
-        ),
-        "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh"),
+        # Cross-platform: a Python driver (sets SELinux Permissive via toolya,
+        # then pushes the bundled payload + runs the goggles-side bring-up over
+        # adb). Replaces the old /bin/sh host script so it runs on Windows too.
+        "cmd": py_argv(ANALOG_DEPLOY, "start"),
         "success": ["session ready", "ready"],
         "on_success": card(
             "djAI is running (RAM)",
@@ -525,7 +591,7 @@ STEPS = {
         # stops the running daemon and reverts RF + UI right away without a reboot.
         # Harmless if nothing is running (pkill || true). Not for /vendor installs:
         # those use Uninstall.
-        "shell": STAGE_FROM_MAIN("exec /bin/sh sdr/odji_analog_start.sh --stop"),
+        "cmd": py_argv(ANALOG_DEPLOY, "stop"),
         "success": ["restored", "stock", "done"],
         "on_success": card(
             "Reverted to stock O4",
@@ -538,7 +604,7 @@ STEPS = {
     "install": {
         "label": "3  Install djAI  (permanent)",
         "desc":  "Write permanently to /vendor. Survives a restart.",
-        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --yes"),
+        **_INSTALL_RUN,
         "success": ["installation complete", "installed", "success"],
         "on_success": card(
             "Installed — now restart",
@@ -555,7 +621,7 @@ STEPS = {
     "reinstall": {
         "label": "Repair / reinstall",
         "desc":  "Repair the permanent /vendor install (files, SELinux, crash guard).",
-        "cmd":   [USB_PY, str(INSTALLER_PY), "--reinstall", "--yes"],
+        "cmd":   py_argv(INSTALLER_PY, "--reinstall", "--yes"),
         "success": ["complete", "installed", "success", "repair"],
         "on_success": card(
             "Repaired — restart",
@@ -566,7 +632,7 @@ STEPS = {
     "uninstall": {
         "label": "Uninstall  (100% stock)",
         "desc":  "Remove the permanent /vendor install, restore stock (not for RAM).",
-        "shell": STAGE_FROM_MAIN("exec {PY} installer/installer.py --uninstall --yes"),
+        **_UNINSTALL_RUN,
         "success": ["stock", "restored", "uninstall", "complete"],
         "on_success": card(
             "Uninstalled — restart",
@@ -678,13 +744,12 @@ STEPS = {
         "label": "Computer screen to goggles  (PC → goggles, live)",
         "desc":  "Computer screen live into the goggles (eyepiece, up to 100 fps).",
         "needs": ["ffmpeg"],
-        "pre_clean": ('pkill -f "ep_send.py" 2>/dev/null; '
-                      'pkill -f "eyepiece_start.sh" 2>/dev/null; '
-                      'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation" '
-                      '2>/dev/null; '
-                      'adb forward --remove tcp:42420 2>/dev/null; true'),
-        "pre_shell": ENSURE_READY,
-        "shell": "/bin/bash tools/eyepiece/eyepiece_start.sh",
+        # Python port of eyepiece_start.sh (ep_run.py): cross-platform, so this
+        # runs on Windows too -- it pushes the on-device bridge, forwards the EP
+        # port and streams this computer's screen (gdigrab+libx264 on Windows,
+        # avfoundation+videotoolbox on macOS). Needs analog/permissive already
+        # running, so start "Test analog" (or "Start analog") first.
+        "cmd": py_argv(EP_RUN),
         "trust_rc": True,
         "stoppable": True,
         # Stay in the djAI.app session so macOS names the screen-recording
@@ -936,7 +1001,7 @@ def build_gui():
     except Exception:
         pass
     head = tk.Frame(root, bg=C_BG)
-    head.pack(fill="x", padx=PAD, pady=(22, 10))
+    head.pack(fill="x", padx=PAD, pady=(12, 6))
     try:
         root._imgs["logo"] = tk.PhotoImage(file=str(ASSETS / "djai_logo.png"))
         tk.Label(head, image=root._imgs["logo"], bg=C_BG, bd=0).pack(
@@ -983,7 +1048,7 @@ def build_gui():
 
     # ---- activity bar: moves while a step is running -----------------------
     bar = tk.Canvas(root, height=3, bg=C_PANEL, highlightthickness=0, bd=0)
-    bar.pack(fill="x", padx=PAD, pady=(0, 14))
+    bar.pack(fill="x", padx=PAD, pady=(0, 8))
     bar_st = {"x": 0.0}
 
     def bar_tick():
@@ -1055,7 +1120,7 @@ def build_gui():
     def hide_card():
         card_fr.pack_forget()
         if not hero_cv.winfo_ismapped():      # the big start button comes back
-            hero_fr.config(height=96)
+            hero_fr.config(height=82)
             hero_cv.pack(fill="x")
 
     def show_card(c):
@@ -1149,7 +1214,7 @@ def build_gui():
         badge, title = TILE_UI.get(key, ("•", STEPS[key]["label"].strip()))
         desc = HERO_DESC if kind == "hero" else SHORT_DESC.get(
             key, STEPS[key].get("desc", ""))
-        h = {"hero": 96, "tile": 106, "mini": 54}[kind]
+        h = {"hero": 82, "tile": 92, "mini": 52}[kind]
         cv = tk.Canvas(parent, height=h, bg=_bg_of(parent),
                        highlightthickness=0, bd=0, cursor="hand2")
         st = {"hover": False}
@@ -1252,7 +1317,7 @@ def build_gui():
                 padx=(0 if i == 0 else 6, 0 if i == len(keys) - 1 else 6))
         return row
 
-    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=96)
+    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=82)
     hero_fr.pack(fill="x")
     hero_cv = make_tile(hero_fr, "auto_connect", "hero")
     hero_cv.pack(fill="x")
@@ -1297,7 +1362,7 @@ def build_gui():
                        highlightbackground=C_LINE)
     log_box.pack(fill="both", expand=True)
     log_txt = tk.Text(log_box, bg=C_DEEP, fg=C_TEXT, font=f_mono,
-                      relief="flat", wrap="word", height=9,
+                      relief="flat", wrap="word", height=6,
                       insertbackground=C_TEXT, padx=16, pady=12,
                       spacing1=2, spacing3=2, highlightthickness=0, bd=0)
     log_txt.pack(fill="both", expand=True)
@@ -1385,6 +1450,8 @@ def build_gui():
             except Exception:
                 pass
         home = Path.home()
+        # On Windows the binary is toolya.exe; try that suffix first, then bare.
+        _sfx = (".exe", "") if sys.platform == "win32" else ("",)
         for cand in (
             REPO / "tools" / "bin" / "toolya",      # bundled with the app
             REPO / "vendor" / "toolya",
@@ -1393,9 +1460,11 @@ def build_gui():
             home / "dji-goggles3-pc-display" / "bin" / "toolya",
             home / "Downloads" / "dji-goggles3-pc-display" / "bin" / "toolya",
         ):
-            if cand.exists():
-                return str(cand)
-        return shutil.which("toolya") or ""
+            for _s in _sfx:
+                c = cand.parent / (cand.name + _s)
+                if c.exists():
+                    return str(c)
+        return shutil.which("toolya") or shutil.which("toolya.exe") or ""
     toolya_path = resolve_toolya()
     run_env = dict(os.environ)
     # The goggles code shipped inside the app (bundle) / repo (dev): STAGE_FROM_MAIN
@@ -1445,7 +1514,7 @@ def build_gui():
         proc = subprocess.Popen(
             spec, shell=is_shell, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(REPO),
-            env=run_env, start_new_session=new_session)
+            env=run_env, start_new_session=new_session, **_NOWIN)
         running["proc"] = proc
         try:
             for ln in proc.stdout:
@@ -1627,7 +1696,7 @@ def build_gui():
                         ["adb", "shell", "mkdir -p /data/local/tmp/odji/wifi && "
                          "umask 077 && cat > /data/local/tmp/odji/wifi/join.conf && echo SAVED"],
                         input=f"ssid={ssid}\npsk={psk}\n".encode("utf-8"),
-                        capture_output=True, timeout=10, env=run_env)
+                        capture_output=True, timeout=10, env=run_env, **_NOWIN)
                     ok = b"SAVED" in (r.stdout or b"")
                 except Exception:
                     ok = False
@@ -1706,9 +1775,9 @@ def build_gui():
                                 "Launch this app from inside the djAI repo."],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
-            if step_key == "ramtest" and not RAM_SCRIPT.exists():
-                show_card(card("RAM script missing",
-                               [f"Expected: {RAM_SCRIPT}"],
+            if step_key == "ramtest" and not ANALOG_DEPLOY.exists():
+                show_card(card("RAM deploy missing",
+                               [f"Expected: {ANALOG_DEPLOY}"],
                                color=C_ERR, buttons=(("OK", "dismiss"),)))
                 return
             if step.get("needs_toolya") and not toolya_path \
@@ -1980,24 +2049,12 @@ def build_gui():
                 pass
             root.after(2500, lambda: _sweep("KILL"))  # harmless if already gone
             return
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        _kill_proc_tree(proc)
 
         def _hard():
             p = running.get("proc")
             if p and p.poll() is None:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except Exception:
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
+                _kill_proc_tree(p, hard=True)
         root.after(2500, _hard)
 
     # ---- card button actions ---------------------------------------------
@@ -2145,7 +2202,7 @@ def build_gui():
         def _check():
             try:
                 r = subprocess.run(["adb", "get-state"], capture_output=True,
-                                   text=True, timeout=4, env=run_env)
+                                   text=True, timeout=4, env=run_env, **_NOWIN)
                 adb_state = (r.stdout or "").strip()
             except Exception:
                 adb_state = ""
@@ -2162,12 +2219,12 @@ def build_gui():
                          '[ -e $f ] || continue; '
                          'age=$(( $(date +%s) - $(stat -c %Y $f) )); rm -f $f; '
                          '[ "$age" -lt 60 ] && echo "WANT $f"; done; true'],
-                        capture_output=True, text=True, timeout=4, env=run_env)
+                        capture_output=True, text=True, timeout=4, env=run_env, **_NOWIN)
                     if "djai-want-view" in (w.stdout or ""):
                         # "Share my picture › Through the cable": the goggles serve the
                         # analog picture on port 80; bring it here (8080) and open it.
                         subprocess.run(["adb", "forward", "tcp:8080", "tcp:80"],
-                                       capture_output=True, timeout=4, env=run_env)
+                                       capture_output=True, timeout=4, env=run_env, **_NOWIN)
 
                         def _view():
                             import webbrowser
@@ -2200,27 +2257,51 @@ def build_gui():
         # step's process group, then sweep this app's own video helpers and drop
         # its adb forwards. (A fresh launch's pre_clean also sweeps, so leftovers
         # can neither linger past close nor pile up across runs.)
+        proc = running.get("proc")
+        if proc and proc.poll() is None:
+            _kill_proc_tree(proc, hard=True)   # the running step + its children
         try:
-            proc = running.get("proc")
-            if proc and proc.poll() is None:
-                import signal
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            pass
-        try:
-            subprocess.run(
-                'pkill -f "g3_mirror.py"; pkill -f "ffplay -hide_banner"; '
-                'pkill -f "ep_send.py"; pkill -f "eyepiece_start.sh"; '
-                'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation"; '
-                'adb forward --remove-all',
-                shell=True, timeout=5, env=run_env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if sys.platform == "win32":
+                # Media helpers (if any) + drop adb forwards + stop the adb server
+                # this app started (it reparents, so taskkill /T above misses it).
+                # Drop forwards + ask the adb server to stop gracefully first.
+                for _args in (["forward", "--remove-all"], ["kill-server"]):
+                    subprocess.run(["adb", *_args], timeout=6, env=run_env,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, **_NOWIN)
+                # Then force-kill this app's video helpers AND the adb server
+                # daemon. `adb kill-server` can return before the adb.exe process
+                # is actually gone, and that process keeps AdbWinApi.dll /
+                # AdbWinUsbApi.dll loaded -- so adb.exe must really exit, or it
+                # (and the DLLs) linger after the window closes.
+                for _img in ("ffplay.exe", "ffmpeg.exe", "adb.exe"):
+                    subprocess.run(["taskkill", "/F", "/T", "/IM", _img], timeout=5,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, **_NOWIN)
+            else:
+                subprocess.run(
+                    'pkill -f "g3_mirror.py"; pkill -f "ffplay -hide_banner"; '
+                    'pkill -f "ep_send.py"; pkill -f "eyepiece_start.sh"; '
+                    'pkill -f "ffmpeg -hide_banner -loglevel error -f avfoundation"; '
+                    'adb forward --remove-all',
+                    shell=True, timeout=5, env=run_env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
         try:
             root.destroy()
         except Exception:
             pass
+        # Guarantee the process itself exits so nothing lingers in Task Manager
+        # (a stray child handle or a tk after-callback can otherwise keep the
+        # frozen Windows app alive after the window closes).
+        if sys.platform == "win32":
+            try:
+                if _LOGF is not None:
+                    _LOGF.flush()
+            except Exception:
+                pass
+            os._exit(0)
 
     # Size the window to actually HOLD its content so nothing has to be scrolled
     # just to reveal the ACTIVITY log: grow the window by however much the content
@@ -2228,7 +2309,12 @@ def build_gui():
     # then only engages on a screen too short to fit everything -- never on a
     # normal display. (macOS/Aqua ignores maxsize, so we set geometry explicitly.)
     root.update_idletasks()
-    _cap_h = max(620, _scrh - 80)
+    # Leave room for the OS chrome so the window fits the usable WORK AREA, not
+    # the raw screen: Windows has a taskbar + title bar (and DPI scaling makes the
+    # logical screen short), macOS only the menu bar. Otherwise the bottom of the
+    # page sits under the taskbar and merely looks like it needs scrolling.
+    _margin = 112 if sys.platform == "win32" else 80
+    _cap_h = max(560, _scrh - _margin)
     for _ in range(3):
         try:
             _overflow = mid.winfo_reqheight() - mid_canvas.winfo_height()
@@ -2236,11 +2322,25 @@ def build_gui():
             _overflow = 0
         if _overflow > 1 and _winh < _cap_h:
             _winh = min(_cap_h, _winh + _overflow)
-            root.geometry(f"920x{_winh}+60+24")
+            root.geometry(f"920x{_winh}+60+16")
             root.update_idletasks()
         else:
             break
-    root.geometry(f"920x{_winh}+60+24")
+    # If the page STILL overflows (a short or heavily DPI-scaled screen), shrink
+    # the one elastic element -- the ACTIVITY log -- so the page fits WITHOUT ever
+    # scrolling, which the fixed tiles must never do. The tiles keep their padding.
+    try:
+        root.update_idletasks()
+        _ov = mid.winfo_reqheight() - mid_canvas.winfo_height()
+        if _ov > 1:
+            _lh = int(log_txt.cget("height"))
+            _line = max(12, log_txt.winfo_reqheight() // max(1, _lh))
+            _drop = (_ov + _line - 1) // _line
+            log_txt.config(height=max(3, _lh - _drop))
+            root.update_idletasks()
+    except Exception:
+        pass
+    root.geometry(f"920x{_winh}+60+16")
     root.maxsize(3000, _winh)
 
     root.protocol("WM_DELETE_WINDOW", on_close)

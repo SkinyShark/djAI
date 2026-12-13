@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-# Minimaler eyepiece-PC-Sender: Mac-Screen -> ffmpeg H.264 (1920x1080, AnnexB mit AUD)
-# -> EP-Protokoll -> TCP 127.0.0.1:42420 (adb forward zum eyepiece_bridge).
+# Minimal eyepiece PC sender: screen -> ffmpeg H.264 (1920x1080, AnnexB with AUD)
+# -> EP protocol -> TCP 127.0.0.1:42420 (adb forward to eyepiece_bridge).
+# macOS captures via avfoundation+videotoolbox; Windows gdigrab+libx264;
+# Linux x11grab+libx264 -- same EP stream, so the on-device bridge is unchanged.
 import os, signal, socket, struct, subprocess, sys, threading, time
 
 HOST, PORT = "127.0.0.1", 42420
@@ -48,8 +50,38 @@ def request_screen_access():
         return bool(cg.CGRequestScreenCaptureAccess())
     except Exception:
         return False
-W, H, FPS = 1920, 1080, 100
-AVF_SCREEN = sys.argv[1] if len(sys.argv) > 1 else "3:none"  # avfoundation Screen-Index
+W, H = 1920, 1080
+# libx264 (Windows/Linux CPU encode) cannot sustain 100 fps 1080p the way the
+# mac hardware encoder (videotoolbox) can -- so default the rate per platform.
+FPS = 100 if sys.platform == "darwin" else 60
+AVF_SCREEN = sys.argv[1] if len(sys.argv) > 1 else "3:none"  # mac avfoundation index
+
+# Keep ffmpeg's own console from flashing when launched from the windowed app.
+_NOWIN = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+
+
+def _ffmpeg_cmd():
+    """Platform screen capture + H.264 encode, emitting AnnexB with AUD markers
+    (the on-device bridge splits access units on AUD start codes)."""
+    vf = (f"fps={FPS},scale={W}:{H}:force_original_aspect_ratio=decrease:"
+          f"flags=lanczos,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+    base = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    tail = ["-r", str(FPS), "-fps_mode", "cfr",
+            "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", "-"]
+    if sys.platform == "darwin":
+        return base + ["-f", "avfoundation", "-capture_cursor", "1",
+                       "-framerate", str(FPS), "-i", AVF_SCREEN, "-vf", vf,
+                       "-c:v", "h264_videotoolbox", "-profile:v", "high",
+                       "-realtime", "1", "-allow_sw", "0",
+                       "-b:v", "40M", "-maxrate", "48M", "-g", str(FPS)] + tail
+    x264 = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-profile:v", "high", "-b:v", "25M", "-maxrate", "30M",
+            "-bufsize", "8M", "-g", str(FPS)]
+    if sys.platform == "win32":
+        return base + ["-f", "gdigrab", "-framerate", str(FPS),
+                       "-i", "desktop", "-vf", vf] + x264 + tail
+    return base + ["-f", "x11grab", "-framerate", str(FPS),
+                   "-i", os.environ.get("DISPLAY", ":0.0"), "-vf", vf] + x264 + tail
 
 EP_VIDEO, EP_STREAM = 0x01, 0x04
 EP_CODEC_H264 = 0
@@ -59,7 +91,7 @@ def hdr(t, flags, length):
     return struct.pack("<BBBBI", ord('E'), ord('P'), t, flags, length)
 
 def reader(sock):
-    # Rückkanal (POSE/LOG/INFO/FRAME) nur leeren, LOG ausgeben
+    # back-channel (POSE/LOG/INFO/FRAME): drain it, print LOG lines
     buf = b""
     try:
         while True:
@@ -88,7 +120,7 @@ def main():
             print("[ep] NEED-SCREEN-PERMISSION")
             sys.exit(5)
 
-    print(f"[ep] verbinde {HOST}:{PORT} …")
+    print(f"[ep] connecting to {HOST}:{PORT} ...")
     s = socket.create_connection((HOST, PORT), timeout=10)
     _live["sock"] = s
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -97,21 +129,11 @@ def main():
     # EP_STREAM: width,height,codec,fps,layout,rsv
     st = struct.pack("<HHBBBB", W, H, EP_CODEC_H264, FPS, 0, 0)
     s.sendall(hdr(EP_STREAM, 0, len(st)) + st)
-    print("[ep] STREAM gesendet", W, H, FPS)
+    print("[ep] STREAM sent", W, H, FPS)
 
-    ff = [
-        "ffmpeg","-hide_banner","-loglevel","error",
-        "-f","avfoundation","-capture_cursor","1","-framerate",str(FPS),
-        "-i",AVF_SCREEN,
-        "-vf",f"fps={FPS},scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
-        "-c:v","h264_videotoolbox","-profile:v","high","-realtime","1","-allow_sw","0",
-        "-b:v","40M","-maxrate","48M","-g",str(FPS),
-        "-r",str(FPS),"-fps_mode","cfr",
-        "-bsf:v","h264_metadata=aud=insert",   # AUD-Marker erzwingen (VT setzt keine)
-        "-f","h264","-",
-    ]
-    print("[ep] starte ffmpeg:", " ".join(ff))
-    p = subprocess.Popen(ff, stdout=subprocess.PIPE, bufsize=0)
+    ff = _ffmpeg_cmd()
+    print("[ep] starting ffmpeg:", " ".join(ff))
+    p = subprocess.Popen(ff, stdout=subprocess.PIPE, bufsize=0, **_NOWIN)
     _live["ff"] = p
 
     AUD = b"\x00\x00\x00\x01\x09"
@@ -122,7 +144,7 @@ def main():
         nonlocal au_count
         if not au or len(au) < 5:
             return
-        # Keyframe, wenn IDR(5) oder SPS(7) enthalten
+        # keyframe if it carries an IDR(5) or SPS(7) NAL
         key = False
         i = 0
         while i < len(au)-4:
@@ -142,17 +164,17 @@ def main():
             print("[ep] send fail:", e); raise
         au_count += 1
         if au_count % 60 == 0:
-            print(f"[ep] {au_count} AUs gesendet")
+            print(f"[ep] {au_count} AUs sent")
 
     try:
-        # Stream in Access Units splitten anhand der AUD-Startcodes
+        # split the stream into access units on AUD start codes
         while True:
             chunk = p.stdout.read(65536)
             if not chunk:
                 break
             data += chunk
             while True:
-                idx = data.find(AUD, 1)  # nächster AUD nach Position 0
+                idx = data.find(AUD, 1)  # next AUD after position 0
                 if idx < 0:
                     break
                 flush_au(data[:idx])
@@ -170,7 +192,15 @@ def main():
             s.close()
         except Exception:
             pass
-        print("[ep] Ende, AUs:", au_count)
+        print("[ep] done, AUs:", au_count)
+
+def run(screen=None):
+    """Entry point for the in-process orchestrator (ep_run.py)."""
+    global AVF_SCREEN
+    if screen:
+        AVF_SCREEN = screen
+    main()
+
 
 if __name__ == "__main__":
     main()

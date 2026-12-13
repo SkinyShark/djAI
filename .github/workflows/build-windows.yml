@@ -49,9 +49,13 @@ jobs:
           else
             SB="$BR"
           fi
+          LABEL="${SB:-main}"
+          # GitHub artifact names forbid / : < > | * ? \ etc. -> sanitize for the name.
+          SAFE="$(printf '%s' "$LABEL" | tr '/:<>|*?\\ ' '-')"
           echo "branch=$SB" >> "$GITHUB_OUTPUT"
-          echo "label=${SB:-main}" >> "$GITHUB_OUTPUT"
-          echo "Goggles-code source branch: ${SB:-main}"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "safe_label=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "Goggles-code source branch: $LABEL (artifact label: $SAFE)"
 
       - uses: actions/setup-python@v5
         with:
@@ -78,6 +82,73 @@ jobs:
           print("staged wdi-simple.exe (WinUSB auto-driver), sha256 ok")
           EOF
 
+      # SELinux Permissive on the goggles needs toolya (a DUML /dev/mem devmem
+      # write su cannot do). toolya is the AGPL grom-labs tool, built from pinned
+      # source via its pure-Rust nusb backend (WinUSB on Windows). windows-latest
+      # ships Rust. The .exe is dropped in tools/bin so the spec can bundle it.
+      - name: Build toolya.exe (grom-labs, pinned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          TOOLYA_REF=62ad6ab50431ee711fc8c3356bfe6cfcd58458cf
+          git clone --filter=blob:none https://github.com/grom-labs/toolya.git _toolya
+          git -C _toolya checkout "$TOOLYA_REF"
+          cargo build --release --manifest-path _toolya/Cargo.toml
+          mkdir -p tools/bin
+          cp _toolya/target/release/toolya.exe tools/bin/toolya.exe
+          ./tools/bin/toolya.exe --version || true
+          ls -l tools/bin/toolya.exe
+
+      # adb has no Homebrew fallback on Windows, so bundle it (and its two DLLs)
+      # straight into the app instead of relying on a first-run download. Pinned
+      # to Google's platform-tools r35.0.0 with the same sha256 deps.py records.
+      - name: Fetch adb.exe (+DLLs) from Google platform-tools (pinned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          python - <<'PY'
+          import hashlib, io, ssl, urllib.request, zipfile, pathlib, certifi
+          URL = "https://dl.google.com/android/repository/platform-tools_r35.0.0-windows.zip"
+          SHA = "7ab78a8f8b305ae4d0de647d99c43599744de61a0838d3a47bda0cdffefee87e"
+          ctx = ssl.create_default_context(cafile=certifi.where())
+          data = urllib.request.urlopen(URL, timeout=180, context=ctx).read()
+          got = hashlib.sha256(data).hexdigest()
+          assert got == SHA, "sha256 mismatch: %s" % got
+          out = pathlib.Path("tools/bin"); out.mkdir(parents=True, exist_ok=True)
+          members = {
+              "platform-tools/adb.exe": "adb.exe",
+              "platform-tools/AdbWinApi.dll": "AdbWinApi.dll",
+              "platform-tools/AdbWinUsbApi.dll": "AdbWinUsbApi.dll",
+          }
+          z = zipfile.ZipFile(io.BytesIO(data))
+          for src, dst in members.items():
+              (out / dst).write_bytes(z.read(src))
+              print("extracted", dst, (out / dst).stat().st_size)
+          PY
+          ls -l tools/bin
+
+      # ffmpeg has no Homebrew fallback on Windows either; bundle a pinned static
+      # ffmpeg.exe (same ffmpeg-static release deps.py pins) so the video features
+      # work without a first-use download.
+      - name: Fetch ffmpeg.exe (ffmpeg-static, pinned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          python - <<'PY'
+          import hashlib, ssl, urllib.request, pathlib, certifi
+          URL = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64"
+          SHA = "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"
+          ctx = ssl.create_default_context(cafile=certifi.where())
+          req = urllib.request.Request(URL, headers={"User-Agent": "djAI-installer"})
+          data = urllib.request.urlopen(req, timeout=180, context=ctx).read()
+          got = hashlib.sha256(data).hexdigest()
+          assert got == SHA, "sha256 mismatch: %s" % got
+          out = pathlib.Path("tools/bin"); out.mkdir(parents=True, exist_ok=True)
+          (out / "ffmpeg.exe").write_bytes(data)
+          print("extracted ffmpeg.exe", (out / "ffmpeg.exe").stat().st_size)
+          PY
+          ls -l tools/bin
+
       - name: Build djAI.exe (PyInstaller)
         run: pyinstaller --clean --noconfirm installer/djai_win.spec
         env:
@@ -94,7 +165,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: djAI-Windows-${{ steps.stage.outputs.label }}
+          name: djAI-Windows-${{ steps.stage.outputs.safe_label }}
           path: djAI-Windows.zip
           if-no-files-found: error
 
