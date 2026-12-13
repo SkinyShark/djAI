@@ -2627,10 +2627,16 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     {
         REG32(0xE000EDFCu) |= (1u << 24);           /* DEMCR.TRCENA */
         REG32(0xE0001000u) |= 1u;                   /* DWT_CTRL.CYCCNTENA */
+        /* core cycles in one tick: the wait for a frame is timed in them */
+        VTASK_DELAY(1);
+        uint32_t cpt = DWT_CYCCNT_REG;
+        VTASK_DELAY(1);
+        cpt = DWT_CYCCNT_REG - cpt;
+        if (cpt < 100000u || cpt > 2000000u) cpt = 600000u;
         const int cached = x4_cache(1);
         uint8_t *const buf = (uint8_t *)(uintptr_t)X4_FRAME_BUF;
         uint32_t rd = (wr - X4_RING_BASE) & ~31u, sent = 0u, lost = 0u, lost_all = 0u, max_back = 0u;
-        uint32_t stalls = 0u, run = 0u, copy_cyc = 0u, usb_cyc = 0u, ok = 1u;
+        uint32_t stalls = 0u, run = 0u, spins = 0u, copy_cyc = 0u, usb_cyc = 0u, ok = 1u;
         const uint32_t c_start = DWT_CYCCNT_REG;
         while (sent < frames) {
             if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != ctl) REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = ctl;
@@ -2650,14 +2656,28 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
                 rd = (wo + X4_RING_LEN - keep) % X4_RING_LEN;
                 avail = keep;
             }
-            /* sleep when there is not a frame yet, and at least every 16 frames: a task that never
-             * sleeps gets the radio reset after a few seconds */
-            if (avail < need || run >= 16u) {
-                run = 0u;
+            /* At least every 16 frames the task sleeps: one that never does gets the radio reset after a
+             * few seconds. A sleep lasts until the next tick, up to a whole millisecond of ring (5 frames),
+             * so a frame that is nearly in is waited for here instead, a few times in a row at most. */
+            if (run >= 16u) {
+                run = 0u; spins = 0u;
                 VTASK_DELAY(1);
-                if (avail < need && ++stalls > 500u) { ok = 0u; break; }
                 continue;
             }
+            if (avail < need) {
+                const uint32_t left = (((need - avail) >> 6) * (cpt / (X4_SUBFRAME / 4096u))) >> 6;  /* cycles */
+                if (spins < 4u && left < (cpt * 3u) / 8u) {
+                    spins++;
+                    const uint32_t t0 = DWT_CYCCNT_REG;
+                    while (DWT_CYCCNT_REG - t0 < left + 64u) { }
+                } else {
+                    spins = 0u; run = 0u;
+                    VTASK_DELAY(1);
+                    if (++stalls > 500u) { ok = 0u; break; }
+                }
+                continue;
+            }
+            spins = 0u;
             stalls = 0u;
             run++;
             const uint32_t c0 = DWT_CYCCNT_REG;
