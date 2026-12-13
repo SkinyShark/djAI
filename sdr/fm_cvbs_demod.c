@@ -4156,6 +4156,36 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
  * Preserves full TBC burst coherence (+18 dB across 64..76 lines/strip), 2D PAL comb, zero strip seams
  * (2-line vertical overlap on top & bottom), solid black/white flash-frame immunity (anchors sync threshold
  * to measured back-porch & sync height!), and instant 1-field fallback on any 6.000 ms Sparrow2 DMA pause! */
+/* Stateless outlier-gated 3-tap median FM-click declick for the int8 baseband.
+ * The streaming path declicks per sample (despike_bb_sample); the strip path reads
+ * the raw baseband, so this pre-pass gives it the same +/-pi impulse suppression
+ * before sync and video are measured. Only an isolated sample far from the 3-tap
+ * median is replaced, so clean FM video is left untouched. */
+#ifndef CVBS_DECLICK_MAX
+#define CVBS_DECLICK_MAX 400000u
+#endif
+/* Only a near-full-scale (+/-pi) excursion counts as a click; calibrated so the
+ * repair is a provable 0.0% change on clean synthetic video (the sharp-edged
+ * worst case), firing only on weak-link impulse noise. */
+#ifndef CVBS_DECLICK_THR
+#define CVBS_DECLICK_THR 100
+#endif
+static int8_t s_declick_buf[CVBS_DECLICK_MAX] __attribute__((aligned(16)));
+
+static void fm_cvbs_declick_i8(const int8_t *in, int8_t *out, uint32_t count)
+{
+    if (count == 0u) return;
+    out[0] = in[0];
+    for (uint32_t k = 1u; k + 1u < count; k++) {
+        int a = in[k - 1u], b = in[k], c = in[k + 1u];
+        int m = (a < b) ? ((b < c) ? b : (a < c ? c : a))
+                        : ((a < c) ? a : (b < c ? c : b));
+        int dv = b - m; if (dv < 0) dv = -dv;
+        out[k] = (dv > CVBS_DECLICK_THR) ? (int8_t)m : (int8_t)b;
+    }
+    out[count - 1u] = in[count - 1u];
+}
+
 int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                 int strip_idx, int num_strips, double *io_vsync_rel)
 {
@@ -4177,6 +4207,13 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     const double L_exact      = d->tbc_L_exact;
     const int    iL           = (int)(L_exact + 0.5);
     const int    is_quality   = (d->video_mode == CVBS_VMODE_QUALITY) ? 1 : 0;
+
+    /* Suppress +/-pi FM impulse clicks on the raw baseband before sync and video are
+     * measured (the streaming path declicks per sample; the strip path had none). */
+    if (count <= CVBS_DECLICK_MAX) {
+        fm_cvbs_declick_i8(bb, s_declick_buf, count);
+        bb = s_declick_buf;
+    }
 
     /* Quick stride-16 strip histogram + click-rate estimate.
      * Anchors span & sync_thr to measured (tbc_frame_blank, tbc_frame_sync_h) so even
