@@ -5032,6 +5032,36 @@ int c_main(int argc, char **argv)
                             g_play_paused = 0; __atomic_store_n(&g_play_want, 1, __ATOMIC_RELEASE);
                             { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
                             g_play_gen++;
+                        } else if (starts_with(line, "usb-bench")) {
+                            /* "usb-bench [MiB]": how fast the hook's ordinary USB send path moves bytes to
+                             * us (its RX dump region as the source), read back synchronously in 1 MiB pieces. */
+                            s32 mib = (line[9] == ' ') ? parse_dec(line + 10) : 32;
+                            if (mib < 1 || mib > 256) mib = 32;
+                            const u32 total = (u32)mib << 20;
+                            struct odji_req breq = { ODJI_MAGIC, CMD_BENCH_TX, total, 0u, 0u, 0u };
+                            u64 b0 = now_us();
+                            u32 got = 0u;
+                            int bok = (fd >= 0) &&
+                                      (!g_prereq_stream || prereq_flush(fd, 3000u) == 0) &&
+                                      bulk_xfer(fd, EP_OUT, &breq, sizeof(breq), 2000) == (s64)sizeof(breq) &&
+                                      bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 3000) == 0 &&
+                                      rsp.magic == ODJI_MAGIC && rsp.cmd == CMD_BENCH_TX;
+                            while (bok && got < total) {
+                                u32 blk = total - got;
+                                if (blk > 0x00100000u) blk = 0x00100000u;
+                                if (bulk_read_exact(fd, g_iq_buf, blk, 3000) != 0) { bok = 0; break; }
+                                got += blk;
+                            }
+                            u64 bus = now_us() - b0;
+                            char bb2[128], *bp2 = bb2;
+                            bp2 = buf_str(bp2, "[usb-bench] bytes=");
+                            bp2 = buf_u64(bp2, got);
+                            bp2 = buf_str(bp2, " us=");
+                            bp2 = buf_u64(bp2, bus);
+                            bp2 = buf_str(bp2, " kB_per_s=");
+                            bp2 = buf_u64(bp2, bus ? ((u64)got * 1000ULL) / bus : 0ULL);
+                            bp2 = buf_str(bp2, bok ? " ok\n" : " FAILED\n");
+                            sys_write(1, bb2, (size_t)(bp2 - bb2));
                         } else if (starts_with(line, "capture")) {
                             /* "capture [mask]": receiver chain mask 1..15 (decimal), default 12 = chains 2+3 */
                             s32 cm = (line[7] == ' ') ? parse_dec(line + 8) : 12;
