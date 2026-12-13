@@ -161,7 +161,27 @@ typedef struct {
     double   tbc_field_lines; /* lines from this field's origin to the next: NTSC 263 (field A) / 262 (B), PAL 312.5 */
     int      strip_fail;      /* why the last strip decode returned 0 (1..9, see fm_cvbs_decode_strip_tbc_i8) */
     int      strip_fail_arg;  /* detail: V-sync jump in lines (5) / locked lines (8) */
+
+    /* Picture by signal quality (CVBS_VMODE_QUALITY; see fm_cvbs_set_picture) */
+    int      pq_mode;         /* cvbs_picture_t */
+    int      pq_have;         /* pq_snr_db is valid */
+    float    pq_snr_db;       /* smoothed picture SNR: video span over the noise on the sync tips */
+    float    pq_snr_last;     /* the last band's own measurement */
+    int      pq_ly;           /* luma smoothing 0..128 (0 = the plain picture) */
+    int      pq_lc;           /* chroma blend with the rows above and below 0..128 */
+    int      pq_fc;           /* chroma fade towards grey 0..128 */
+    int      pq_force[3];     /* CVBS_PQ_FIXED: ly, lc, fc */
 } fm_cvbs_demod_t;
+
+typedef enum {
+    CVBS_PQ_AUTO   = 0,       /* smoothing and colour follow the measured SNR; plain on a clean signal */
+    CVBS_PQ_SHARP  = 1,       /* never: the picture as before */
+    CVBS_PQ_RESCUE = 2,       /* always the strongest */
+    CVBS_PQ_FIXED  = 3        /* pq_force (tests) */
+} cvbs_picture_t;
+void fm_cvbs_set_picture(fm_cvbs_demod_t *d, cvbs_picture_t mode);
+/* the mode fm_cvbs_init gives every decoder from now on (a setting that outlives re-inits) */
+void fm_cvbs_set_picture_default(cvbs_picture_t mode);
 
 /* Receive-diversity combiner (two co-timed antenna chains -> one stream).
  * Both chains observe the same transmitter with independent noise. The chains

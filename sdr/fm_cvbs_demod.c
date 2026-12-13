@@ -133,6 +133,7 @@ static inline int clamp_u8(float v)
 static const fm_cvbs_demod_t *s_prev_owner = (const fm_cvbs_demod_t *)0;
 static int s_prev_valid_h = 0; /* v8.0 static-only zero-ghosting TNR state */
 
+static int s_pq_default_get(void);
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color)
 {
     uint8_t *p = (uint8_t *)d;
@@ -147,6 +148,7 @@ void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color)
     d->detected_std   = CVBS_STD_NTSC;
     d->out_h          = 240;
     d->vsync_track = 1;   /* predictive field-sync tracking on by default */
+    d->pq_mode     = s_pq_default_get();
 
     /* Nominal NTSC line period = 63.5555 us */
     d->nom_line_samples = (float)sample_rate_hz / 15734.2657f;
@@ -2906,6 +2908,7 @@ typedef struct {
     float        *t_edge;
     float        *blank_avg;
     float        *line_sh;
+    float        *line_nz;        /* mean |deviation| on the sync tip, the line's noise */
     uint8_t      *line_locked;
     float        *b_re_raw;
     float        *b_im_raw;
@@ -2976,6 +2979,12 @@ static void tbc_analyze_slice(int m0, int m1, int slice_id, void *vctx)
         float sa = (float)ssum * inv_st;
         float ba = (float)bsum * inv_bp;
         float sh = ba - sa;
+        {
+            /* the sync tip is flat by definition: what moves there is noise */
+            float nz = 0.0f;
+            for (int k = st0; k < st1; k++) { float v = (float)((int)bb[e0 + k] * sign) - sa; nz += v < 0.0f ? -v : v; }
+            c->line_nz[m] = nz * inv_st;
+        }
 
         int ok = (found_edge && sh > sh_lo && sh < sh_hi) ? 1 : 0;
         c->t_edge[m]      = ok ? best_edge : (float)t_pred;
@@ -3011,6 +3020,99 @@ static void tbc_analyze_slice(int m0, int m1, int slice_id, void *vctx)
     }
 }
 
+/* ---- Picture by signal quality ----
+ * FM noise lands mostly in the fine detail, and a picture that is right on a clean signal shows it as
+ * grain once the signal is weak; the fixed thresholds of the post-processing (an edge is anything above
+ * 20 codes) then even switch its smoothing off exactly where the noise is. So the noise is measured: on
+ * every locked line the mean deviation on the sync tip (flat by definition) against the video span,
+ * the median of a band's lines in dB. The smoothed value falls fast (~3 fields) and rises slowly
+ * (~1 s), so a fade is followed at once and a clean moment does not sharpen a noisy picture. From it
+ * three levels for the post-processing, 0 on a clean signal (the picture as before, bit for bit):
+ * luma smoothing, chroma blended with the rows above and below, chroma faded towards grey. */
+#define PQ_LY_CLEAN  30.0f    /* dB: no luma smoothing above */
+#define PQ_LY_FULL   14.0f    /* dB: the strongest at and below */
+#define PQ_LC_CLEAN  30.0f
+#define PQ_LC_FULL   20.0f
+#define PQ_FC_CLEAN  12.0f    /* full colour above */
+#define PQ_FC_FULL    6.0f    /* grey at and below */
+
+static int pq_ramp(float snr, float clean, float full)
+{
+    if (snr >= clean) return 0;
+    if (snr <= full) return 128;
+    return (int)((clean - snr) * 128.0f / (clean - full) + 0.5f);
+}
+
+static void pq_levels(fm_cvbs_demod_t *d)
+{
+    if (d->pq_mode == CVBS_PQ_SHARP || !d->pq_have) {
+        d->pq_ly = d->pq_lc = d->pq_fc = 0;
+    } else if (d->pq_mode == CVBS_PQ_RESCUE) {
+        d->pq_ly = 128; d->pq_lc = 128; d->pq_fc = 128;
+    } else if (d->pq_mode == CVBS_PQ_FIXED) {
+        d->pq_ly = d->pq_force[0]; d->pq_lc = d->pq_force[1]; d->pq_fc = d->pq_force[2];
+    } else {
+        /* steps of 1/16 with a little hysteresis: a steady signal keeps a steady picture */
+        const int ly = pq_ramp(d->pq_snr_db, PQ_LY_CLEAN, PQ_LY_FULL);
+        const int lc = pq_ramp(d->pq_snr_db, PQ_LC_CLEAN, PQ_LC_FULL);
+        const int fc = pq_ramp(d->pq_snr_db, PQ_FC_CLEAN, PQ_FC_FULL);
+        if (ly == 0 || ly - d->pq_ly > 6 || d->pq_ly - ly > 6) d->pq_ly = ly == 0 ? 0 : (ly + 4) & ~7;
+        if (lc == 0 || lc - d->pq_lc > 6 || d->pq_lc - lc > 6) d->pq_lc = lc == 0 ? 0 : (lc + 4) & ~7;
+        if (fc == 0 || fc - d->pq_fc > 6 || d->pq_fc - fc > 6) d->pq_fc = fc == 0 ? 0 : (fc + 4) & ~7;
+        if (d->pq_ly > 128) d->pq_ly = 128;
+        if (d->pq_lc > 128) d->pq_lc = 128;
+        if (d->pq_fc > 128) d->pq_fc = 128;
+    }
+}
+
+static float pq_db(float ratio)                  /* 20 log10(ratio), ratio > 0 */
+{
+    /* log2 from the float's exponent and a short series on its mantissa: < 0.01 dB error */
+    union { float f; uint32_t u; } v = { ratio };
+    const int e = (int)((v.u >> 23) & 255u) - 127;
+    v.u = (v.u & 0x007fffffu) | 0x3f800000u;     /* 1 <= m < 2 */
+    const float m = v.f, t = (m - 1.0f) / (m + 1.0f), t2 = t * t;
+    const float l2 = (float)e + 2.8853901f * t * (1.0f + t2 * (0.33333333f + t2 * (0.2f + t2 * 0.14285714f)));
+    return 6.0205999f * l2;
+}
+
+static void pq_measure(fm_cvbs_demod_t *d, const float *nz, const float *sh, const uint8_t *locked, int n)
+{
+    float r[TBC_MAX_LINES];
+    int k = 0;
+    for (int m = 0; m < n; m++) {
+        if (!locked[m] || sh[m] <= 0.0f) continue;
+        /* mean |dev| x 1.2533 = rms for Gaussian noise; the video span is 2.5 sync heights */
+        const float x = nz[m] * 1.2533f / (2.5f * sh[m]);
+        int p = k++;
+        while (p > 0 && r[p - 1] > x) { r[p] = r[p - 1]; p--; }
+        r[p] = x;
+    }
+    if (k < 8) return;
+    const float med = r[k >> 1];
+    const float snr = (med > 1e-4f) ? -pq_db(med) : 80.0f;
+    d->pq_snr_last = snr;
+    if (!d->pq_have) {
+        d->pq_snr_db = snr;
+        d->pq_have = 1;
+    } else {
+        /* weight by lines: ~700 lines (3 fields) going down, ~14000 (1 s) going up */
+        const float a = (float)k / (snr < d->pq_snr_db ? 700.0f : 14000.0f);
+        d->pq_snr_db += (snr - d->pq_snr_db) * (a > 1.0f ? 1.0f : a);
+    }
+    pq_levels(d);
+}
+
+static int s_pq_default = CVBS_PQ_AUTO;
+void fm_cvbs_set_picture_default(cvbs_picture_t mode) { s_pq_default = (int)mode; }
+static int s_pq_default_get(void) { return s_pq_default; }
+
+void fm_cvbs_set_picture(fm_cvbs_demod_t *d, cvbs_picture_t mode)
+{
+    d->pq_mode = (int)mode;
+    pq_levels(d);
+}
+
 /* Decode and render one phase-contiguous TBC segment (or sub-field active band [y_lo..y_hi))
  * with its OWN coherent color burst lock. Reuses seg->duty[] (0 redundant duty scans!) and
  * runs edge snap + burst demod in parallel across all cores! */
@@ -3039,6 +3141,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     float t_edge[TBC_MAX_LINES];
     float blank_avg[TBC_MAX_LINES];
     float line_sh[TBC_MAX_LINES];
+    float line_nz[TBC_MAX_LINES];
     uint8_t line_locked[TBC_MAX_LINES];
     float b_re[TBC_MAX_LINES];
     float b_im[TBC_MAX_LINES];
@@ -3080,6 +3183,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     actx.t_edge      = t_edge;
     actx.blank_avg   = blank_avg;
     actx.line_sh     = line_sh;
+    actx.line_nz     = line_nz;
     actx.line_locked = line_locked;
     actx.b_re_raw    = b_re;
     actx.b_im_raw    = b_im;
@@ -3115,6 +3219,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
 
     if (n_locked < 12) return;
     *io_locked += (uint32_t)n_locked;
+    if (d->video_mode == CVBS_VMODE_QUALITY) pq_measure(d, line_nz, line_sh, line_locked, n_lines);
 
     if (io_ols_t0 && io_ols_L && n_locked >= 24) {
         double denom = s_1 * s_mm - s_m * s_m;
@@ -3423,6 +3528,7 @@ typedef struct {
     int pp_y_hi; /* highest exclusive valid row in s_pp_y/u/v */
     int use_tnr;
     int save_tnr;
+    int ly, lc, fc;   /* picture by signal quality, 0..128 each (0: as before) */
 } tbc_pp_ctx_t;
 
 /* Pass 1: Clamp 1-px NEON row borders + 16-wide NEON 2D horizontal+vertical rainbow-confetti score */
@@ -3488,6 +3594,19 @@ static void tbc_pp_chaos_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
     }
 }
 
+#if CVBS_HAS_NEON
+/* a + (b - a) * w / 128, w 0..128 */
+static inline uint8x16_t pq_blend_u8(uint8x16_t a, uint8x16_t b, int w)
+{
+    const int16x8_t al = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(a))), ah = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(a)));
+    const int16x8_t dl = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(b))), al);
+    const int16x8_t dh = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(b))), ah);
+    return vcombine_u8(vqmovun_s16(vaddq_s16(al, vrshrq_n_s16(vmulq_n_s16(dl, (int16_t)w), 7))),
+                       vqmovun_s16(vaddq_s16(ah, vrshrq_n_s16(vmulq_n_s16(dh, (int16_t)w), 7))));
+}
+#endif
+static inline __attribute__((unused)) int pq_blend_i(int a, int b, int w) { return a + (((b - a) * w + 64) >> 7); }
+
 /* Pass 2: Branchless AArch64 NEON planar Y/U/V filter + chroma-only confetti eraser + YUV->ARGB32 pack */
 static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
 {
@@ -3531,6 +3650,8 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
 
         const int use_tnr  = c->use_tnr;
         const int save_tnr = c->save_tnr;
+        const int pq_ly = c->ly, pq_lc = c->lc, pq_fc = c->fc, pq_lcw = (c->lc * 83) >> 7;   /* blend up to 0.65 */
+        (void)pq_lcw;
         uint8_t *__restrict__ py_prev = &s_prev_y[y][0];
         uint8_t *__restrict__ pu_prev = &s_prev_u[y][0];
         uint8_t *__restrict__ pv_prev = &s_prev_v[y][0];
@@ -3589,6 +3710,12 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                 uint8x16_t neg_sh  = vandq_u8(vshrq_n_u8(vqsubq_u8(raw_avg, yf), 2), edge_m);
                 ys = vqsubq_u8(vqaddq_u8(yf, pos_sh), neg_sh);
             }
+            if (pq_ly) {
+                /* noisy signal: the sharpening goes first, then towards an ungated cross average */
+                const uint8x16_t ybase = (pq_ly >= 64) ? yf : ys;
+                const uint8x16_t ysm = vrhaddq_u8(yc, vrhaddq_u8(vrhaddq_u8(yl, yr), vrhaddq_u8(yu, yd)));
+                ys = pq_blend_u8(ybase, ysm, pq_ly);
+            }
             uint8x16_t y_sub = vqsubq_u8(ys, v_blk);
             uint8x16_t y_out = vqaddq_u8(y_sub, vshrq_n_u8(y_sub, 5));
 
@@ -3636,6 +3763,15 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                 v_out = vrhaddq_u8(vc, vrhaddq_u8(vrhaddq_u8(vfl, vfr), vrhaddq_u8(vfu, vfd)));
             }
 
+            if (pq_lc) {
+                /* noisy signal: chroma blended with the rows above and below (the colour stripes) */
+                u_out = pq_blend_u8(u_out, vrhaddq_u8(vld1q_u8(uu0 + x), vld1q_u8(ud0 + x)), pq_lcw);
+                v_out = pq_blend_u8(v_out, vrhaddq_u8(vld1q_u8(vu0 + x), vld1q_u8(vd0 + x)), pq_lcw);
+            }
+            if (pq_fc) {
+                u_out = pq_blend_u8(u_out, v_128u, pq_fc);
+                v_out = pq_blend_u8(v_out, v_128u, pq_fc);
+            }
             /* 2b. Zero-ghosting static-only temporal NR:
              *     - Y: 75% cur / 25% prev ONLY where |cur - prev| < 9 (moving pixels = 100% live!)
              *     - U/V: 50% cur / 50% prev ONLY where luma & chroma are BOTH static (zero color trails!) */
@@ -3698,7 +3834,12 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                                 + (dyu < 20 ? yu : yc) + (dyd < 20 ? yd : yc) + 4) >> 3;
             int ysh = (!row_chaos && (dyl >= 20 || dyr >= 20 || dyu >= 20 || dyd >= 20))
                           ? ((yf - ((yl + yr + yu + yd) >> 2)) >> 2) : 0;
-            int yo = yf + ysh - 3; if (yo < 0) yo = 0;
+            int ypq = yf + ysh;
+            if (pq_ly) {
+                const int ysm = (yc + ((((yl + yr + 1) >> 1) + ((yu + yd + 1) >> 1) + 1) >> 1) + 1) >> 1;
+                ypq = pq_blend_i(pq_ly >= 64 ? yf : ypq, ysm, pq_ly);
+            }
+            int yo = ypq - 3; if (yo < 0) yo = 0;
             yo += (yo >> 5); if (yo > 255) yo = 255;
 
             int uo, vo;
@@ -3731,6 +3872,11 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                 vo = ((vc << 2) + (dvl < 26 ? vl : vc) + (dvr < 26 ? vr : vc)
                                 + (dvu < 26 ? vu : vc) + (dvd < 26 ? vd : vc) + 4) >> 3;
             }
+            if (pq_lc) {
+                uo = pq_blend_i(uo, ((int)uu0[x] + (int)ud0[x] + 1) >> 1, pq_lcw);
+                vo = pq_blend_i(vo, ((int)vu0[x] + (int)vd0[x] + 1) >> 1, pq_lcw);
+            }
+            if (pq_fc) { uo = pq_blend_i(uo, 128, pq_fc); vo = pq_blend_i(vo, 128, pq_fc); }
             if (use_tnr) {
                 int dy_t = yo - (int)py_prev[x]; if (dy_t < 0) dy_t = -dy_t;
                 if (dy_t < 9) yo = (yo * 3 + (int)py_prev[x] + 2) >> 2;
@@ -3790,7 +3936,7 @@ static void tbc_quality_postprocess_band(fm_cvbs_demod_t *d, int active_h,
         pv[-1] = pv[0]; pv[CVBS_OUT_W] = pv[CVBS_OUT_W - 1];
     }
 
-    tbc_pp_ctx_t pctx = { d, active_h, out_y0, pp_y_lo, pp_y_hi, use_tnr, save_tnr };
+    tbc_pp_ctx_t pctx = { d, active_h, out_y0, pp_y_lo, pp_y_hi, use_tnr, save_tnr, d->pq_ly, d->pq_lc, d->pq_fc };
     int span = out_y1 - out_y0;
     if (d->parfor && span >= 24) {
         d->parfor(span, tbc_pp_chaos_slice, &pctx);
