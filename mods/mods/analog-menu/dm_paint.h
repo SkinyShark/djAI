@@ -489,11 +489,11 @@ static const char *dm_page_hint(const dm_view_t *v, int item)
 {
     if (!v->u->inside) return "Up / Down  pages      OK  open      Back  close";
     switch (dm_kind(item)) {
-    case K_PICK: case K_LEVEL: return "Left / Right  change      OK  all options      Back  pages";
-    case K_SWITCH:             return "OK  switch      Back  pages";
-    case K_NOTE:               return "Back  pages";
+    case K_PICK: case K_LEVEL: return "Right  next      OK  all options      Left / Back  pages";
+    case K_SWITCH:             return "OK  switch      Left / Back  pages";
+    case K_NOTE:               return "Left / Back  pages";
     }
-    return "OK  go      Back  pages";
+    return "OK  go      Left / Back  pages";
 }
 
 /* "Remove djAI": asked once more, then what happened. */
@@ -595,7 +595,7 @@ static void dm_list(const dm_view_t *v)
         dm_text(cv, x, y + 18, DM_M, word, i == at ? v->t.ink : v->t.soft);
         if (i == now) dm_text_right(cv, v->px + v->pw - 56, y + 22, DM_S, "set now", v->t.mark);
     }
-    dm_footer(v, "Up / Down  choose      OK  set      Back  leave as it is");
+    dm_footer(v, "Up / Down  choose      OK  set      Left / Back  leave as it is");
 }
 
 /* All 88 channels at once. */
@@ -650,10 +650,52 @@ static void dm_clips(const dm_view_t *v)
     if (n <= 0) {
         dm_text(cv, x, y + 30, DM_M, "No clips yet.", v->t.ink);
         dm_text(cv, x, y + 84, DM_M, "Record one on the Fly page.", v->t.soft);
-        dm_footer(v, "Back  leave");
+        dm_footer(v, "Left / Back  leave");
         return;
     }
     int at = dm_limit(v->u->clip, 0, n - 1);
+
+    if (v->c->clip_grid && !v->u->erase) {
+        /* all previews: 4 across, 3 down, the chosen one framed in the mark colour */
+        int first = dm_grid_first(at, n);
+        snprintf(t, sizeof t, "%d of %d", at + 1, n);
+        dm_text_right(cv, v->px + v->pw - 56, DM_WIN_Y + 128, DM_S, t, v->t.soft);
+        for (int k = 0; k < DM_GRID_N && first + k < n; k++) {
+            int i = first + k;
+            int tx = x + (k % DM_GRID_COLS) * (240 + 26), ty = y + (k / DM_GRID_COLS) * 197;
+            int slot = (i % DM_GRID_N);                 /* the loader keeps clip i in slot i mod 12 */
+            const unsigned short *th = v->env->grid_clip[slot] == v->env->clip[i] ? v->env->grid[slot] : NULL;
+            if (i == at) {
+                uint32_t m = v->t.mark;
+                dm_box(cv, tx - 7, ty - 7, 254, 5, m, 255);
+                dm_box(cv, tx - 7, ty + 137, 254, 5, m, 255);
+                dm_box(cv, tx - 7, ty - 2, 5, 139, m, 255);
+                dm_box(cv, tx + 242, ty - 2, 5, 139, m, 255);
+            }
+            if (th) {
+                for (int j = 0; j < 135; j++) {
+                    uint32_t *row = cv + (long)(ty + j) * DM_SCREEN_W + tx;
+                    const unsigned short *src = th + j * 240;
+                    for (int q = 0; q < 240; q++) {
+                        unsigned p = src[q];
+                        unsigned r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+                        row[q] = 0xFF000000u | ((r * 255 / 31) << 16) | ((g * 255 / 63) << 8) | (b * 255 / 31);
+                    }
+                }
+            } else {
+                dm_box(cv, tx, ty, 240, 135, 0x000000, 150);
+                dm_text(cv, tx + 70, ty + 56, DM_S, "Preview ...", v->t.soft);
+            }
+            snprintf(t, sizeof t, "%04d", v->env->clip[i]);
+            dm_text(cv, tx, ty + 150, DM_S, t, i == at ? v->t.ink : v->t.soft);
+            if (th && v->env->grid_ms[slot]) {
+                dm_clock(v->env->grid_ms[slot], t, sizeof t);
+                dm_text_right(cv, tx + 240, ty + 150, DM_S, t, v->t.soft);
+            }
+        }
+        dm_footer(v, "Arrows  choose      OK  play      Left / Back  leave");
+        return;
+    }
 
     /* 240 x 135 shown three times as large */
     if (v->env->thumb) {
@@ -691,7 +733,7 @@ static void dm_clips(const dm_view_t *v)
                  v->env->clip[at]);
         dm_text(cv, v->px + 62, DM_WIN_Y + DM_WIN_H - 56, DM_S, t, DM_RED);
     } else {
-        dm_footer(v, "Up / Down  choose      OK  play      Right  delete      Back  leave");
+        dm_footer(v, "Up / Down  choose      OK  play      Right  delete      Left / Back  leave");
     }
 }
 

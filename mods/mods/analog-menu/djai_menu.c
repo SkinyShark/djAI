@@ -326,28 +326,49 @@ static void find_clips(void)
     g_env.thumb = NULL;
 }
 
-/* The preview of the chosen clip, made by the receiver program. 1 = it changed. */
-static int load_thumb(void)
+/* One clip preview, made by the receiver program: 240 x 135 RGB565 after a 16 byte
+ * header that also holds the clip length. 1 = read. */
+static int read_thm(int clip, unsigned short *px, unsigned *ms)
 {
-    if (g_ui.view != V_CLIPS || g_env.clip_n <= 0) return 0;
-    int clip = g_env.clip[dm_limit(g_ui.clip, 0, g_env.clip_n - 1)];
-    if (clip == g_thumb_clip && g_env.thumb) return 0;
     char path[96];
     unsigned char head[16];
     snprintf(path, sizeof path, "%s/%04d.thm", DIR_THUMBS, clip);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int ok = read(fd, head, 16) == 16 && !memcmp(head, "THM1", 4) &&
+             (head[4] | head[5] << 8) == 240 && (head[6] | head[7] << 8) == 135 &&
+             read(fd, px, 240 * 135 * 2) == 240 * 135 * 2;
+    close(fd);
+    if (ok) *ms = (unsigned)head[12] | (unsigned)head[13] << 8 | (unsigned)head[14] << 16 | (unsigned)head[15] << 24;
+    return ok;
+}
+
+/* The preview of the chosen clip (list), or of all clips on screen (all previews).
+ * A preview not made yet is looked for again next time. 1 = something changed. */
+static int load_thumb(void)
+{
+    if (g_ui.view != V_CLIPS || g_env.clip_n <= 0) return 0;
+    int n = g_env.clip_n, at = dm_limit(g_ui.clip, 0, n - 1);
+    if (g_cfg.clip_grid) {
+        static unsigned short px[DM_GRID_N][240 * 135];
+        int first = dm_grid_first(at, n), changed = 0;
+        for (int i = first; i < n && i < first + DM_GRID_N; i++) {
+            int slot = i % DM_GRID_N, clip = g_env.clip[i];
+            if (g_env.grid_clip[slot] == clip && g_env.grid[slot]) continue;
+            if (g_env.grid_clip[slot] != clip && g_env.grid[slot]) changed = 1;
+            g_env.grid_clip[slot] = clip;
+            g_env.grid[slot] = NULL;
+            if (read_thm(clip, px[slot], &g_env.grid_ms[slot])) { g_env.grid[slot] = px[slot]; changed = 1; }
+        }
+        return changed;
+    }
+    int clip = g_env.clip[at];
+    if (clip == g_thumb_clip && g_env.thumb) return 0;
     int had = g_env.thumb != NULL;
     g_env.thumb = NULL;
     g_thumb_clip = clip;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return had;
-    int ok = read(fd, head, 16) == 16 && !memcmp(head, "THM1", 4) &&
-             (head[4] | head[5] << 8) == 240 && (head[6] | head[7] << 8) == 135 &&
-             read(fd, g_thumb, sizeof g_thumb) == (ssize_t)sizeof g_thumb;
-    close(fd);
-    if (!ok) return had;
+    if (!read_thm(clip, g_thumb, &g_env.thumb_ms)) return had;
     g_env.thumb = g_thumb;
-    g_env.thumb_ms = (unsigned)head[12] | (unsigned)head[13] << 8 |
-                     (unsigned)head[14] << 16 | (unsigned)head[15] << 24;
     return 1;
 }
 
@@ -906,6 +927,7 @@ static void *worker(void *unused)
                     g_rev++;
                     pthread_mutex_unlock(&g_lock);
                     act(fx, was_analog);
+                    last_thumb = 0;                  /* previews for what is now on screen, at once */
                     if (fx & FX_CLIPS) { pthread_mutex_lock(&g_lock); g_rev++; pthread_mutex_unlock(&g_lock); }
                 }
             }

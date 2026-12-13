@@ -4384,11 +4384,12 @@ static void play_make_thumbs(void)
             struct linux_dirent64 *de = (struct linux_dirent64 *)(dbuf + pos);
             pos += de->d_reclen;
             const char *nm = de->d_name;
-            if (!(nm[0]=='A'&&nm[1]=='n'&&nm[2]=='a'&&nm[3]=='l'&&nm[4]=='G'&&nm[5]=='3'&&nm[6]=='N'&&nm[7]=='_')) continue;
+            /* djAI_NNNN.avi, the names the recorder writes and the clip list shows */
+            if (!(nm[0]=='d'&&nm[1]=='j'&&nm[2]=='A'&&nm[3]=='I'&&nm[4]=='_')) continue;
             u32 num = 0u;
-            int k = 8;
-            while (k < 12 && nm[k] >= '0' && nm[k] <= '9') { num = num * 10u + (u32)(nm[k] - '0'); k++; }
-            if (k != 12 || nm[12] != '.') continue;
+            int k = 5;
+            while (k < 9 && nm[k] >= '0' && nm[k] <= '9') { num = num * 10u + (u32)(nm[k] - '0'); k++; }
+            if (k != 9 || nm[9] != '.') continue;
             play_thumb_one(num);
         }
     }

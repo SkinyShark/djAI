@@ -63,6 +63,7 @@ typedef struct {
     int gain;              /* 0 auto, 1 low, 2 medium, 3 high, 4 max */
     int scan_all;          /* 0 = the 48 usual channels, 1 = all 88 */
     int auto_rec;
+    int clip_grid;         /* My clips: 0 = a list with one preview, 1 = all previews */
     int oled;              /* Goggles 3 screen: 0 = 60 Hz, 1 = 100 Hz, 2 = 100 Hz synced */
     int beep_menu, beep_dji, warn_dji;
     int volume;            /* 0 .. 100 */
@@ -96,6 +97,7 @@ static const dm_field_t DM_FIELDS[] = {
     DM_F("gain",            gain,       0, 4, 0),
     DM_F("scan_bands",      scan_all,   0, 1, 0),
     DM_F("auto_rec",        auto_rec,   0, 1, 0),
+    DM_F("clip_view",       clip_grid,  0, 1, 0),
     DM_F("oled_hz_mode",    oled,       0, 2, 2),
     DM_F("odji_menu_beeps", beep_menu,  0, 1, 1),
     DM_F("dji_menu_beeps",  beep_dji,   0, 1, 1),
@@ -271,7 +273,7 @@ static const char *const DM_PAGE_NAME[DM_PAGE_N] = {
 
 enum {
     I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID,
-    I_AUTOREC, I_CLIPS,
+    I_AUTOREC, I_CLIPS, I_CLIPVIEW,
     I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW, I_FINE, I_SCANSET,
     I_INFOBAR, I_ANTHUD, I_OLED,
     I_BEEP_MENU, I_BEEP_DJI, I_WARN_DJI, I_VOLUME, I_TONE,
@@ -283,6 +285,10 @@ enum { K_DO, K_SWITCH, K_PICK, K_LEVEL, K_NOTE };
 
 #define DM_WALL_MAX 16
 #define DM_CLIP_MAX 256
+/* My clips as all previews: 4 across, 3 down, scrolled a row at a time. */
+#define DM_GRID_COLS 4
+#define DM_GRID_ROWS 3
+#define DM_GRID_N (DM_GRID_COLS * DM_GRID_ROWS)
 
 /* The radio: what the receiver program is doing with it right now. */
 enum { DM_RADIO_IDLE, DM_RADIO_SETUP, DM_RADIO_BACK, DM_RADIO_READY, DM_RADIO_FAIL };
@@ -311,6 +317,9 @@ typedef struct {
     int clip[DM_CLIP_MAX];             /* clip numbers, newest first */
     const unsigned short *thumb;       /* 240 x 135 RGB565 of the chosen clip, or NULL */
     unsigned thumb_ms;                 /* its length */
+    int grid_clip[DM_GRID_N];          /* all previews: the clip number each slot holds */
+    const unsigned short *grid[DM_GRID_N];   /* ... its preview, NULL while not made yet */
+    unsigned grid_ms[DM_GRID_N];       /* ... and its length */
     int removal;                       /* see DM_RM_ */
     dm_radio_t radio;
     dm_scan_t scan;
@@ -384,7 +393,7 @@ static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *
 {
     (void)c;                     /* every page shows the same lines, live or not */
     static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, -1 };
-    static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, -1 };
+    static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, I_CLIPVIEW, -1 };
     static const int picture[] = { I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW,
                                    I_FINE, I_SCANSET, I_INFOBAR, I_ANTHUD, I_OLED, -1 };
     static const int sound[]   = { I_BEEP_MENU, I_VOLUME, I_TONE, I_BEEP_DJI, I_WARN_DJI, -1 };
@@ -423,6 +432,7 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_GRID:      return "All channels";
     case I_AUTOREC:   return "Record by itself";
     case I_CLIPS:     return "My clips";
+    case I_CLIPVIEW:  return "My clips shown as";
     case I_VMODE:     return "Picture mode";
     case I_ASPECT:    return "Shape";
     case I_ANTENNA:   return "Antenna";
@@ -485,6 +495,17 @@ static int dm_wall_index(const dm_env_t *env, const char *name)
     return 0;
 }
 
+/* All previews: the first clip on screen, so that the chosen one is always shown. */
+static int dm_grid_first(int at, int n)
+{
+    int row = at / DM_GRID_COLS, rows = (n + DM_GRID_COLS - 1) / DM_GRID_COLS;
+    int top = row - (DM_GRID_ROWS - 1);
+    if (top > rows - DM_GRID_ROWS) top = rows - DM_GRID_ROWS;
+    if (top < 0) top = 0;
+    if (row < top) top = row;
+    return top * DM_GRID_COLS;
+}
+
 /* Which option is set right now. */
 static int dm_current(int item, const dm_cfg_t *c, const dm_status_t *s, const dm_env_t *env)
 {
@@ -492,6 +513,7 @@ static int dm_current(int item, const dm_cfg_t *c, const dm_status_t *s, const d
     case I_BAND:      return c->band;
     case I_CHAN:      return c->chan;
     case I_AUTOREC:   return c->auto_rec;
+    case I_CLIPVIEW:  return c->clip_grid;
     case I_VMODE:     return c->vmode;
     case I_ASPECT:    return c->wide;
     case I_ANTENNA:
@@ -554,6 +576,7 @@ static void dm_option(int item, int at, const dm_cfg_t *c, const dm_env_t *env,
     static const char *const start[2]   = { "DJI O4", "Like last time" };
     static const char *const cal[3]     = { "Show", "Hide after 15 s", "Never show" };
     static const char *const rec[2]     = { "No, by hand", "Yes, when a signal is there" };
+    static const char *const clipv[2]   = { "List", "All previews" };
     const char *w = NULL;
     switch (item) {
     case I_BAND:
@@ -579,6 +602,7 @@ static void dm_option(int item, int at, const dm_cfg_t *c, const dm_env_t *env,
         return;
     case I_ABOUT:     snprintf(out, n, "Version 2"); return;
     case I_AUTOREC:   w = rec[at]; break;
+    case I_CLIPVIEW:  w = clipv[at]; break;
     case I_VMODE:     w = vmode[at]; break;
     case I_ASPECT:    w = shape[at]; break;
     case I_ANTENNA:   w = antenna[at]; break;
@@ -696,6 +720,7 @@ static void dm_choose(int item, int at, dm_cfg_t *c, dm_status_t *s, const dm_en
     case I_BAND:      c->band = at; if (c->analog) dm_tune(u, c); break;
     case I_CHAN:      c->chan = at; if (c->analog) dm_tune(u, c); break;
     case I_AUTOREC:   c->auto_rec = at; break;
+    case I_CLIPVIEW:  c->clip_grid = at; break;
     case I_VMODE:     c->vmode = at;    dm_send(u, "set-vmode %d", at); break;
     case I_ASPECT:    c->wide = at;     dm_send(u, "set-aspect %d", at); break;
     case I_ANTENNA:   c->antenna = DM_ANT_VALUE[at]; dm_send(u, "set-antenna %d", c->antenna); break;
@@ -808,14 +833,15 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
         if (key == DM_UP)        u->pick = dm_limit(u->pick - 1, 0, n - 1);
         else if (key == DM_DOWN) u->pick = dm_limit(u->pick + 1, 0, n - 1);
         else if (key == DM_OK)   { dm_choose(u->item, u->pick, c, s, env, u); u->view = V_PAGES; }
-        else if (key == DM_BACK) u->view = V_PAGES;
+        else if (key == DM_BACK || key == DM_LEFT) u->view = V_PAGES;   /* the stick left: back */
         return u->fx;
     }
 
     if (u->view == V_GRID) {
         if (key == DM_UP)         u->gb = dm_limit(u->gb - 1, 0, DM_BANDS - 1);
         else if (key == DM_DOWN)  u->gb = dm_limit(u->gb + 1, 0, DM_BANDS - 1);
-        else if (key == DM_LEFT)  u->gc = dm_limit(u->gc - 1, 0, DM_CHANS - 1);
+        else if (key == DM_LEFT && u->gc == 0) u->view = V_PAGES;      /* past the first column: back */
+        else if (key == DM_LEFT)  u->gc--;
         else if (key == DM_RIGHT) u->gc = dm_limit(u->gc + 1, 0, DM_CHANS - 1);
         else if (key == DM_BACK)  u->view = V_PAGES;
         else if (key == DM_OK) {
@@ -826,6 +852,23 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
             if (c->analog) { dm_tune(u, c); u->fx |= FX_CLOSE; }
             else dm_say(u, now, "%c%d is now your channel.", DM_BAND_LETTER[c->band], c->chan + 1);
         }
+        return u->fx;
+    }
+
+    if (u->view == V_CLIPS && c->clip_grid && !u->erase) {
+        int n = env->clip_n, at = dm_limit(u->clip, 0, n > 0 ? n - 1 : 0);
+        if (key == DM_UP && at >= DM_GRID_COLS) at -= DM_GRID_COLS;
+        else if (key == DM_DOWN && at + DM_GRID_COLS < n) at += DM_GRID_COLS;
+        else if (key == DM_DOWN && at / DM_GRID_COLS < (n - 1) / DM_GRID_COLS) at = n - 1;
+        else if (key == DM_LEFT && at % DM_GRID_COLS == 0) u->view = V_PAGES;   /* past the first: back */
+        else if (key == DM_LEFT) at--;
+        else if (key == DM_RIGHT && at + 1 < n && (at + 1) % DM_GRID_COLS != 0) at++;
+        else if (key == DM_BACK) u->view = V_PAGES;
+        else if (key == DM_OK && n > 0) {
+            dm_send(u, "play %d", env->clip[at]);
+            u->fx |= FX_CLOSE;
+        }
+        u->clip = at;
         return u->fx;
     }
 
@@ -856,8 +899,9 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
         if (key == DM_UP)        u->page = (u->page + DM_HOME) % (DM_HOME + 1);
         else if (key == DM_DOWN) u->page = (u->page + 1) % (DM_HOME + 1);
         else if (key == DM_BACK) u->fx |= FX_CLOSE;
+        else if (key == DM_LEFT) {}            /* already at the top: the stick does not close the menu */
         else if (u->page == DM_HOME) { if (key == DM_OK) dm_go_home(c, u); }
-        else u->inside = 1;                    /* OK, LEFT or RIGHT: into the page */
+        else u->inside = 1;                    /* OK or RIGHT: into the page */
         return u->fx;
     }
 
@@ -869,15 +913,19 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
 
     if (key == DM_UP)        *row = dm_limit(*row - 1, 0, n - 1);
     else if (key == DM_DOWN) *row = dm_limit(*row + 1, 0, n - 1);
-    else if (key == DM_BACK) u->inside = 0;
-    else if (key == DM_LEFT || key == DM_RIGHT) {
-        int step = key == DM_RIGHT ? 1 : -1;
-        if (kind == K_PICK || kind == K_LEVEL) {
-            int was = dm_current(item, c, s, env);
-            int to = dm_limit(was + step, 0, dm_count(item, env) - 1);
+    else if (key == DM_BACK || key == DM_LEFT) u->inside = 0;     /* the stick left: back to the pages */
+    else if (key == DM_RIGHT) {
+        /* the next value in place: a choice goes round, a level stops at its top
+         * (OK shows all values, to go down) */
+        int was = dm_current(item, c, s, env), n2 = dm_count(item, env);
+        if (kind == K_PICK) {
+            int to = n2 > 0 ? (was + 1) % n2 : was;
+            if (to != was) dm_choose(item, to, c, s, env, u);
+        } else if (kind == K_LEVEL) {
+            int to = dm_limit(was + 1, 0, n2 - 1);
             if (to != was) dm_choose(item, to, c, s, env, u);
         } else if (kind == K_SWITCH) {
-            dm_choose(item, step > 0, c, s, env, u);
+            dm_choose(item, !was, c, s, env, u);
         }
     } else if (key == DM_OK) {
         if (kind == K_DO) dm_do(item, c, s, u, now);

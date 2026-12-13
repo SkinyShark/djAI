@@ -195,14 +195,20 @@ static void test_moving(void)
     key(DM_BACK);
     CHECK(key(DM_BACK) & FX_CLOSE, "Back in the sidebar closes the menu");
 
-    /* Left / Right change a value in place */
+    /* Right: the next value in place; the stick left goes back */
     fresh();
     c.analog = 1;
     u.row[DM_FLY] = 4;                       /* Channel */
     key(DM_RIGHT);
     CHECK(c.chan == 1 && !strcmp(u.cmd[0], "set-mode analog band R ch 2 freq 5695"), "Right: next channel, tuned at once");
-    key(DM_LEFT); key(DM_LEFT);
-    CHECK(c.chan == 0 && u.cmd_n == 0, "the value stops at its end, nothing is sent twice");
+    c.chan = 7;
+    key(DM_RIGHT);
+    CHECK(c.chan == 0, "after the last channel Right goes round to the first");
+    key(DM_LEFT);
+    CHECK(!u.inside && u.cmd_n == 0 && c.chan == 0, "the stick left goes back to the pages, nothing changes");
+    key(DM_LEFT);
+    CHECK(!u.inside && !(u.fx & FX_CLOSE), "the stick left in the pages does not close the menu");
+    key(DM_RIGHT);
 
     /* OK opens the list */
     u.row[DM_FLY] = 3;                       /* Band */
@@ -213,6 +219,8 @@ static void test_moving(void)
     CHECK(u.view == V_PAGES && c.band == 3 && !strcmp(u.cmd[0], "set-mode analog band F ch 1 freq 5740"), "choosing from the list");
     key(DM_OK); key(DM_DOWN); key(DM_BACK);
     CHECK(c.band == 3 && u.view == V_PAGES, "Back leaves the list without a change");
+    key(DM_OK); key(DM_DOWN); key(DM_LEFT);
+    CHECK(c.band == 3 && u.view == V_PAGES && u.inside, "the stick left leaves the list too");
 }
 
 static void test_pages(void)
@@ -227,7 +235,7 @@ static void test_pages(void)
     key(DM_RIGHT);
     CHECK(c.antenna == 5 && !strcmp(u.cmd[0], "set-antenna 5"), "antenna: both together");
     u.row[DM_PICTURE] = 5;                                          /* Receiver width */
-    key(DM_LEFT);
+    key(DM_RIGHT);
     CHECK(s.bw == 10 && !strcmp(u.cmd[0], "set-rxbw 10"), "receiver width 10 MHz");
     u.row[DM_PICTURE] = 3;                                          /* Gain while off */
     key(DM_RIGHT);
@@ -238,14 +246,13 @@ static void test_pages(void)
     CHECK(c.auto_rec == 1 && (fx & FX_SAVE), "OK flips a switch");
 
     u.page = DM_SOUND; u.row[DM_SOUND] = 1;                         /* Volume */
-    fx = key(DM_LEFT);
-    CHECK(c.volume == 50 && (fx & FX_FILES) && (fx & FX_HEAR), "volume steps and is heard");
+    fx = key(DM_RIGHT);
+    CHECK(c.volume == 70 && (fx & FX_FILES) && (fx & FX_HEAR), "volume steps and is heard");
 
     u.page = DM_LOOK; u.row[DM_LOOK] = 0;                           /* Window */
-    for (int i = 0; i < 12; i++) key(DM_LEFT);
-    CHECK(c.opacity == 20, "the window goes down to 20 %");
+    c.opacity = 20;
     for (int i = 0; i < 12; i++) key(DM_RIGHT);
-    CHECK(c.opacity == 100, "and up to solid");
+    CHECK(c.opacity == 100, "the window goes up to solid and stops there");
     u.row[DM_LOOK] = 2;                                             /* Home wallpaper */
     fx = key(DM_RIGHT);
     CHECK(!strcmp(c.wall_home, "djai_sharkskin_3d.jpg") && (fx & FX_FILES), "wallpaper from the folder");
@@ -283,6 +290,24 @@ static void test_grid_and_clips(void)
     fx = key(DM_OK);
     CHECK(u.view == V_CLIPS && (fx & FX_CLIPS), "my clips asks for the list");
     CHECK(key(DM_OK) == 0 && u.cmd_n == 0, "nothing to play in an empty list");
+    /* all previews: arrows move in the grid, the stick left past the first column goes back */
+    {
+        dm_cfg_t gc = c; dm_ui_t gu = u; dm_env_t ge = env;
+        gc.clip_grid = 1; gu.view = V_CLIPS; gu.clip = 0; gu.erase = 0;
+        ge.clip_n = 10;
+        for (int i = 0; i < 10; i++) ge.clip[i] = 20 - i;
+        dm_key(&gu, &gc, &s, &ge, DM_RIGHT, 1000); dm_key(&gu, &gc, &s, &ge, DM_DOWN, 1000);
+        CHECK(gu.clip == 5, "all previews: Right then Down moves one across and one row down");
+        dm_key(&gu, &gc, &s, &ge, DM_DOWN, 1000);
+        CHECK(gu.clip == 9, "Down into a short last row lands on its last clip");
+        CHECK(dm_grid_first(9, 10) == 0 && dm_grid_first(13, 20) == 4 && dm_grid_first(19, 20) == 8,
+              "the chosen clip is always on screen");
+        int gfx = dm_key(&gu, &gc, &s, &ge, DM_OK, 1000);
+        CHECK((gfx & FX_CLOSE) && !strcmp(gu.cmd[0], "play 11"), "OK plays the chosen clip");
+        gu.view = V_CLIPS; gu.clip = 4;
+        dm_key(&gu, &gc, &s, &ge, DM_LEFT, 1000);
+        CHECK(gu.view == V_PAGES, "the stick left at the first column goes back");
+    }
     env.clip_n = 3; env.clip[0] = 12; env.clip[1] = 11; env.clip[2] = 9;
     key(DM_DOWN);
     fx = key(DM_OK);
@@ -469,6 +494,22 @@ static int shot(int argc, char **argv)
     env.wall_px = wall;
     env.sd_gb = 114;
     env.battery = 87;
+    if (getenv("DM_GRID")) {                  /* all previews, the 9 newest clips, one still being made */
+        static unsigned short th[240 * 135];
+        for (int j = 0; j < 135; j++)
+            for (int i = 0; i < 240; i++) {
+                unsigned char *q = bg + ((long)(j * 8) * DM_SCREEN_W + i * 8) * 3;
+                th[j * 240 + i] = (unsigned short)((q[0] >> 3) << 11 | (q[1] >> 2) << 5 | (q[2] >> 3));
+            }
+        c.clip_grid = 1; u.view = V_CLIPS; u.page = DM_RECORD; u.inside = 1; u.clip = atoi(getenv("DM_GRID"));
+        env.clip_n = 9;
+        for (int i = 0; i < 9; i++) {
+            env.clip[i] = 28 - i;
+            env.grid_clip[i] = 28 - i;
+            env.grid[i] = i == 7 ? NULL : th;
+            env.grid_ms[i] = 29000 + i * 7000;
+        }
+    }
     if (getenv("DM_WAIT")) { env.waiting = 1; env.video = 0; env.radio.state = DM_RADIO_SETUP; }
     if (getenv("DM_SHOW")) {                  /* 2 = radio screen, 3 = scan screen */
         env.show = atoi(getenv("DM_SHOW"));
