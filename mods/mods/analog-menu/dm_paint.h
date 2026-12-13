@@ -220,7 +220,7 @@ static void dm_gills(uint32_t *cv, int x, int y, int n, int lit, int w, int h, i
 /* The cursor: a plain bar behind the line. Fainter while the keys work elsewhere. */
 static void dm_cursor(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int awake)
 {
-    dm_pane(cv, x, y, w, h, 12, rgb, awake ? 105 : 45);
+    dm_pane(cv, x, y, w, h, 5, rgb, awake ? 105 : 45);
 }
 
 static int dm_signal_steps(int dbm) { return dm_limit((dbm + 92) / 9, 0, 5); }
@@ -255,7 +255,7 @@ static void dm_sidebar(const dm_view_t *v)
         uint32_t fill = home && v->c->analog ? DM_AMBER : v->t.mark;
         if (home) dm_box(cv, v->sx + 40, ry - 24, DM_SIDE_W - 80, 1, v->t.soft, 90);
         if (here) {
-            dm_pane(cv, v->sx + 20, ry, DM_SIDE_W - 40, 68, 14, fill, awake ? 255 : 185);
+            dm_pane(cv, v->sx + 20, ry, DM_SIDE_W - 40, 68, 5, fill, awake ? 255 : 185);
             dm_text_flat(cv, v->sx + 50, ry + 23, DM_M, dm_page_name(p, v->c), v->t.ground);
         } else {
             dm_text(cv, v->sx + 50, ry + 23, DM_M, dm_page_name(p, v->c),
@@ -592,10 +592,7 @@ static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, cons
 
     g_dm_shade = (100 - solid) * 3;                       /* glass needs a shadow under the letters */
     dm_pane(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, v.t.ground, 255 * solid / 100);
-    /* sidebar darker, page a little lighter, and a line between them */
-    dm_pane_on(cv, v.sx, DM_WIN_Y, DM_SIDE_W, DM_WIN_H, 22, 0x000000, 60 + solid,
-               c->side ? 2 : 1);
-    dm_box(cv, v.px, DM_WIN_Y, v.pw, DM_WIN_H, v.t.ink, 10);
+    /* sidebar and page are the same glass; a line keeps them apart */
     dm_box(cv, c->side ? v.sx - 2 : v.sx + DM_SIDE_W, DM_WIN_Y, 2, DM_WIN_H, v.t.mark, 120);
 
     dm_sidebar(&v);
