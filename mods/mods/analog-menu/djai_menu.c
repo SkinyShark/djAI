@@ -85,6 +85,7 @@ static uint32_t *g_show, *g_spare;
 static volatile int g_open;          /* the shown canvas holds the open menu */
 static volatile unsigned long g_rev = 1;
 static unsigned long g_painted_rev;
+static unsigned long g_mixed_rev;   /* painted picture last put over the DJI screen */
 
 /* The DJI screen planes, and what lay under the window before we covered it. */
 static unsigned long g_plane[MAX_PLANES];
@@ -96,6 +97,7 @@ static int g_mixed_ok;
 
 static void (*g_set_hook)(void (*)(void));
 static int (*g_repush)(void);
+static int (*g_push_sync)(void (*)(void *), void *);
 static int (*g_tick)(int);
 static int (*g_hear)(int, int, int);
 static void (*g_oled_reload)(void);
@@ -313,7 +315,10 @@ static void find_planes(void)
         if (!dup) g_plane[n++] = a;
     }
     fclose(f);
-    if (n != g_planes || memcmp(before, g_plane, (size_t)n * sizeof g_plane[0])) g_have_under = 0;
+    if (n != g_planes || memcmp(before, g_plane, (size_t)n * sizeof g_plane[0])) {
+        g_have_under = 0;
+        g_mixed_rev = 0;
+    }
     g_planes = n;
 }
 
@@ -364,6 +369,8 @@ static void hook_up(void)
         if (g_set_hook) { g_set_hook(before_push); g_hooked = 1; say("hooked into the display push"); }
     }
     if (!g_repush) g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
+    if (!g_push_sync)
+        g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
     if (!g_tick) g_tick = (int (*)(int))dlsym(RTLD_DEFAULT, "odji_sounds_menu_tick");
     if (!g_hear) g_hear = (int (*)(int, int, int))dlsym(RTLD_DEFAULT, "odji_sounds_preview");
     if (!g_oled_reload) g_oled_reload = (void (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_reload_oled_mode");
@@ -388,13 +395,26 @@ static void refresh(void)
     g_painted_rev = rev;
     pthread_mutex_unlock(&g_lock);
 
-    if (video_running()) return;                  /* the video view lays it over each frame */
+}
+
+static void blit_menu(void *unused) { (void)unused; before_push(); }
+
+/* Over the DJI screen (no video): mix the painted menu with what DJI drew and
+ * push it at once. Retried every round until it worked: right after the UI
+ * starts there may be no screen buffers yet, and just after analog stops the
+ * video view no longer lays the menu over its frames. */
+static void put_on_screen(void)
+{
+    if (video_running()) { g_mixed_rev = 0; return; }   /* the video view lays it over each frame */
+    if (!g_open || g_mixed_rev == g_painted_rev) return;
+    if (g_planes <= 0) find_planes();
     if (g_planes <= 0 || !g_under || !g_mixed) return;
     if (!g_have_under) {
         for (int y = 0; y < DM_WIN_H; y++)
             memcpy(g_under + (long)y * DM_WIN_W, plane_row(0, DM_WIN_Y + y) + DM_WIN_X, (size_t)DM_WIN_W * 4);
         g_have_under = 1;
     }
+    pthread_mutex_lock(&g_lock);
     g_mixed_ok = 0;
     for (int y = 0; y < DM_WIN_H; y++) {
         uint32_t *row = g_mixed + (long)y * DM_WIN_W;
@@ -402,7 +422,11 @@ static void refresh(void)
         lay_over(row, g_show + (long)(DM_WIN_Y + y) * DM_SCREEN_W + DM_WIN_X, DM_WIN_W);
     }
     g_mixed_ok = 1;
-    if (!g_hooked) before_push();
+    g_mixed_rev = g_painted_rev;
+    pthread_mutex_unlock(&g_lock);
+    /* a repush alone does not run the pre-push step, so write the menu in under the push lock */
+    if (g_push_sync && g_push_sync(blit_menu, NULL) == 0) return;
+    before_push();
     if (g_repush) g_repush();
 }
 
@@ -420,6 +444,7 @@ static void uncover(void)
                        (size_t)DM_WIN_W * 4);
     g_have_under = 0;
     g_painted_rev = 0;
+    g_mixed_rev = 0;
     if (g_repush) g_repush();
 }
 
@@ -535,6 +560,7 @@ static void on_open(void)
     if (slurp(F_SETTINGS, buf, sizeof buf) > 0) dm_cfg_read(buf, &g_cfg);
     if (slurp(F_STATUS, buf, sizeof buf) > 0) dm_status_read(buf, &g_st);
     g_cfg.analog = video_running();
+    find_planes();
     find_walls();
     int to_clips = exists(F_TO_CLIPS);
     if (to_clips) { unlink(F_TO_CLIPS); find_clips(); }
@@ -644,7 +670,7 @@ static void *worker(void *unused)
                 if (load_thumb()) g_rev++;
                 pthread_mutex_unlock(&g_lock);
             }
-            if (exists(F_OPEN)) refresh();
+            if (exists(F_OPEN)) { refresh(); put_on_screen(); }
         }
 
         struct timespec nap = { 0, 10 * 1000 * 1000 };
