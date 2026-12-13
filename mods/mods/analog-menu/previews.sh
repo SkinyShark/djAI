@@ -21,4 +21,7 @@ T="$OUT/djai_menu_test"
 "$T" shot "$OUT/clips.ppm"     1 2 1 3 1 70 "$BG"
 "$T" shot "$OUT/look-glass.ppm" 4 0 1 0 1 30 "$BG"
 "$T" shot "$OUT/back-to-dji.ppm" 6 0 0 0 1 70 "$BG"
+"$T" shot "$OUT/system.ppm"    5 2 1 0 1 70 "$BG"
+"$T" shot "$OUT/remove-ask.ppm" 5 2 1 4 1 70 "$BG"
+"$T" shot "$OUT/remove-done.ppm" 5 2 1 5 1 70 "$BG"
 ls -1 "$OUT"/*.ppm

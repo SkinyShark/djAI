@@ -48,7 +48,21 @@ by itself.
 - **Sound:** menu beeps, volume, beep sound, DJI beeps, DJI warning tones.
 - **Look:** window (how solid), colours (Sharkskin, Deep sea, Reef, Dusk),
   home and idle wallpaper (always one of ours), sidebar left or right.
-- **System:** what happens after power on, the O4 calibration notice, version.
+- **System:** what happens after power on, the O4 calibration notice,
+  **Remove djAI**, version.
+
+## Remove djAI
+
+System → Remove djAI asks once more ("Keep djAI" is preselected). Then:
+
+1. analog goes off,
+2. `DISABLED` is written, so the boot hook stays stock from the next restart on,
+3. if SELinux is permissive, the installed `/vendor/odji/uninstall.sh` runs with
+   `ODJI_KEEP_UI=1` and restores the stock files (log: `remove.log`).
+
+After a normal boot SELinux is enforcing and no process in the goggles may
+write `/vendor`; then the files stay (inert) until Uninstall in the djAI app
+deletes them. The screen says which of the two happened.
 
 ## Keys
 

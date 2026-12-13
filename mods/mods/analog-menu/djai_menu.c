@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __ANDROID__
@@ -52,6 +53,10 @@
 #define F_WALLS      DIR_STATE "/bg.conf"
 #define F_OLED       DIR_STATE "/oled-hz.mode"
 #define F_LOG        DIR_STATE "/djai-menu.log"
+#define F_SWITCH_OFF DIR_STATE "/DISABLED"        /* the boot hook stays stock while this exists */
+#define F_REMOVE_LOG DIR_STATE "/remove.log"
+#define DIR_INSTALL  "/vendor/odji"
+#define F_UNINSTALL  DIR_INSTALL "/uninstall.sh"
 #define DIR_WALLS    DIR_STATE "/bg"
 #define DIR_THUMBS   DIR_STATE "/thumbs"
 #define F_VIDEO_A    "/tmp/odji-sdr-shm.bin"      /* analog video is running */
@@ -447,6 +452,67 @@ ODJI_MOD_API_EXPORT int odji_analog_menu_composite(uint32_t *fb, int stride)
     return odji_analog_menu_composite_rect(fb, stride, NULL, NULL, NULL, NULL);
 }
 
+/* ------------------------------------------------------------ remove djAI -- */
+
+/* The goggles only let a process write /vendor while SELinux is permissive. */
+static int vendor_writable(void)
+{
+    char b[8];
+    return slurp("/sys/fs/selinux/enforce", b, sizeof b) > 0 && b[0] == '0';
+}
+
+/* Run the installed uninstaller (it restores the stock files in /vendor) and wait
+ * up to 30 s. Its result is read from /vendor itself, so it does not matter
+ * whether this process may wait for its children. */
+static int run_uninstaller(void)
+{
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        int fd = open(F_REMOVE_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+        char *argv[] = { (char *)"sh", (char *)F_UNINSTALL, NULL };
+        char *envp[] = { (char *)"ODJI_KEEP_UI=1", (char *)"PATH=/system/bin:/vendor/bin:/system/xbin", NULL };
+        execve("/system/bin/sh", argv, envp);
+        _exit(127);
+    }
+    for (int i = 0; i < 150; i++) {
+        int st;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && !exists(DIR_INSTALL))) break;
+        usleep(200 * 1000);
+    }
+    return !exists(DIR_INSTALL);
+}
+
+/* Analog off, djAI switched off for every later boot, and if the goggles allow
+ * it the files in /vendor go too. Runs on its own so the menu can show progress. */
+static void *remove_worker(void *unused)
+{
+    (void)unused;
+    command("set-mode digital");
+    int fd = open(F_SWITCH_OFF, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+    int gone = exists(F_UNINSTALL) && vendor_writable() && run_uninstaller();
+    pthread_mutex_lock(&g_lock);
+    g_cfg.analog = 0;
+    g_env.removal = gone ? DM_RM_GONE : DM_RM_OFF;
+    g_rev++;
+    pthread_mutex_unlock(&g_lock);
+    say("remove djAI: %s", gone ? "files removed from /vendor" : "switched off (DISABLED), files kept");
+    return NULL;
+}
+
+static void start_removal(void)
+{
+    pthread_t th;
+    if (g_env.removal == DM_RM_WORKING) return;
+    g_env.removal = DM_RM_WORKING;
+    say("remove djAI: asked from the menu");
+    if (pthread_create(&th, NULL, remove_worker, NULL) == 0) pthread_detach(th);
+    else remove_worker(NULL);
+}
+
 /* ------------------------------------------------------------- the work ---- */
 
 static void act(int fx)
@@ -458,6 +524,7 @@ static void act(int fx)
     if ((fx & FX_HEAR) && g_hear) g_hear(g_cfg.tone, g_cfg.volume, 1);
     else if (g_tick && g_ui.beep) g_tick(g_ui.beep - 1);
     if (fx & FX_CLIPS) find_clips();
+    if (fx & FX_REMOVE) start_removal();
     if (fx & FX_CLOSE) unlink(F_OPEN);
 }
 

@@ -26,9 +26,13 @@ sync
 mount -o remount,ro /vendor
 echo "[uninstall] verified /vendor/lib64/gps.default.so MD5:"
 md5sum /vendor/lib64/gps.default.so
-echo "[uninstall] restoring stock DJI UI..."
-touch /data/local/tmp/odji/MANUAL_UI_STOP 2>/dev/null || true
-pkill -x dji_glasses 2>/dev/null || true
-sleep 0.5
-setprop dji.glasses_service 1
+# ODJI_KEEP_UI=1: started from the djAI menu inside the running DJI UI. Leave the UI
+# alone (killing it would also kill this script); the menu asks for a restart instead.
+if [ "${ODJI_KEEP_UI:-0}" != "1" ]; then
+    echo "[uninstall] restoring stock DJI UI..."
+    touch /data/local/tmp/odji/MANUAL_UI_STOP 2>/dev/null || true
+    pkill -x dji_glasses 2>/dev/null || true
+    sleep 0.5
+    setprop dji.glasses_service 1
+fi
 echo "[uninstall] DONE — 100% factory stock restored!"

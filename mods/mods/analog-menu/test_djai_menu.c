@@ -244,6 +244,31 @@ static void test_grid_and_clips(void)
     CHECK(u.view == V_CLIPS && u.page == DM_RECORD, "after a clip the menu comes back to the clips");
 }
 
+static void test_remove(void)
+{
+    int items[16];
+    fresh();
+    c.analog = 1;
+    int n = dm_page_items(DM_SYSTEM, &c, &env, items);
+    u.page = DM_SYSTEM; u.inside = 1;
+    for (u.row[DM_SYSTEM] = 0; u.row[DM_SYSTEM] < n && items[u.row[DM_SYSTEM]] != I_REMOVE; u.row[DM_SYSTEM]++) {}
+    CHECK(u.row[DM_SYSTEM] < n, "Remove djAI is on the System page");
+    int fx = key(DM_OK);
+    CHECK(u.view == V_REMOVE && u.pick == 0 && !fx, "it asks first, Keep djAI is the default");
+    fx = key(DM_OK);
+    CHECK(u.view == V_PAGES && !fx, "OK on Keep does nothing");
+    key(DM_OK); key(DM_DOWN);
+    fx = key(DM_BACK);
+    CHECK(u.view == V_PAGES && !fx, "Back keeps djAI");
+    key(DM_OK); key(DM_DOWN);
+    fx = key(DM_OK);
+    CHECK(u.view == V_REMOVED && (fx & FX_REMOVE) && !(fx & FX_CLOSE), "Down, OK removes and shows the result");
+    env.removal = DM_RM_WORKING;
+    CHECK(key(DM_OK) == 0, "keys wait while it works");
+    env.removal = DM_RM_OFF;
+    CHECK(key(DM_OK) & FX_CLOSE, "any key closes when it is done");
+}
+
 static void test_by_itself(void)
 {
     dm_autorec_t a = {0};
@@ -279,7 +304,7 @@ static void test_paint(void)
     uint32_t *cv = calloc((size_t)DM_SCREEN_W * DM_SCREEN_H, 4);
     fresh();
     env.clip_n = 2; env.clip[0] = 7; env.clip[1] = 3;
-    for (int view = V_PAGES; view <= V_CLIPS; view++)
+    for (int view = V_PAGES; view <= V_REMOVED; view++)
         for (int page = 0; page <= DM_HOME; page++)
             for (int side = 0; side < 2; side++) {
                 u.view = view; u.page = page; u.item = I_BAND; c.side = side;
@@ -380,6 +405,7 @@ int main(int argc, char **argv)
     test_moving();
     test_pages();
     test_grid_and_clips();
+    test_remove();
     test_by_itself();
     test_paint();
     if (g_bad) { printf("djAI menu: %d check(s) FAILED\n", g_bad); return 1; }

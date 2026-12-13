@@ -260,7 +260,7 @@ enum {
     I_INFOBAR, I_ANTHUD, I_OLED,
     I_BEEP_MENU, I_BEEP_DJI, I_WARN_DJI, I_VOLUME, I_TONE,
     I_OPACITY, I_TINT, I_WALL_HOME, I_WALL_IDLE, I_SIDE,
-    I_STARTUP, I_CALBANNER, I_ABOUT
+    I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT
 };
 
 enum { K_DO, K_SWITCH, K_PICK, K_LEVEL, K_NOTE };
@@ -277,7 +277,11 @@ typedef struct {
     int clip[DM_CLIP_MAX];             /* clip numbers, newest first */
     const unsigned short *thumb;       /* 240 x 135 RGB565 of the chosen clip, or NULL */
     unsigned thumb_ms;                 /* its length */
+    int removal;                       /* see DM_RM_ */
 } dm_env_t;
+
+/* How far "Remove djAI" has got. */
+enum { DM_RM_NONE, DM_RM_WORKING, DM_RM_GONE, DM_RM_OFF };
 
 /* The name of a sidebar line. The last one leaves analog, so it says so while analog runs. */
 static const char *dm_page_name(int page, const dm_cfg_t *c)
@@ -296,7 +300,7 @@ static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *
                                    I_FINE, I_SCANSET, I_INFOBAR, I_ANTHUD, I_OLED, -1 };
     static const int sound[]   = { I_BEEP_MENU, I_VOLUME, I_TONE, I_BEEP_DJI, I_WARN_DJI, -1 };
     static const int look[]    = { I_OPACITY, I_TINT, I_WALL_HOME, I_WALL_IDLE, I_SIDE, -1 };
-    static const int sys[]     = { I_STARTUP, I_CALBANNER, I_ABOUT, -1 };
+    static const int sys[]     = { I_STARTUP, I_CALBANNER, I_REMOVE, I_ABOUT, -1 };
     static const int *const all[DM_PAGE_N] = { fly, record, picture, sound, look, sys };
     int n = 0;
     if (page < 0 || page >= DM_PAGE_N) return 0;
@@ -311,7 +315,7 @@ static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *
 static int dm_kind(int item)
 {
     switch (item) {
-    case I_GO: case I_SCAN: case I_REC: case I_GRID: case I_CLIPS: return K_DO;
+    case I_GO: case I_SCAN: case I_REC: case I_GRID: case I_CLIPS: case I_REMOVE: return K_DO;
     case I_AUTOREC: case I_INFOBAR: case I_BEEP_MENU: case I_BEEP_DJI: case I_WARN_DJI:
         return K_SWITCH;
     case I_VOLUME: case I_OPACITY: return K_LEVEL;
@@ -354,6 +358,7 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_SIDE:      return "Sidebar";
     case I_STARTUP:   return "After power on";
     case I_CALBANNER: return "O4 calibration notice";
+    case I_REMOVE:    return "Remove djAI";
     case I_ABOUT:     return "djAI menu";
     }
     return "";
@@ -507,7 +512,7 @@ static void dm_option(int item, int at, const dm_cfg_t *c, const dm_env_t *env,
 
 /* ------------------------------------------------------------- the menu -- */
 
-enum { V_PAGES, V_LIST, V_GRID, V_CLIPS };
+enum { V_PAGES, V_LIST, V_GRID, V_CLIPS, V_REMOVE, V_REMOVED };
 enum { DM_UP, DM_DOWN, DM_LEFT, DM_RIGHT, DM_OK, DM_BACK };
 
 /* What the caller has to do after a key. */
@@ -517,6 +522,7 @@ enum { DM_UP, DM_DOWN, DM_LEFT, DM_RIGHT, DM_OK, DM_BACK };
 #define FX_CLIPS     8     /* read the list of clips again */
 #define FX_HAND_REC  16    /* recording was started or stopped by hand */
 #define FX_HEAR      32    /* play the chosen beep once */
+#define FX_REMOVE    64    /* take djAI off the goggles */
 
 #define DM_CMD_MAX 6
 
@@ -676,6 +682,10 @@ static void dm_do(int item, dm_cfg_t *c, const dm_status_t *s, dm_ui_t *u, long 
         u->erase = 0;
         u->fx |= FX_CLIPS;
         break;
+    case I_REMOVE:
+        u->view = V_REMOVE;
+        u->pick = 0;                         /* the cursor starts on "Keep djAI" */
+        break;
     }
 }
 
@@ -686,6 +696,20 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
     u->fx = 0;
     u->cmd_n = 0;
     u->beep = key == DM_BACK ? 3 : (key == DM_OK ? 2 : 1);
+
+    if (u->view == V_REMOVE) {               /* asked once more, Keep is the default */
+        if (key == DM_UP || key == DM_DOWN) u->pick = !u->pick;
+        else if (key == DM_BACK || key == DM_LEFT) u->view = V_PAGES;
+        else if (key == DM_OK) {
+            if (u->pick == 1) { u->view = V_REMOVED; u->fx |= FX_REMOVE; }
+            else u->view = V_PAGES;
+        }
+        return u->fx;
+    }
+    if (u->view == V_REMOVED) {              /* the result; any key closes once it is done */
+        if (env->removal != DM_RM_WORKING) u->fx |= FX_CLOSE;
+        return u->fx;
+    }
 
     if (u->view == V_LIST) {
         int n = dm_count(u->item, env);

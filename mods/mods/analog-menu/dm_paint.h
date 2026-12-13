@@ -330,7 +330,7 @@ static void dm_row_value(const dm_view_t *v, int item, char *out, size_t n)
     case I_SCAN:
         snprintf(out, n, "%s", v->c->scan_all ? "88 channels" : "48 channels");
         return;
-    case I_REC: case I_GRID:
+    case I_REC: case I_GRID: case I_REMOVE:
         return;
     case I_CLIPS:
         if (v->env->clip_n > 0) snprintf(out, n, "%d", v->env->clip_n);
@@ -350,7 +350,7 @@ static void dm_row(const dm_view_t *v, int item, int y, int here)
     uint32_t *cv = v->cv;
     int kind = dm_kind(item);
     int awake = here && v->u->inside;
-    int leaving = item == I_GO && v->c->analog;
+    int leaving = (item == I_GO && v->c->analog) || item == I_REMOVE;
     uint32_t mark = leaving ? DM_AMBER : v->t.mark;
     int left = v->px + 22, right = v->px + v->pw - 56;
     int ty = y + 24;
@@ -414,6 +414,46 @@ static const char *dm_page_hint(const dm_view_t *v, int item)
     case K_NOTE:               return "Back  pages";
     }
     return "OK  go      Back  pages";
+}
+
+/* "Remove djAI": asked once more, then what happened. */
+static void dm_remove(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    int x = v->px + 62, y = DM_WIN_Y + 190;
+    dm_header(v, "Remove djAI");
+
+    if (v->u->view == V_REMOVE) {
+        dm_text(cv, x, y, DM_M, "Analog goes off and djAI no longer starts.", v->t.ink);
+        dm_text(cv, x, y + 54, DM_M, "After the next restart the goggles are plain DJI O4.", v->t.ink);
+        dm_text(cv, x, y + 108, DM_M, "Your clips on the SD card stay.", v->t.soft);
+        static const char *const pick[2] = { "Keep djAI", "Remove djAI" };
+        for (int i = 0; i < 2; i++) {
+            int ry = y + 210 + i * DM_ROW_H, here = i == v->u->pick;
+            if (here) dm_cursor(cv, v->px + 22, ry, v->pw - 44, DM_ROW_H - 8, i ? DM_RED : v->t.mark, 1);
+            dm_text(cv, x, ry + 24, DM_M, pick[i], here ? v->t.ink : v->t.soft);
+        }
+        dm_footer(v, "Up / Down  choose      OK  do it      Back  keep djAI");
+        return;
+    }
+
+    switch (v->env->removal) {
+    case DM_RM_WORKING:
+        dm_text(cv, x, y, DM_M, "Removing djAI ...", v->t.ink);
+        dm_footer(v, "Please wait");
+        return;
+    case DM_RM_GONE:
+        dm_text(cv, x, y, DM_M, "djAI is removed from the goggles.", v->t.ink);
+        dm_text(cv, x, y + 54, DM_M, "Restart the goggles to finish.", v->t.soft);
+        break;
+    default:
+        dm_text(cv, x, y, DM_M, "djAI is switched off for good.", v->t.ink);
+        dm_text(cv, x, y + 54, DM_M, "Restart the goggles: they start as plain DJI O4.", v->t.ink);
+        dm_text(cv, x, y + 108, DM_M, "The goggles do not let djAI delete its own files.", v->t.soft);
+        dm_text(cv, x, y + 162, DM_M, "To delete them too, use Uninstall in the djAI app.", v->t.soft);
+        break;
+    }
+    dm_footer(v, "Any key  close");
 }
 
 static void dm_page(const dm_view_t *v)
@@ -599,6 +639,7 @@ static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, cons
     if (u->view == V_LIST) dm_list(&v);
     else if (u->view == V_GRID) dm_grid(&v);
     else if (u->view == V_CLIPS) dm_clips(&v);
+    else if (u->view == V_REMOVE || u->view == V_REMOVED) dm_remove(&v);
     else dm_page(&v);
 
     dm_ring(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, 2, v.t.mark, 170);
