@@ -5033,6 +5033,33 @@ int c_main(int argc, char **argv)
                             g_play_paused = 0; __atomic_store_n(&g_play_want, 1, __ATOMIC_RELEASE);
                             { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
                             g_play_gen++;
+                        } else if (starts_with(line, "set-picture") || starts_with(line, "picture")) {
+                            /* "set-picture auto|sharp|rescue": smoothing and colour by the measured
+                             * signal quality (auto, the default), never (sharp), always the strongest
+                             * (rescue). "picture" alone logs the measurement. */
+                            const char *pa = line + (starts_with(line, "set-picture") ? 11 : 7);
+                            while (*pa == ' ') pa++;
+                            int pm = -1;
+                            if (starts_with(pa, "auto")) pm = CVBS_PQ_AUTO;
+                            else if (starts_with(pa, "sharp")) pm = CVBS_PQ_SHARP;
+                            else if (starts_with(pa, "rescue")) pm = CVBS_PQ_RESCUE;
+                            if (pm >= 0) {
+                                fm_cvbs_set_picture_default((cvbs_picture_t)pm);
+                                fm_cvbs_set_picture(&g_demod, (cvbs_picture_t)pm);
+                            }
+                            static const char *const pq_names[4] = { "auto", "sharp", "rescue", "fixed" };
+                            char pb[200], *pp = pb;
+                            pp = buf_str(pp, "[picture] mode=");
+                            pp = buf_str(pp, pq_names[g_demod.pq_mode & 3]);
+                            pp = buf_str(pp, " snr_cdb=");
+                            pp = buf_u64(pp, g_demod.pq_have && g_demod.pq_snr_db > 0.0f ? (u64)(g_demod.pq_snr_db * 100.0f) : 0ULL);
+                            pp = buf_str(pp, " last_cdb=");
+                            pp = buf_u64(pp, g_demod.pq_snr_last > 0.0f ? (u64)(g_demod.pq_snr_last * 100.0f) : 0ULL);
+                            pp = buf_str(pp, " ly="); pp = buf_u64(pp, (u64)g_demod.pq_ly);
+                            pp = buf_str(pp, " lc="); pp = buf_u64(pp, (u64)g_demod.pq_lc);
+                            pp = buf_str(pp, " fc="); pp = buf_u64(pp, (u64)g_demod.pq_fc);
+                            pp = buf_str(pp, "\n");
+                            sys_write(1, pb, (size_t)(pp - pb));
                         } else if (starts_with(line, "x4-test")) {
                             /* "x4-test [frames [samples]]": the hook's framed four-receiver stream (default
                              * 512 frames of 3000, a frame per USB pool buffer). Checks every frame header, logs the rate, lost samples
