@@ -4275,7 +4275,10 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
          * dropping the whole strip (which held the old top band in a third of all fields). */
         int vs_hidden = 0;
         d->strip_pred = 0;
-        if (!is_pal && d->hole_e > d->hole_s && d->tbc_pred_field_lines > 250.0 &&
+        /* When a DMA gap sits over the V-sync region the origin cannot be measured, so coast on the
+         * predicted cadence rather than attempt detection on corrupt samples. PAL fills in its fixed
+         * 312.5-line prediction above, so this guards both standards (PAL's cadence is the steadier one). */
+        if (d->hole_e > d->hole_s && d->tbc_pred_field_lines > 250.0 &&
             (double)d->hole_e > v_rel - 6.0 * L_exact && (double)d->hole_s < v_rel + 20.0 * L_exact)
             vs_hidden = 1;
         if (vs_hidden) {
