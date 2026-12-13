@@ -35,7 +35,10 @@ cp "$ROOT/mods/build/libodji_loader.so" "$PAY/"
 for m in mod_display_hook.so mod_input_guard.so mod_sdr_view.so mod_analog_menu.so mod_switch_aircraft.so mod_sounds.so mod_background.so mod_cal_hide.so; do
     cp "$ROOT/mods/build/$m" "$PAY/mods/$m"
 done
-rm -f "$PAY/bg/"*.jpg
+rm -f "$PAY/bg/"*.jpg "$PAY/bg/"*.rgb
 cp "$ROOT/mods/mods/analog-menu/wallpapers/"*.jpg "$PAY/bg/" 2>/dev/null || true
+for j in "$PAY/bg/"*.jpg; do    # the menu lays these raw pictures over the whole screen
+    python3 "$ROOT/mods/mods/analog-menu/wall_raw.py" "$j" >/dev/null
+done
 python3 "$ROOT/installer/installer.py" --selftest
 echo "OK: installer/payload/ refreshed and verified!"

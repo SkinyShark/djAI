@@ -183,6 +183,9 @@ struct __attribute__((packed)) odji_rsp {
 #define PATH_MENU_CMD    ODJI_DIR "/menu.cmd"
 #define PATH_PLAYING     ODJI_DIR "/playing"   /* a clip is playing: sdr-view BACK returns to the gallery */
 #define PATH_SCAN_TXT    ODJI_DIR "/scan-results.txt"
+#define PATH_DJAI_UI     "/tmp/djai-ui"          /* the djAI menu draws the busy screens itself */
+#define PATH_SCAN_NOW    "/tmp/djai-scan.txt"    /* a scan runs: done total band ch best_b best_c best_db */
+#define PATH_SCAN_STOP   "/tmp/djai-scan-stop"   /* the menu calls the scan off: "keep" or "digital" */
 #define PATH_ANALOG_CONF ODJI_DIR "/analog.conf"
 #define PATH_RF_SWITCH   ODJI_DIR "/s2_rf_switch.sh"
 #define PATH_RF_SWITCH_V "/vendor/odji/s2_rf_switch.sh"
@@ -1729,6 +1732,7 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     s32 tc = read_soc_temp_c();
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "armed=0\n");
+    p = buf_str(p, "radio_analog="); p = buf_u64(p, (u64)(g_rf_hooked ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "signal_db="); p = buf_s64(p, signal_db);           p = buf_str(p, "\n");
     p = buf_str(p, "rx_bw_mhz="); p = buf_u64(p, g_bw20_on ? 20u : 10u); p = buf_str(p, "\n");
     p = buf_str(p, "rx_bw20_pair="); p = buf_u64(p, g_bw20_on ? (g_bw20_base == 0u ? 23u : 1u) : 0u);
@@ -2157,6 +2161,14 @@ static void render_scan_progress(u32 done, u32 total, u32 cur_b, u32 cur_c, u32 
     u32 *dst = shm_acquire_draw_buf(&slot);
 
     px_fill_buf(dst, 0, 0, CANVAS_W, CANVAS_H, 0xff08121c);
+    {
+        s64 ui = sys_open(PATH_DJAI_UI, O_RDONLY, 0);
+        if (ui >= 0) {                          /* the djAI menu shows the scan: plain canvas only */
+            sys_close((int)ui);
+            shm_commit_draw_buf(slot, 2u, cur_mhz, best_db, 0u, 0u, ++g_scan_seq);
+            return;
+        }
+    }
     px_fill_buf(dst, 110, 112, 420, 136, 0xff102436);
     px_fill_buf(dst, 110, 112, 420, 2, 0xff2fd3c8);
     px_fill_buf(dst, 110, 246, 420, 2, 0xff2fd3c8);
@@ -2189,8 +2201,37 @@ static void render_scan_progress(u32 done, u32 total, u32 cur_b, u32 cur_c, u32 
 }
 
 /* ---- Live hardware 5.8 GHz channel scan (common=A,B,E,F,R,H | all=all 11 bands) ---- */
-static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c, s32 *out_best_db)
+/* The djAI menu asked to call the scan off? to_dji: the scan was started over the DJI
+ * home, so no picture afterwards (the radio stays analog, the menu comes back). */
+static int scan_stop_asked(int *to_dji)
 {
+    char b[16];
+    s64 sf = sys_open(PATH_SCAN_STOP, O_RDONLY, 0);
+    if (sf < 0) return 0;
+    s64 n = sys_read((int)sf, b, sizeof(b) - 1);
+    sys_close((int)sf);
+    sys_unlink(PATH_SCAN_STOP);
+    if (n < 0) n = 0;
+    b[n] = 0;
+    *to_dji = starts_with(b, "menu") || starts_with(b, "digital");   /* no picture after it */
+    return 1;
+}
+
+static void write_scan_now(u32 done, u32 total, u32 b, u32 c, u32 bb, u32 bc, s32 bdb)
+{
+    char t[96], *p = t;
+    p = buf_u64(p, done); p = buf_str(p, " "); p = buf_u64(p, total); p = buf_str(p, " ");
+    p = buf_u64(p, b);    p = buf_str(p, " "); p = buf_u64(p, c);     p = buf_str(p, " ");
+    p = buf_u64(p, bb);   p = buf_str(p, " "); p = buf_u64(p, bc);    p = buf_str(p, " ");
+    p = buf_s64(p, bdb);  p = buf_str(p, "\n");
+    write_file_atomic("/tmp/djai-scan.tmp", PATH_SCAN_NOW, t, (size_t)(p - t));
+}
+
+static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c, s32 *out_best_db,
+                         int *out_stopped, int *out_to_dji)
+{
+    *out_stopped = 0;
+    *out_to_dji = 0;
     struct odji_rsp rsp;
     u32 rb = 0;
     /* Set 10 MHz BW (bw=4, 15.36 MSPS) for optimal 8 MHz analog channel selectivity */
@@ -2218,12 +2259,14 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
     u32 best_rms = 0, best_b = 4, best_c = 0;
     s32 best_db = -110;
 
-    for (u32 b = 0; b < 11u; b++) {
+    for (u32 b = 0; b < 11u && !*out_stopped; b++) {
         if (!scan_all && b >= 5u && b != 9u) continue; /* common: A,B,E,F,R + H */
         for (u32 c = 0; c < 8u; c++) {
             u32 mhz = BAND_FREQ[b][c];
             u32 nf  = mhz_to_nf(mhz);
             if (nf == 0u) continue;
+            if (scan_stop_asked(out_to_dji)) { *out_stopped = 1; break; }
+            write_scan_now(scanned, total_ch, b, c, best_b, best_c, best_db);
             u32 res[8] = {0};
             if (s2_cmd(fd, CMD_SCAN_CH, nf, 0x0003c000u, 0, 0, &rsp, res, sizeof(res), 4000) != 0)
                 continue;
@@ -2240,6 +2283,12 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
                 render_scan_progress(scanned, total_ch, b, c, mhz, best_b, best_c, best_db);
             }
         }
+    }
+
+    sys_unlink(PATH_SCAN_NOW);
+    if (*out_stopped) {                   /* called off: nothing found, the old channel stays */
+        out_str("SCAN CALLED OFF by the djAI menu\n");
+        return scanned;
     }
 
     /* Simple bubble sort to find median noise floor RMS */
@@ -2339,11 +2388,11 @@ static int probe_hook_live(int *fdp)
     return 0;
 }
 
-static int ensure_analog_rf(int *fdp)
+static int ensure_analog_rf_ex(int *fdp, int keep_menu)
 {
     if (probe_hook_live(fdp)) return 0;
     /* Hide analog-menu overlay so user sees the centered volatile RF setup popup cleanly */
-    sys_unlink(PATH_ANALOG_ON);
+    if (!keep_menu) sys_unlink(PATH_ANALOG_ON);
     out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
     int rc = run_rf_switch("setup");
     if (rc != 0) {
@@ -2359,6 +2408,8 @@ static int ensure_analog_rf(int *fdp)
     g_rf_hooked = 0;
     return -1;
 }
+
+static int ensure_analog_rf(int *fdp) { return ensure_analog_rf_ex(fdp, 0); }
 
 static void revert_to_stock_digital(int *fdp)
 {
@@ -4488,7 +4539,9 @@ int c_main(int argc, char **argv)
     /* Mode 1: One-shot live 5 GHz hardware channel scan + canvas snapshot */
     if (mode_scan_once) {
         u32 bb = 4, bc = 4; s32 bdb = -100;
-        run_live_scan(fd, scan_all, &bb, &bc, &bdb);
+        int stopped1 = 0, to_dji1 = 0;
+        run_live_scan(fd, scan_all, &bb, &bc, &bdb, &stopped1, &to_dji1);
+        (void)stopped1; (void)to_dji1;
         /* Tune to best channel and capture 1 live spectrum frame */
         u32 nf = mhz_to_nf(BAND_FREQ[bb][bc]);
         u32 tres[2] = {0};
@@ -4713,7 +4766,11 @@ int c_main(int argc, char **argv)
                                 cur_mode = 0;
                                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                             }
-                        } else if (starts_with(line, "set-mode digital")) {
+                        } else if (starts_with(line, "set-mode digital") || starts_with(line, "set-mode standby")) {
+                            /* digital: the radio goes back to DJI O4.
+                             * standby: only the picture stops; the radio stays analog, so the
+                             * next start or scan needs no switching (the djAI menu wants that). */
+                            int standby = starts_with(line, "set-mode standby");
                             __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                             for (int dw = 0; dw < 30 && __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE); dw++)
                                 sleep_ms(20);
@@ -4726,12 +4783,19 @@ int c_main(int argc, char **argv)
                             g_rf_gain_idx = GAIN_STOCK;
                             g_agc_hi_streak = 0u;
                             g_agc_low_streak = 0u;
-                            if (was_active) {
+                            if (was_active && !standby) {
                                 revert_to_stock_digital(&fd);
                             } else {
                                 shm_close_digital();
                             }
                             write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                        } else if (starts_with(line, "prepare-analog")) {
+                            /* The djAI menu was opened over the DJI home: switch the radio to
+                             * analog now, while the user chooses, and keep the menu open. */
+                            if (cur_mode == 0 && ensure_analog_rf_ex(&fd, 1) == 0) {
+                                out_str("prepare-analog: radio ready, waiting for the menu\n");
+                                write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                            }
                         } else if (starts_with(line, "search ")) {
                             if (ensure_analog_rf(&fd) == 0) {
                                 pipe_drain();
@@ -4741,11 +4805,15 @@ int c_main(int argc, char **argv)
                                 sys_unlink(PATH_ANALOG_ON);
                                 int do_all = starts_with(line + 7, "all");
                                 u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
-                                run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
+                                int stopped = 0, to_dji = 0;
+                                run_live_scan(fd, do_all, &bb, &bc, &cur_dbm, &stopped, &to_dji);
                                 cur_band = bb; cur_ch = bc + 1u; cur_freq = BAND_FREQ[bb][bc];
-                                g_pub_band = cur_band; g_pub_ch = bc; g_scans_done++;
-                                g_nf_override = 0u;
-                                g_finetune_nf = 0;
+                                g_pub_band = cur_band; g_pub_ch = bc;
+                                if (!stopped) {
+                                    g_scans_done++;
+                                    g_nf_override = 0u;
+                                    g_finetune_nf = 0;
+                                }
                                 u32 nf = mhz_to_nf(cur_freq);
                                 if (nf) {
                                     u32 tres[2] = {0};
@@ -4756,6 +4824,20 @@ int c_main(int argc, char **argv)
                                     g_ant_probe_rem = (cur_ant == 0u) ? 4u : 0u;
                                 }
                                 cur_mode = 1;
+                                if (stopped && to_dji) {
+                                    /* called off, and it was started from the DJI home: no
+                                     * picture, the radio stays analog, the menu comes back */
+                                    cur_mode = 0;
+                                    last_tuned_nf = 0u;
+                                    pipe_drain();
+                                    g_demod_inited = 0;
+                                    shm_close_digital();
+                                    write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                                }
+                                if (stopped) {         /* the djAI menu opens again where you were */
+                                    s64 of = sys_open(PATH_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                                    if (of >= 0) sys_close((int)of);
+                                }
                                 /* Flush any stale stick presses queued during the scan so video resumes cleanly */
                                 s64 ffd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
                                 if (ffd >= 0) {

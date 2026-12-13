@@ -25,14 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
-#endif
-#ifdef __ARM_NEON
-#include <arm_neon.h>
 #endif
 
 #include "api.h"
@@ -61,6 +59,11 @@
 #define DIR_THUMBS   DIR_STATE "/thumbs"
 #define F_VIDEO_A    "/tmp/odji-sdr-shm.bin"      /* analog video is running */
 #define F_VIDEO_B    "/tmp/odji-sdr-canvas.bin"
+#define F_RADIO      "/tmp/odji-rf-popup.txt"     /* the receiver switches the radio: STATE|PCT|.. */
+#define F_SCAN       "/tmp/djai-scan.txt"         /* a scan is running, with how far it got */
+#define F_SCAN_STOP  "/tmp/djai-scan-stop"        /* asks the receiver to call the scan off */
+#define F_KEYS_OURS  DIR_STATE "/overlay-on"      /* DJI gets no keys while this exists */
+#define F_UI_HERE    "/tmp/djai-ui"               /* the receiver leaves its own screens out */
 
 #define MAX_PLANES 8
 
@@ -82,7 +85,10 @@ static int g_thumb_clip = -1;        /* clip number g_thumb belongs to */
 
 /* Two canvases: one is shown, the other is painted; swapped under the lock. */
 static uint32_t *g_show, *g_spare;
-static volatile int g_open;          /* the shown canvas holds the open menu */
+static volatile int g_open;          /* the shown canvas holds the menu or a busy screen */
+static long g_wait_since;            /* you asked for analog and may have to wait for the radio */
+static int g_scan_seen;              /* the scan file has shown up since the scan was asked */
+static long g_scan_asked_at;
 static volatile unsigned long g_rev = 1;
 static unsigned long g_painted_rev;
 static unsigned long g_mixed_rev;   /* painted picture last put over the DJI screen */
@@ -90,10 +96,12 @@ static unsigned long g_mixed_rev;   /* painted picture last put over the DJI scr
 /* The DJI screen planes, and what lay under the window before we covered it. */
 static unsigned long g_plane[MAX_PLANES];
 static int g_planes;
-static uint32_t *g_under;            /* window-sized copy of plane 0 */
+static uint32_t *g_under;            /* screen-sized copy of plane 0, only without a wallpaper file */
 static int g_have_under;
-static uint32_t *g_mixed;            /* window-sized: g_under with the menu laid over it */
+static uint32_t *g_mixed;            /* screen-sized: the painted menu, ready for the planes */
 static int g_mixed_ok;
+static uint32_t *g_wall;             /* the home wallpaper as pixels (bg/NAME.rgb), or NULL */
+static char g_wall_name[64];
 
 static void (*g_set_hook)(void (*)(void));
 static int (*g_repush)(void);
@@ -230,6 +238,51 @@ static int find_walls(void)
     return changed;
 }
 
+/* The home wallpaper as raw pixels: bg/NAME.rgb (1920 x 1080, 3 bytes a pixel, made
+ * from NAME.jpg when djAI is built). The menu lays it over the whole screen so that
+ * neither the DJI screen nor the video shows through. Without it: plain dark. */
+static void load_wall(void)
+{
+    if (g_wall && !strcmp(g_wall_name, g_cfg.wall_home)) return;
+    snprintf(g_wall_name, sizeof g_wall_name, "%s", g_cfg.wall_home);
+    char path[160];
+    snprintf(path, sizeof path, "%s/%s", DIR_WALLS, g_cfg.wall_home);
+    char *dot = strrchr(path, '.');
+    if (dot) snprintf(dot, sizeof path - (size_t)(dot - path), ".rgb");
+    const size_t n = (size_t)DM_SCREEN_W * DM_SCREEN_H;
+    unsigned char *raw = malloc(n * 3);
+    uint32_t *px = g_wall ? g_wall : malloc(n * 4);
+    int fd = open(path, O_RDONLY);
+    size_t got = 0;
+    if (fd >= 0 && raw) {
+        ssize_t r;
+        while (got < n * 3 && (r = read(fd, raw + got, n * 3 - got)) > 0) got += (size_t)r;
+    }
+    if (fd >= 0) close(fd);
+    if (raw && px && got == n * 3) {
+        for (size_t i = 0; i < n; i++)
+            px[i] = (uint32_t)raw[i * 3] << 16 | (uint32_t)raw[i * 3 + 1] << 8 | raw[i * 3 + 2];
+        g_wall = px;
+        say("wallpaper %s laid under the menu", path);
+    } else {
+        if (px && px != g_wall) free(px);
+        free(g_wall);
+        g_wall = NULL;
+        if (!g_under) g_under = malloc(n * 4);
+        say("no %s: the menu sits on a plain dark screen", path);
+    }
+    free(raw);
+    g_env.wall_px = g_wall;
+}
+
+/* Free space on the SD card in GB, -1 without a card. */
+static int sd_free_gb(void)
+{
+    struct statvfs v;
+    if (statvfs("/mnt/media_rw/sdcard0", &v) != 0 || v.f_blocks == 0) return -1;
+    return (int)((unsigned long long)v.f_bavail * v.f_frsize / 1000000000ULL);
+}
+
 static int newest_first(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
 
 /* Ask the receiver for a fresh list of clips and wait for it (up to 1 s). */
@@ -324,42 +377,14 @@ static void find_planes(void)
 
 static uint32_t *plane_row(int i, int y) { return (uint32_t *)g_plane[i] + (long)y * DM_SCREEN_W; }
 
-/* Lay one row of the canvas (src) over dst. */
-static void lay_over(uint32_t *dst, const uint32_t *src, int n)
-{
-    int x = 0;
-#ifdef __ARM_NEON
-    const uint16x8_t round = vdupq_n_u16(128);
-    for (; x + 8 <= n; x += 8) {
-        uint8x8x4_t s = vld4_u8((const uint8_t *)(src + x));
-        uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + x));
-        uint8x8_t a = s.val[3], keep = vmvn_u8(a);
-        for (int k = 0; k < 3; k++) {
-            uint16x8_t m = vmlal_u8(vmlal_u8(round, s.val[k], a), d.val[k], keep);
-            d.val[k] = vshrn_n_u16(vsraq_n_u16(m, m, 8), 8);    /* divide by 255 */
-        }
-        d.val[3] = vdup_n_u8(255);
-        vst4_u8((uint8_t *)(dst + x), d);
-    }
-#endif
-    for (; x < n; x++) {
-        uint32_t s = src[x], d = dst[x], a = s >> 24, keep = 255 - a, o = 0xFF000000u;
-        for (int sh = 0; sh < 24; sh += 8) {
-            uint32_t m = ((s >> sh) & 255) * a + ((d >> sh) & 255) * keep + 128;
-            o |= ((m + (m >> 8)) >> 8) << sh;
-        }
-        dst[x] = o;
-    }
-}
 
 /* Before each display push: put the menu back over whatever DJI drew. */
 static void before_push(void)
 {
     if (!g_open || !g_mixed_ok || video_running()) return;
     for (int i = 0; i < g_planes; i++)
-        for (int y = 0; y < DM_WIN_H; y++)
-            memcpy(plane_row(i, DM_WIN_Y + y) + DM_WIN_X, g_mixed + (long)y * DM_WIN_W,
-                   (size_t)DM_WIN_W * 4);
+        for (int y = 0; y < DM_SCREEN_H; y++)
+            memcpy(plane_row(i, y), g_mixed + (long)y * DM_SCREEN_W, (size_t)DM_SCREEN_W * 4);
 }
 
 static void hook_up(void)
@@ -408,19 +433,15 @@ static void put_on_screen(void)
     if (video_running()) { g_mixed_rev = 0; return; }   /* the video view lays it over each frame */
     if (!g_open || g_mixed_rev == g_painted_rev) return;
     if (g_planes <= 0) find_planes();
-    if (g_planes <= 0 || !g_under || !g_mixed) return;
-    if (!g_have_under) {
-        for (int y = 0; y < DM_WIN_H; y++)
-            memcpy(g_under + (long)y * DM_WIN_W, plane_row(0, DM_WIN_Y + y) + DM_WIN_X, (size_t)DM_WIN_W * 4);
+    if (g_planes <= 0 || !g_mixed) return;
+    if (!g_wall && g_under && !g_have_under) {          /* no wallpaper file: keep what DJI drew */
+        for (int y = 0; y < DM_SCREEN_H; y++)
+            memcpy(g_under + (long)y * DM_SCREEN_W, plane_row(0, y), (size_t)DM_SCREEN_W * 4);
         g_have_under = 1;
     }
     pthread_mutex_lock(&g_lock);
     g_mixed_ok = 0;
-    for (int y = 0; y < DM_WIN_H; y++) {
-        uint32_t *row = g_mixed + (long)y * DM_WIN_W;
-        memcpy(row, g_under + (long)y * DM_WIN_W, (size_t)DM_WIN_W * 4);
-        lay_over(row, g_show + (long)(DM_WIN_Y + y) * DM_SCREEN_W + DM_WIN_X, DM_WIN_W);
-    }
+    memcpy(g_mixed, g_show, (size_t)DM_SCREEN_W * DM_SCREEN_H * 4);   /* the menu covers it all */
     g_mixed_ok = 1;
     g_mixed_rev = g_painted_rev;
     pthread_mutex_unlock(&g_lock);
@@ -437,11 +458,16 @@ static void uncover(void)
     g_open = 0;
     g_mixed_ok = 0;
     pthread_mutex_unlock(&g_lock);
-    if (g_have_under && !video_running())
+    /* Our wallpaper is what the DJI home shows under its icons, so it is the clean
+     * thing to leave behind (a copy taken earlier may hold an old video frame). */
+    const uint32_t *back = g_wall ? g_wall : (g_have_under ? g_under : NULL);
+    if (back && g_planes > 0 && !video_running())
         for (int i = 0; i < g_planes; i++)
-            for (int y = 0; y < DM_WIN_H; y++)
-                memcpy(plane_row(i, DM_WIN_Y + y) + DM_WIN_X, g_under + (long)y * DM_WIN_W,
-                       (size_t)DM_WIN_W * 4);
+            for (int y = 0; y < DM_SCREEN_H; y++) {
+                uint32_t *row = plane_row(i, y);
+                const uint32_t *src = back + (long)y * DM_SCREEN_W;
+                for (int x = 0; x < DM_SCREEN_W; x++) row[x] = 0xFF000000u | src[x];
+            }
     g_have_under = 0;
     g_painted_rev = 0;
     g_mixed_rev = 0;
@@ -450,6 +476,9 @@ static void uncover(void)
 
 /* Asked by the video view once per frame while analog runs.
  * 0 = the menu is closed; anything else changes whenever it looks different. */
+/* Tells the video view that this menu draws the radio and scan screens itself. */
+ODJI_MOD_API_EXPORT int odji_djai_draws_radio(void) { return 1; }
+
 ODJI_MOD_API_EXPORT unsigned long odji_analog_menu_version(void)
 {
     return g_open ? g_painted_rev : 0UL;
@@ -461,14 +490,13 @@ ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride
     if (!fb || stride < DM_SCREEN_W) return 0;
     pthread_mutex_lock(&g_lock);
     if (!g_open || !g_show) { pthread_mutex_unlock(&g_lock); return 0; }
-    for (int j = 0; j < DM_WIN_H; j++)
-        lay_over(fb + (long)(DM_WIN_Y + j) * stride + DM_WIN_X,
-                 g_show + (long)(DM_WIN_Y + j) * DM_SCREEN_W + DM_WIN_X, DM_WIN_W);
+    for (int j = 0; j < DM_SCREEN_H; j++)           /* the menu is solid: it hides the video */
+        memcpy(fb + (long)j * stride, g_show + (long)j * DM_SCREEN_W, (size_t)DM_SCREEN_W * 4);
     pthread_mutex_unlock(&g_lock);
-    if (x) *x = DM_WIN_X;
-    if (y) *y = DM_WIN_Y;
-    if (w) *w = DM_WIN_W;
-    if (h) *h = DM_WIN_H;
+    if (x) *x = 0;
+    if (y) *y = 0;
+    if (w) *w = DM_SCREEN_W;
+    if (h) *h = DM_SCREEN_H;
     return 1;
 }
 
@@ -540,9 +568,21 @@ static void start_removal(void)
 
 /* ------------------------------------------------------------- the work ---- */
 
-static void act(int fx)
+static void act(int fx, int was_analog)
 {
-    for (int i = 0; i < g_ui.cmd_n; i++) command(g_ui.cmd[i]);
+    for (int i = 0; i < g_ui.cmd_n; i++) {
+        const char *c = g_ui.cmd[i];
+        if (!strncmp(c, "search", 6)) {
+            unlink(F_SCAN_STOP);                       /* an old "stop" must not end the new scan */
+            g_env.scan_asked = 1;
+            g_env.scan_from_dji = !was_analog;    /* the key already marked analog as on */
+            g_env.stopping = 0;
+            g_scan_seen = 0;
+            g_scan_asked_at = now_ms();
+        }
+        if (!strncmp(c, "set-mode analog", 15) || !strncmp(c, "play ", 5)) g_wait_since = now_ms();
+        command(c);
+    }
     if (fx & FX_SAVE) save_settings();
     if (fx & FX_FILES) save_side_files();
     if (fx & FX_HAND_REC) g_rec.hands_off = 1;
@@ -560,6 +600,10 @@ static void on_open(void)
     if (slurp(F_SETTINGS, buf, sizeof buf) > 0) dm_cfg_read(buf, &g_cfg);
     if (slurp(F_STATUS, buf, sizeof buf) > 0) dm_status_read(buf, &g_st);
     g_cfg.analog = video_running();
+    g_cfg.radio = g_st.radio;
+    load_wall();
+    g_env.sd_gb = sd_free_gb();
+    g_env.battery = -1;                    /* the goggles do not tell us yet */
     find_planes();
     find_walls();
     int to_clips = exists(F_TO_CLIPS);
@@ -567,6 +611,9 @@ static void on_open(void)
     dm_open(&g_ui, &g_cfg, &g_env, to_clips);
     g_rev++;
     pthread_mutex_unlock(&g_lock);
+    /* Opened over the DJI home: the radio switches to analog now, quietly, while you
+     * choose, and stays analog until you pick Back to DJI O4. Already analog: nothing to do. */
+    if (!g_cfg.analog && !g_st.radio) command("prepare-analog");
     say("open: %c%d analog=%d", DM_BAND_LETTER[g_cfg.band], g_cfg.chan + 1, g_cfg.analog);
 }
 
@@ -578,9 +625,13 @@ static void every_second(long now, int open_now)
     if (slurp(F_STATUS, buf, sizeof buf) <= 0) return;
     dm_status_read(buf, &s);
 
+    int sd = open_now ? sd_free_gb() : g_env.sd_gb;
     pthread_mutex_lock(&g_lock);
-    int redraw = memcmp(&s, &g_st, sizeof s) != 0;
+    int redraw = memcmp(&s, &g_st, sizeof s) != 0 || sd != g_env.sd_gb;
     g_st = s;
+    g_cfg.radio = s.radio;
+    g_env.sd_gb = sd;
+    if (open_now && strcmp(g_wall_name, g_cfg.wall_home)) { load_wall(); redraw = 1; }
     if (dm_scan_done(&g_scans_seen, &s, &g_cfg)) {
         save_settings();
         redraw = 1;
@@ -609,13 +660,54 @@ static int to_key(int code)
 
 struct stick_event { long sec, usec; unsigned short type, code; int value; };
 
+/* Read what the receiver is busy with. Returns 1 if anything on screen should change. */
+static int read_busy(void)
+{
+    char buf[160];
+    dm_radio_t r = { DM_RADIO_IDLE, 0 };
+    dm_scan_t sc;
+    memset(&sc, 0, sizeof sc);
+    if (slurp(F_RADIO, buf, sizeof buf) > 0) dm_radio_read(buf, &r);
+    if (slurp(F_SCAN, buf, sizeof buf) > 0) dm_scan_read(buf, &sc);
+    pthread_mutex_lock(&g_lock);
+    int moved = memcmp(&r, &g_env.radio, sizeof r) || memcmp(&sc, &g_env.scan, sizeof sc);
+    g_env.radio = r;
+    g_env.scan = sc;
+    if (sc.on) g_scan_seen = 1;
+    pthread_mutex_unlock(&g_lock);
+    return moved;
+}
+
+/* Back during a scan (or while the radio gets ready for one): call it off. */
+static void stop_scan(void)
+{
+    if (g_env.stopping) return;
+    int fd = open(F_SCAN_STOP, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        const char *how = g_env.scan_from_dji ? "menu\n" : "keep\n";
+        if (write(fd, how, strlen(how)) < 0) say("scan stop not written");
+        close(fd);
+    }
+    pthread_mutex_lock(&g_lock);
+    g_env.stopping = 1;
+    g_rev++;
+    pthread_mutex_unlock(&g_lock);
+    say("scan: stop asked (%s)", g_env.scan_from_dji ? "picture stays off" : "keep channel");
+}
+
+static void keys_ours(int on)
+{
+    if (on) { int fd = open(F_KEYS_OURS, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd); }
+    else unlink(F_KEYS_OURS);
+}
+
 static void *worker(void *unused)
 {
     (void)unused;
     static const char *const sticks[3] = { "/dev/input/event0", "/dev/input/event2", "/dev/input/event3" };
     int fd[3] = { -1, -1, -1 };
-    int was_open = 0;
-    long opened = 0, last_second = 0, last_planes = 0, last_thumb = 0;
+    int shown = DM_SHOW_NONE;
+    long opened = 0, last_second = 0, last_planes = 0, last_thumb = 0, last_busy = 0, last_pulse = 0;
 
     say("djAI menu running");
     while (g_running) {
@@ -623,24 +715,79 @@ static void *worker(void *unused)
         int open_now = exists(F_OPEN);
 
         if (now - last_planes > 2000) { find_planes(); hook_up(); last_planes = now; }
+        if (now - last_busy >= 100) {
+            last_busy = now;
+            if (read_busy() && shown != DM_SHOW_NONE) { pthread_mutex_lock(&g_lock); g_rev++; pthread_mutex_unlock(&g_lock); }
+        }
 
-        if (open_now && !was_open) {
-            on_open();
-            opened = now;
-            for (int i = 0; i < 3; i++) {
+        /* what the window shows: the menu first, then a scan, then the radio at work */
+        int show = DM_SHOW_NONE;
+        if (open_now) show = DM_SHOW_MENU;
+        else if (g_env.scan.on) show = DM_SHOW_SCAN;
+        else if (g_env.radio.state != DM_RADIO_IDLE && g_env.radio.state != DM_RADIO_BACK &&
+                 (g_env.scan_asked || (g_wait_since && now - g_wait_since < 60000)))
+            show = DM_SHOW_RADIO;                     /* only when you wait for it; else it stays hidden */
+        if (g_wait_since && (video_running() || now - g_wait_since >= 60000)) g_wait_since = 0;
+        else if (g_env.scan_asked && !g_scan_seen && now - g_scan_asked_at < 8000) {
+            show = DM_SHOW_RADIO;                     /* radio ready, the scan is about to start */
+            g_env.radio.state = DM_RADIO_READY;
+            g_env.radio.pct = 100;
+        }
+        if (g_env.scan_asked && g_scan_seen && !g_env.scan.on) {
+            g_env.scan_asked = 0;                     /* the scan is over (done or called off) */
+            g_env.stopping = 0;
+            g_scan_seen = 0;
+        }
+        if (g_env.scan_asked && !g_scan_seen && now - g_scan_asked_at >= 8000 &&
+            g_env.radio.state == DM_RADIO_IDLE) {
+            g_env.scan_asked = 0;                     /* never started: do not wait for it */
+            g_env.stopping = 0;
+        }
+
+        if (show != shown) {
+            if (show == DM_SHOW_MENU) { on_open(); opened = now; }
+            if (shown == DM_SHOW_MENU) say("closed");
+            if (show == DM_SHOW_NONE) uncover();
+            keys_ours(show == DM_SHOW_SCAN || show == DM_SHOW_RADIO);
+            for (int i = 0; i < 3; i++) {            /* keys pressed before this do not count */
                 if (fd[i] < 0) fd[i] = open(sticks[i], O_RDONLY | O_NONBLOCK);
                 struct stick_event junk;
                 while (fd[i] >= 0 && read(fd[i], &junk, sizeof junk) > 0) {}
             }
-        } else if (!open_now && was_open) {
-            uncover();
-            say("closed");
+            pthread_mutex_lock(&g_lock);
+            g_env.show = show;
+            g_rev++;
+            pthread_mutex_unlock(&g_lock);
+            if (show != DM_SHOW_MENU && show != DM_SHOW_NONE) say("showing %s", show == DM_SHOW_SCAN ? "scan" : "radio");
+            shown = show;
         }
-        was_open = open_now;
 
         if (now - last_second >= 1000) { every_second(now, open_now); last_second = now; }
 
-        if (open_now) {
+        if (show == DM_SHOW_SCAN || show == DM_SHOW_RADIO) {
+            /* only Back (or Left) means something here: call off the scan */
+            for (int i = 0; i < 3; i++) {
+                struct stick_event ev;
+                if (fd[i] < 0) fd[i] = open(sticks[i], O_RDONLY | O_NONBLOCK);
+                while (fd[i] >= 0 && read(fd[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {
+                    int k = to_key(ev.code);
+                    if (ev.type == 1 && ev.value == 1 && (k == DM_BACK || k == DM_LEFT) &&
+                        (g_env.scan_asked || show == DM_SHOW_SCAN))
+                        stop_scan();
+                }
+            }
+            if (now - last_pulse >= 50) {             /* the wordmark breathes, 1.4 s a breath */
+                last_pulse = now;
+                int ph = (int)(now % 1400);
+                int tri = ph < 700 ? ph * 255 / 700 : (1400 - ph) * 255 / 700;
+                pthread_mutex_lock(&g_lock);
+                g_env.pulse = tri * tri / 255;
+                g_rev++;
+                pthread_mutex_unlock(&g_lock);
+            }
+        }
+
+        if (show == DM_SHOW_MENU) {
             for (int i = 0; i < 3; i++) {
                 struct stick_event ev;
                 if (fd[i] < 0) fd[i] = open(sticks[i], O_RDONLY | O_NONBLOCK);
@@ -651,10 +798,11 @@ static void *worker(void *unused)
                     if (ev.value != 1 && ev.value != 2) continue;
                     if (now - opened < 400 && (k == DM_UP || k == DM_OK)) continue;   /* the opening push */
                     pthread_mutex_lock(&g_lock);
+                    int was_analog = g_cfg.analog;
                     int fx = dm_key(&g_ui, &g_cfg, &g_st, &g_env, k, now);
                     g_rev++;
                     pthread_mutex_unlock(&g_lock);
-                    act(fx);
+                    act(fx, was_analog);
                     if (fx & FX_CLIPS) { pthread_mutex_lock(&g_lock); g_rev++; pthread_mutex_unlock(&g_lock); }
                 }
             }
@@ -670,12 +818,13 @@ static void *worker(void *unused)
                 if (load_thumb()) g_rev++;
                 pthread_mutex_unlock(&g_lock);
             }
-            if (exists(F_OPEN)) { refresh(); put_on_screen(); }
         }
+        if (show != DM_SHOW_NONE) { refresh(); put_on_screen(); }
 
         struct timespec nap = { 0, 10 * 1000 * 1000 };
         nanosleep(&nap, NULL);
     }
+    keys_ours(0);
     for (int i = 0; i < 3; i++) if (fd[i] >= 0) close(fd[i]);
     return NULL;
 }
@@ -689,9 +838,8 @@ static int start(void)
     size_t frame = (size_t)DM_SCREEN_W * DM_SCREEN_H;
     g_show = calloc(frame, 4);
     g_spare = calloc(frame, 4);
-    g_under = malloc((size_t)DM_WIN_W * DM_WIN_H * 4);
-    g_mixed = malloc((size_t)DM_WIN_W * DM_WIN_H * 4);
-    if (!g_show || !g_spare || !g_under || !g_mixed) return 1;
+    g_mixed = malloc((size_t)DM_SCREEN_W * DM_SCREEN_H * 4);
+    if (!g_show || !g_spare || !g_mixed) return 1;
 
     dm_cfg_reset(&g_cfg);
     dm_status_reset(&g_st);
@@ -705,6 +853,8 @@ static int start(void)
     if (find_walls() || rewrite) save_settings();
     save_side_files();
     unlink(F_TINT_DJI);                               /* the old night tint is not part of this menu */
+    int ui = open(F_UI_HERE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (ui >= 0) close(ui);
     find_planes();
     say("start: planes=%d walls=%d oled=%d", g_planes, g_env.wall_n, g_env.has_oled);
 
@@ -719,8 +869,8 @@ static void stop(void)
     g_running = 0;
     pthread_join(g_thread, NULL);
     if (g_open) uncover();
-    free(g_show); free(g_spare); free(g_under); free(g_mixed);
-    g_show = g_spare = g_under = g_mixed = NULL;
+    free(g_show); free(g_spare); free(g_under); free(g_mixed); free(g_wall);
+    g_show = g_spare = g_under = g_mixed = g_wall = NULL;
     say("stop");
 }
 

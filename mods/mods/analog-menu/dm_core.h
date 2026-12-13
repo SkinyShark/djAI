@@ -18,6 +18,7 @@
 /* ------------------------------------------------------------- channels -- */
 
 #define DM_BANDS 11
+#define DM_ACCENT_N 5      /* accent colours to pick from (Look > Colours) */
 #define DM_CHANS 8
 
 /* Order and letters are what the receiver program expects after "band". */
@@ -67,10 +68,11 @@ typedef struct {
     int volume;            /* 0 .. 100 */
     int tone;              /* 0 .. 5 */
     int opacity;           /* 20 .. 100 */
-    int tint;              /* colour set, see dm_paint.h */
+    int tint;              /* accent colour, see DM_ACCENT in dm_paint.h */
     int side;              /* 0 = sidebar left, 1 = right */
     int cal_banner;        /* O4 calibration notice: 0 show, 1 hide after 15 s, 2 never show */
     char wall_home[64], wall_idle[64];
+    int radio;             /* not saved: the radio is switched to analog (picture on or not) */
 } dm_cfg_t;
 
 typedef struct {
@@ -101,7 +103,7 @@ static const dm_field_t DM_FIELDS[] = {
     DM_F("sound_vol",       volume,     0, 100, 60),
     DM_F("sound_pack",      tone,       0, 5, 1),
     DM_F("menu_opacity",    opacity,    20, 100, 90),
-    DM_F("menu_tint",       tint,       0, 3, 0),
+    DM_F("menu_tint",       tint,       0, DM_ACCENT_N - 1, 0),
     DM_F("menu_side",       side,       0, 1, 0),
     DM_F("hide_cam_cal",    cal_banner, 0, 2, 1),
 };
@@ -203,6 +205,7 @@ typedef struct {
     int recording;
     int bw;                /* receiver bandwidth in MHz: 10 or 20 */
     int scans;             /* counts finished scans, -1 = not reported */
+    int radio;             /* the radio is switched to analog */
     int scan_band, scan_chan;
     unsigned char found[DM_BANDS];   /* one bit per channel the last scan saw */
 } dm_status_t;
@@ -235,6 +238,7 @@ static void dm_status_read(const char *text, dm_status_t *s)
         else if (!strcmp(key, "recording")) s->recording = n != 0;
         else if (!strcmp(key, "rx_bw_mhz")) s->bw = n == 10 ? 10 : 20;
         else if (!strcmp(key, "scan_seq")) s->scans = n;
+        else if (!strcmp(key, "radio_analog")) s->radio = n != 0;
         else if (!strcmp(key, "tuned_band")) s->scan_band = n;
         else if (!strcmp(key, "tuned_ch")) s->scan_chan = n;
         else if (!strcmp(key, "scan_mask")) {
@@ -280,6 +284,24 @@ enum { K_DO, K_SWITCH, K_PICK, K_LEVEL, K_NOTE };
 #define DM_WALL_MAX 16
 #define DM_CLIP_MAX 256
 
+/* The radio: what the receiver program is doing with it right now. */
+enum { DM_RADIO_IDLE, DM_RADIO_SETUP, DM_RADIO_BACK, DM_RADIO_READY, DM_RADIO_FAIL };
+typedef struct {
+    int state;                         /* DM_RADIO_ */
+    int pct;                           /* 0 .. 100 */
+} dm_radio_t;
+
+/* A running channel scan. */
+typedef struct {
+    int on;
+    int done, total;                   /* channels looked at, of how many */
+    int band, chan;                    /* the one being looked at */
+    int best_band, best_chan, best_dbm;
+} dm_scan_t;
+
+/* What the window shows. */
+enum { DM_SHOW_NONE, DM_SHOW_MENU, DM_SHOW_RADIO, DM_SHOW_SCAN };
+
 /* Things only the goggles can tell: found at run time, faked in the tests. */
 typedef struct {
     int has_oled;                      /* Goggles 3 screen with 100 Hz */
@@ -290,15 +312,66 @@ typedef struct {
     const unsigned short *thumb;       /* 240 x 135 RGB565 of the chosen clip, or NULL */
     unsigned thumb_ms;                 /* its length */
     int removal;                       /* see DM_RM_ */
+    dm_radio_t radio;
+    dm_scan_t scan;
+    int show;                          /* DM_SHOW_ */
+    int pulse;                         /* 0 .. 255, the breathing of the big wordmark */
+    int scan_asked;                    /* a scan was started from the menu and is not over */
+    int scan_from_dji;                 /* ... from the DJI home: stopping it goes back there */
+    int stopping;                      /* Back was pressed, the scan is being stopped */
+    const uint32_t *wall_px;           /* the home wallpaper, 1920 x 1080, or NULL */
+    int sd_gb;                         /* free on the SD card, -1 = no card */
+    int battery;                       /* goggles battery in %, -1 = not known */
 } dm_env_t;
+
+/* The receiver's radio file: "STATE|PCT|LINE1|LINE2". Returns 1 if it says something. */
+static int dm_radio_read(const char *text, dm_radio_t *r)
+{
+    char state[16];
+    int n = 0;
+    r->state = DM_RADIO_IDLE;
+    r->pct = 0;
+    while (text[n] && text[n] != '|' && n < (int)sizeof state - 1) { state[n] = text[n]; n++; }
+    state[n] = 0;
+    if (text[n] != '|') return 0;
+    const char *rest = text + n + 1;
+    r->pct = dm_limit(atoi(rest), 0, 100);
+    if (!strcmp(state, "SETUP")) r->state = DM_RADIO_SETUP;
+    else if (!strcmp(state, "REVERT")) r->state = DM_RADIO_BACK;
+    else if (!strcmp(state, "ERROR")) r->state = DM_RADIO_FAIL;
+    else if (!strcmp(state, "DONE")) r->state = strstr(rest, "STOCK") ? DM_RADIO_BACK : DM_RADIO_READY;
+    else return 0;
+    if (r->state == DM_RADIO_READY) r->pct = 100;
+    return 1;
+}
+
+/* The scan file: "done total band chan best_band best_chan best_dbm". */
+static int dm_scan_read(const char *text, dm_scan_t *sc)
+{
+    int v[7];
+    memset(sc, 0, sizeof *sc);
+    if (sscanf(text, "%d %d %d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) != 7)
+        return 0;
+    if (v[1] <= 0 || v[1] > DM_BANDS * DM_CHANS) return 0;
+    sc->on = 1;
+    sc->done = dm_limit(v[0], 0, v[1]);
+    sc->total = v[1];
+    sc->band = dm_limit(v[2], 0, DM_BANDS - 1);
+    sc->chan = dm_limit(v[3], 0, DM_CHANS - 1);
+    sc->best_band = dm_limit(v[4], 0, DM_BANDS - 1);
+    sc->best_chan = dm_limit(v[5], 0, DM_CHANS - 1);
+    sc->best_dbm = dm_limit(v[6], -120, 0);
+    return 1;
+}
 
 /* How far "Remove djAI" has got. */
 enum { DM_RM_NONE, DM_RM_WORKING, DM_RM_GONE, DM_RM_OFF };
 
-/* The name of a sidebar line. The last one leaves analog, so it says so while analog runs. */
+/* The name of a sidebar line. The last one leaves analog, so it says so while the
+ * radio is analog (DJI O4 digital needs it switched back). */
 static const char *dm_page_name(int page, const dm_cfg_t *c)
 {
-    if (page == DM_HOME) return c->analog ? "Back to DJI O4" : "DJI O4 home";
+    if (page == DM_HOME) return c->analog || c->radio ? "Back to DJI O4" : "DJI O4 home";
     return DM_PAGE_NAME[page];
 }
 
@@ -392,7 +465,7 @@ static int dm_count(int item, const dm_env_t *env)
     case I_ANTHUD:    return 3;
     case I_OLED:      return 3;
     case I_TONE:      return 6;
-    case I_TINT:      return 4;
+    case I_TINT:      return DM_ACCENT_N;
     case I_CALBANNER: return 3;
     case I_VOLUME:    return 11;
     case I_OPACITY:   return 9;
@@ -445,7 +518,7 @@ static int dm_current(int item, const dm_cfg_t *c, const dm_status_t *s, const d
     return 0;
 }
 
-static const char *const DM_TINT_NAME[4] = { "Sharkskin", "Deep sea", "Reef", "Dusk" };
+static const char *const DM_TINT_NAME[DM_ACCENT_N] = { "Lime", "Orange", "Yellow", "White", "Violet" };
 
 /* "djai_sharkskin_3d.jpg" -> "Sharkskin 3d" */
 static void dm_wall_title(const char *file, char *out, size_t n)
@@ -653,8 +726,9 @@ static void dm_choose(int item, int at, dm_cfg_t *c, dm_status_t *s, const dm_en
 /* Leave analog (if it is on) and close: the DJI home screen is what remains. */
 static void dm_go_home(dm_cfg_t *c, dm_ui_t *u)
 {
-    if (c->analog) {
+    if (c->analog || c->radio) {
         c->analog = 0;
+        c->radio = 0;
         dm_send(u, "set-mode digital");
         u->fx |= FX_SAVE;
     }

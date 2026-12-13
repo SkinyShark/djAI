@@ -77,6 +77,9 @@ def prepare(src: str, home_path: str, idle_path: str) -> None:
 
     home.save(home_path, "JPEG", quality=92, optimize=True, subsampling=0)
     idle.save(idle_path, "JPEG", quality=92, optimize=True, subsampling=0)
+    # the djAI menu lays the home picture over the whole screen; it needs it raw
+    with Image.open(home_path) as saved, open(os.path.splitext(home_path)[0] + ".rgb", "wb") as f:
+        f.write(saved.convert("RGB").tobytes())
 
 
 def install(src: str, name: str | None, serial: str | None, apply: bool) -> int:
@@ -90,7 +93,8 @@ def install(src: str, name: str | None, serial: str | None, apply: bool) -> int:
         prepare(src, home, idle)
         adb(["push", home, f"{BG_DIR}/{name}.jpg"], serial=serial)
         adb(["push", idle, f"{BG_DIR}/idle-{name}.jpg"], serial=serial)
-    shell(f"chmod 644 {BG_DIR}/{name}.jpg {BG_DIR}/idle-{name}.jpg",
+        adb(["push", os.path.join(tmp, f"{name}.rgb"), f"{BG_DIR}/{name}.rgb"], serial=serial)
+    shell(f"chmod 644 {BG_DIR}/{name}.jpg {BG_DIR}/idle-{name}.jpg {BG_DIR}/{name}.rgb",
           serial=serial)
     print(f"installed {name}.jpg and idle-{name}.jpg in {BG_DIR}")
     if apply:
@@ -133,7 +137,7 @@ def stock(serial: str | None) -> int:
 
 def remove(name: str, serial: str | None) -> int:
     name = slug(name)
-    shell(f"rm -f {BG_DIR}/{name}.jpg {BG_DIR}/idle-{name}.jpg",
+    shell(f"rm -f {BG_DIR}/{name}.jpg {BG_DIR}/idle-{name}.jpg {BG_DIR}/{name}.rgb",
           serial=serial, check=False)
     print(f"removed {name}")
     return 0

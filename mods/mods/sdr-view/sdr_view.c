@@ -550,6 +550,8 @@ static int g_surf_acc_y1[SV_MAX_SURF];
 static unsigned long (*g_menu_ver)(void) = NULL;
 static int (*g_menu_composite)(uint32_t *fb, int stride) = NULL;
 static int (*g_menu_composite_rect)(uint32_t *fb, int stride, int *rx, int *ry, int *rw, int *rh) = NULL;
+static int (*g_menu_radio)(void) = NULL;   /* the menu draws the radio and scan screens itself */
+#define SV_DJAI_SCAN "/tmp/djai-scan.txt"
 
 /* Lock-free double-buffered cached RAM backbuffers (2 x 1920x1080 ARGB8888):
  * sv_worker_main upscales video + composites the menu into g_framebuf[back]
@@ -1017,6 +1019,10 @@ static void sv_resolve_menu_api(void)
         g_menu_composite = (int (*)(uint32_t *, int))dlsym(RTLD_DEFAULT, "odji_analog_menu_composite");
     if (!g_menu_composite_rect)
         g_menu_composite_rect = (int (*)(uint32_t *, int, int *, int *, int *, int *))dlsym(RTLD_DEFAULT, "odji_analog_menu_composite_rect");
+    if (!g_menu_radio)
+        g_menu_radio = (int (*)(void))dlsym(h ? h : RTLD_DEFAULT, "odji_djai_draws_radio");
+    if (!g_menu_radio)
+        g_menu_radio = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_djai_draws_radio");
     if (g_menu_ver && g_menu_composite) {
         sv_log("resolved analog-menu live composite API (%p, %p)",
                (void *)g_menu_ver, (void *)g_menu_composite);
@@ -1373,7 +1379,9 @@ static void sv_poll_buttons(int *fds, int nfds,
                     *back_trig = 0;
                     /* Remember if the menu was open AT PRESS TIME so releasing BACK
                      * right after analog-menu unlinked analog-on NEVER exits Analog mode! */
-                    *back_in_menu = (menu_open || sv_file_exists(SV_ANALOG_ON)) ? 1 : 0;
+                    *back_in_menu = (menu_open || popup_active || sv_file_exists(SV_ANALOG_ON)) ? 1 : 0;
+                    /* (popup_active also covers the djAI scan screen: that Back calls the scan
+                     * off, and the screen is gone before the key comes back up) */
                 } else if (ev.value == 0) {
                     long held = (*back_down_ms > 0) ? (now - *back_down_ms) : 0;
                     int cooled_down = (menu_closed_ms == 0L) || ((now - menu_closed_ms) >= 450L);
@@ -1393,8 +1401,10 @@ static void sv_poll_buttons(int *fds, int nfds,
                             if (gf >= 0) close(gf);
                             sv_log("short-press BACK during clip playback -> stop, back to the recordings gallery");
                         } else {
-                            sv_append_cmd("set-mode digital");
-                            sv_log("short-press BACK in live analog view -> set-mode digital (revert RF)");
+                            /* leave the picture; the radio stays analog so the next start or
+                             * scan is instant. DJI O4 digital: "Back to DJI O4" in the menu. */
+                            sv_append_cmd("set-mode standby");
+                            sv_log("short-press BACK in live analog view -> set-mode standby (radio stays analog)");
                         }
                     }
                     *back_down_ms = 0;
@@ -1491,9 +1501,13 @@ static void *sv_worker_main(void *arg)
         }
         was_menu_open = menu_open;
 
+        /* While the menu shows its radio or scan screen, Back belongs to it (it calls the
+         * scan off) and Up must not open the menu over it. */
+        int djai_busy = g_menu_radio && g_menu_radio() &&
+                        (sv_file_exists(SV_POPUP_PATH) || sv_file_exists(SV_DJAI_SCAN));
         sv_poll_buttons(evfds, 3, &back_down, &back_trig, &back_in_menu,
                         &up_down, &up_trig,
-                        video_active, popup_active, menu_open, menu_closed_ms);
+                        video_active, popup_active || djai_busy, menu_open, menu_closed_ms);
 
         if (g_nsurf == 0 && (++scan_tick % 20) == 0) {
             sv_find_surfaces();
@@ -1501,7 +1515,7 @@ static void *sv_worker_main(void *arg)
 
         /* 1. Highest priority: volatile RF setup / revert status popup */
         sv_popup_t pop;
-        if (g_nsurf > 0 && sv_read_popup(&pop)) {
+        if (g_nsurf > 0 && !(g_menu_radio && g_menu_radio()) && sv_read_popup(&pop)) {
             if (video_active) {
                 __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);

@@ -69,6 +69,22 @@ static void test_settings(void)
     CHECK(back.band == 0 && back.chan == 1, "a frequency off the table keeps the channel");
 }
 
+static void test_busy(void)
+{
+    dm_radio_t r;
+    dm_scan_t sc;
+    CHECK(dm_radio_read("SETUP|62|SETTING UP ANALOG RF...|STAGING (8/12)\n", &r) && r.state == DM_RADIO_SETUP && r.pct == 62,
+          "the radio file: setting up");
+    CHECK(dm_radio_read("REVERT|50|X|Y", &r) && r.state == DM_RADIO_BACK, "the radio file: back to DJI");
+    CHECK(dm_radio_read("DONE|100|STOCK DIGITAL RF RESTORED|X", &r) && r.state == DM_RADIO_BACK, "the radio file: DJI is back");
+    CHECK(dm_radio_read("DONE|100|ANALOG SOURCE READY|X", &r) && r.state == DM_RADIO_READY, "the radio file: analog ready");
+    CHECK(dm_radio_read("ERROR|0|A|B", &r) && r.state == DM_RADIO_FAIL, "the radio file: failed");
+    CHECK(!dm_radio_read("BOGUS|1|A|B", &r) && !dm_radio_read("", &r) && r.state == DM_RADIO_IDLE, "the radio file: nonsense");
+    CHECK(dm_scan_read("12 88 4 2 0 0 -41\n", &sc) && sc.on && sc.done == 12 && sc.total == 88 &&
+          sc.band == 4 && sc.chan == 2 && sc.best_dbm == -41, "the scan file");
+    CHECK(!dm_scan_read("1 2 3", &sc) && !sc.on && !dm_scan_read("1 0 0 0 0 0 0", &sc), "the scan file: nonsense");
+}
+
 static void test_status(void)
 {
     fresh();
@@ -142,6 +158,17 @@ static void test_moving(void)
     int fx = key(DM_OK);
     CHECK(!c.analog && (fx & FX_CLOSE) && (fx & FX_SAVE) && !strcmp(u.cmd[0], "set-mode digital"),
           "home leaves analog and closes");
+    fresh();
+    key(DM_BACK); key(DM_UP);
+    c.radio = 1;                                   /* picture off, radio still analog */
+    CHECK(!strcmp(dm_page_name(DM_HOME, &c), "Back to DJI O4"), "the sidebar offers DJI back while the radio is analog");
+    fx = key(DM_OK);
+    CHECK(!c.radio && (fx & FX_CLOSE) && !strcmp(u.cmd[0], "set-mode digital"), "and that switches the radio back");
+    c.radio = 0;
+    fresh();
+    key(DM_BACK); key(DM_UP);
+    fx = key(DM_OK);
+    CHECK((fx & FX_CLOSE) && u.cmd_n == 0, "DJI O4 home with the radio on DJI only closes the menu");
     fresh();
     key(DM_BACK); key(DM_UP);
     fx = key(DM_OK);
@@ -320,21 +347,43 @@ static void test_paint(void)
                 if (view != V_PAGES && page == DM_HOME) continue;
                 dm_paint(cv, &c, &s, &u, &env);
             }
-    CHECK(cv[0] == 0 && cv[(long)(DM_WIN_Y - 1) * DM_SCREEN_W + 900] == 0 &&
-          cv[(long)(DM_WIN_Y + DM_WIN_H) * DM_SCREEN_W + 900] == 0, "nothing is drawn outside the window");
-    c.opacity = 100; u.view = V_PAGES; u.page = DM_FLY;
+    CHECK(cv[0] >> 24 == 255 && cv[(long)DM_SCREEN_W * DM_SCREEN_H - 1] >> 24 == 255 &&
+          cv[(long)(DM_WIN_Y - 1) * DM_SCREEN_W + 900] >> 24 == 255, "the whole screen is covered: DJI and video stay hidden");
+    c.analog = 1; c.side = 0; u.view = V_PAGES; u.page = DM_FLY;
     dm_paint(cv, &c, &s, &u, &env);
-    CHECK((cv[(long)540 * DM_SCREEN_W + 960] >> 24) == 255, "solid means solid");
-    c.opacity = 20; c.analog = 1;
-    dm_paint(cv, &c, &s, &u, &env);
-    CHECK((cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24) == 255, "over the analog picture the window is solid");
+    CHECK((cv[(long)(DM_WIN_Y + 300) * DM_SCREEN_W + 1000] >> 24) == 255, "over the analog picture it is solid too");
     c.analog = 0;
+    uint32_t *white = malloc((size_t)DM_SCREEN_W * DM_SCREEN_H * 4);
+    for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++) white[i] = 0xFFFFFF;
+    env.wall_px = white;
+    c.opacity = 20;
     dm_paint(cv, &c, &s, &u, &env);
-    unsigned glass = cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24;
-    CHECK(glass >= 51 && glass < 70, "20 % lets the picture through");
-    CHECK((cv[(long)(DM_WIN_Y + 400) * DM_SCREEN_W + DM_WIN_X] >> 24) >= 170 &&
-          (cv[(long)(DM_WIN_Y + 400) * DM_SCREEN_W + DM_WIN_X + DM_WIN_W - 1] >> 24) >= 170,
-          "the window has a border");
+    unsigned light = cv[(long)(DM_WIN_Y + 820) * DM_SCREEN_W + 900] & 255;   /* empty, mid veil */
+    c.opacity = 100;
+    dm_paint(cv, &c, &s, &u, &env);
+    unsigned dark = cv[(long)(DM_WIN_Y + 820) * DM_SCREEN_W + 900] & 255;
+    CHECK(light > 150 && dark < 40, "the veil setting lets more or less of the wallpaper through");
+    CHECK((cv[5] & 0xFFFFFF) == 0xFFFFFF, "outside the window the wallpaper is plain");
+    env.wall_px = NULL;
+    free(white);
+    int eye = 0;
+    for (int y = DM_WIN_Y + 40; y < DM_WIN_Y + 140; y++)
+        for (int x = DM_WIN_X + 50 + DM_MARK_W; x < DM_WIN_X + 330; x++)
+            eye |= (cv[(long)y * DM_SCREEN_W + x] & 0xFFFFFF) == DM_ACCENT[0];
+    CHECK(eye, "the shark eye sits beside the wordmark in the accent colour");
+    int teal = 0;
+    for (int i = 0; i < DM_ACCENT_N; i++) {
+        unsigned r = DM_ACCENT[i] >> 16 & 255, g = DM_ACCENT[i] >> 8 & 255, b = DM_ACCENT[i] & 255;
+        teal |= r < 0x90 && g > 0x90 && b > 0x90;
+    }
+    CHECK(!teal && !strcmp(DM_TINT_NAME[0], "Lime") && c.tint == 0, "five accents, Lime first, none turquoise");
+    env.show = DM_SHOW_RADIO; env.radio.state = DM_RADIO_SETUP; env.radio.pct = 40; env.scan_asked = 1;
+    dm_paint(cv, &c, &s, &u, &env);
+    CHECK((cv[(long)(DM_WIN_Y + 300) * DM_SCREEN_W + 960] >> 24) == 255, "the busy screens are solid");
+    env.show = DM_SHOW_SCAN; env.scan.on = 1; env.scan.total = 88; env.scan.done = 30;
+    env.scan.band = 4; env.scan.chan = 2; env.scan.best_band = 0; env.scan.best_chan = 0; env.scan.best_dbm = -40;
+    dm_paint(cv, &c, &s, &u, &env);
+    env.show = DM_SHOW_NONE; env.scan_asked = 0;
     CHECK(dm_text_w(DM_M, "") == 0 && dm_text_w(DM_M, "iii") < dm_text_w(DM_M, "WWW"), "letters have their own widths");
     free(cv);
 }
@@ -390,6 +439,20 @@ static int shot(int argc, char **argv)
                 if (y < 620) { p[0] = 120; p[1] = (unsigned char)(160 - y / 10); p[2] = 210; }
                 else { p[0] = 70; p[1] = (unsigned char)(120 + (y - 620) / 8); p[2] = 60; }
             }
+    uint32_t *wall = malloc((size_t)DM_SCREEN_W * DM_SCREEN_H * 4);   /* the picture as our wallpaper */
+    for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++)
+        wall[i] = (uint32_t)bg[i * 3] << 16 | (uint32_t)bg[i * 3 + 1] << 8 | bg[i * 3 + 2];
+    env.wall_px = wall;
+    env.sd_gb = 114;
+    env.battery = 87;
+    if (getenv("DM_EYE")) g_dm_eye = atoi(getenv("DM_EYE"));
+    if (getenv("DM_SHOW")) {                  /* 2 = radio screen, 3 = scan screen */
+        env.show = atoi(getenv("DM_SHOW"));
+        env.scan_asked = 1; env.radio.state = DM_RADIO_SETUP; env.radio.pct = 60;
+        env.scan.on = 1; env.scan.done = 23; env.scan.total = 48; env.scan.band = 4; env.scan.chan = 5;
+        env.scan.best_band = 4; env.scan.best_chan = 2; env.scan.best_dbm = -47;
+        env.pulse = 200;
+    }
     dm_paint(cv, &c, &s, &u, &env);
     FILE *o = fopen(argv[2], "wb");
     if (!o) return 1;
@@ -410,9 +473,12 @@ static int shot(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "shot")) return shot(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "shot")) {
+        return shot(argc, argv);
+    }
     test_settings();
     test_status();
+    test_busy();
     test_fast_paths();
     test_moving();
     test_pages();

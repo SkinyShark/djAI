@@ -54,10 +54,10 @@ for old_bg in "$STATE_DIR/bg"/*.jpg; do
     esac
 done
 if [ -d "$VENDOR_DIR/bg" ]; then
-    for bf in "$VENDOR_DIR/bg"/*.jpg; do
+    for bf in "$VENDOR_DIR/bg"/*.jpg "$VENDOR_DIR/bg"/*.rgb; do
         [ -f "$bf" ] || continue
         bname="$(basename "$bf")"
-        cp "$bf" "$STATE_DIR/bg/$bname" 2>/dev/null || true
+        cmp -s "$bf" "$STATE_DIR/bg/$bname" 2>/dev/null || cp "$bf" "$STATE_DIR/bg/$bname" 2>/dev/null || true
     done
 fi
 # Default Home Wallpaper on djAI launch: branded djAI sharkskin

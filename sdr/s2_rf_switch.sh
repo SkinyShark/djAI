@@ -39,7 +39,8 @@ LOCK_HELD=0
 mkdir -p "$ODJI_DIR" 2>/dev/null || true
 
 log_msg() {
-    printf '[rf-switch] %s\n' "$1" >> "$LOG_FILE" 2>/dev/null || true
+    up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+    printf '[rf-switch %s] %s\n' "$up" "$1" >> "$LOG_FILE" 2>/dev/null || true
     printf '[rf-switch] %s\n' "$1"
 }
 
@@ -94,7 +95,7 @@ acquire_lock() {
 find_usb_devnode() {
     want_v="$1"
     want_p="$2"
-    tries="$3" # each try = 250 ms
+    tries=$(( $3 * 5 / 2 )) # caller counts 250 ms tries; we look every 100 ms
     i=0
     while [ "$i" -lt "$tries" ]; do
         for d in /sys/bus/usb/devices/*; do
@@ -110,10 +111,19 @@ find_usb_devnode() {
                 fi
             fi
         done
-        usleep 250000 2>/dev/null || sleep 1
+        usleep 100000 2>/dev/null || sleep 1
         i=$((i + 1))
     done
     return 1
+}
+
+# Wait until the stock digital agent has really stopped (at most ~0.6 s).
+wait_agent_gone() {
+    i=0
+    while [ "$i" -lt 12 ] && pidof dji_sdrs_agent >/dev/null 2>&1; do
+        usleep 50000 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
 }
 
 pulse_gpio0_reset() {
@@ -208,8 +218,7 @@ cmd_revert() {
     if node="$(find_usb_devnode 2ca3 1020 56)"; then
         log_msg "revert OK: stock 2ca3:1020 at $node"
         popup_set "DONE" "100" "STOCK DIGITAL RF RESTORED" "VOLATILE ANALOG IMAGE CLEARED"
-        sleep 1
-        usleep 500000 2>/dev/null || true
+        usleep 200000 2>/dev/null || true
         popup_clear
         return 0
     fi
@@ -239,8 +248,6 @@ cmd_setup() {
     # Fast path: hook already active in Sparrow2 RAM
     if [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
         log_msg "Sparrow2 analog RX hook already active"
-        popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RF IMAGE ALREADY ACTIVE"
-        usleep 700000 2>/dev/null || sleep 1
         popup_clear
         return 0
     fi
@@ -294,7 +301,7 @@ cmd_setup() {
 
     popup_set "SETUP" "8" "SETTING UP ANALOG RF..." "STOPPING STOCK DIGITAL AGENT (RAM ONLY)"
     setprop dji.sdrs_agent_service 0 2>/dev/null || true
-    usleep 600000 2>/dev/null || sleep 1
+    wait_agent_gone
 
     popup_set "SETUP" "16" "SETTING UP ANALOG RF..." "RESETTING SPARROW2 TO BOOTROM"
     pulse_gpio0_reset || { fail_and_revert "gpio0 reset failed"; return 1; }
@@ -422,27 +429,27 @@ cmd_setup() {
     done
 
     DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbflash modem-sparrow-dsp /vendor/modem_firmware/sparrow2/dsp.img >/dev/null 2>&1 || true
-    sleep 2
     stop_uart_reader
+    log_msg "analog image booting"
 
     node="$(find_usb_devnode 2ca3 1020 32)" || { fail_and_revert "hooked AP 2ca3:1020 timeout"; return 1; }
     log_msg "hooked AP enumerated 2ca3:1020 at $node"
 
     popup_set "SETUP" "92" "SETTING UP ANALOG RF..." "STARTING 5.8 GHZ RF FRONT-END"
     setprop dji.sdrs_agent_service 1 2>/dev/null || true
-    sleep 3
+    sleep 2
 
     popup_set "SETUP" "96" "SETTING UP ANALOG RF..." "VERIFYING ANALOG RX LINK"
     tries=0
-    while [ "$tries" -lt 10 ]; do
+    while [ "$tries" -lt 24 ]; do
         if [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
             log_msg "SETUP OK: Sparrow2 volatile Analog RX online!"
             popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RAM ONLY - REBOOT RESTORES STOCK"
-            usleep 900000 2>/dev/null || sleep 1
+            usleep 200000 2>/dev/null || true
             popup_clear
             return 0
         fi
-        usleep 500000 2>/dev/null || sleep 1
+        usleep 250000 2>/dev/null || sleep 1
         tries=$((tries + 1))
     done
 

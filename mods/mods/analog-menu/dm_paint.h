@@ -35,11 +35,17 @@
 
 typedef struct { uint32_t ground, ink, soft, mark; } dm_tint_t;
 
-static const dm_tint_t DM_TINT[4] = {
-    { 0x0A1216, 0xE8F5F9, 0x93B0BA, 0x4FC6D9 },   /* Sharkskin */
-    { 0x070B1A, 0xEEF1FF, 0x9AA3C8, 0x7C9BFF },   /* Deep sea */
-    { 0x08130F, 0xEFFAF3, 0x97BBA9, 0x45D6A0 },   /* Reef */
-    { 0x17100B, 0xFFF4EA, 0xC4AD99, 0xFF9F4A },   /* Dusk */
+/* One look: a night veil over our own wallpaper. Only the accent colour is yours to
+ * pick (Look > Colours); the names are in dm_core.h. */
+#define DM_GROUND 0x040607u
+#define DM_INK    0xF1F6EEu
+#define DM_SOFT   0x99A39Bu
+static const uint32_t DM_ACCENT[DM_ACCENT_N] = {
+    0xC6FF34,   /* Lime */
+    0xFF7A1A,   /* Orange */
+    0xFFD23F,   /* Yellow */
+    0xF4F7F9,   /* White */
+    0xB48CFF,   /* Violet */
 };
 #define DM_AMBER 0xFFB347u
 #define DM_RED   0xFF5A5Au
@@ -99,31 +105,8 @@ static void dm_pane(uint32_t *cv, int x, int y, int w, int h, int r, uint32_t rg
     dm_pane_on(cv, x, y, w, h, r, rgb, a, 3);
 }
 
-/* How far a corner of radius r pulls the edge in, dy lines from the straight part. */
-static int dm_corner(int r, int dy)
-{
-    int dx = 0;
-    if (dy <= 0) return 0;
-    while ((r - dx) * (r - dx) + dy * dy > r * r && dx < r) dx++;
-    return dx;
-}
 
 /* The outline of a round-cornered box, t pixels thick. */
-static void dm_ring(uint32_t *cv, int x, int y, int w, int h, int r, int t, uint32_t rgb, int a)
-{
-    int ri = r - t;
-    for (int j = 0; j < h; j++) {
-        int out = dm_corner(r, j < r ? r - j : j - (h - r - 1));
-        if (j < t || j >= h - t) {
-            dm_box(cv, x + out, y + j, w - 2 * out, 1, rgb, a);
-            continue;
-        }
-        int k = j - t, hi = h - 2 * t;
-        int in = t + dm_corner(ri, k < ri ? ri - k : k - (hi - ri - 1));
-        dm_box(cv, x + out, y + j, in - out, 1, rgb, a);
-        dm_box(cv, x + w - in, y + j, in - out, 1, rgb, a);
-    }
-}
 
 static void dm_disc(uint32_t *cv, int cx, int cy, int r, uint32_t rgb)
 {
@@ -157,6 +140,19 @@ static void dm_stamp(uint32_t *cv, int x, int y, const unsigned char *cover, int
                 dm_dot(&row[px], rgb, a * (unsigned)strength / 255);
         }
     }
+}
+
+/* Mix two colours: t = 0 gives a, t = 255 gives b. */
+static uint32_t dm_mix(uint32_t a, uint32_t b, int t)
+{
+    if (t <= 0) return a;
+    if (t >= 255) return b;
+    int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    int br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    int r = ar + (br - ar) * t / 255;
+    int g = ag + (bg - ag) * t / 255;
+    int bl = ab + (bb - ab) * t / 255;
+    return (uint32_t)((r << 16) | (g << 8) | bl);
 }
 
 /* y is the top of a capital letter. A soft dark copy underneath keeps the
@@ -217,10 +213,83 @@ static void dm_gills(uint32_t *cv, int x, int y, int n, int lit, int w, int h, i
     }
 }
 
-/* The cursor: a plain bar behind the line. Fainter while the keys work elsewhere. */
+/* --------------------------------------------------------------- looks ---- */
+
+/* A bar that leans like the gills: both ends cut at the same slant. */
+static void dm_slant(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int a)
+{
+    int lean = h / 3;
+    for (int j = 0; j < h; j++)
+        dm_box(cv, x + (h - 1 - j) / 3, y + j, w - lean, 1, rgb, a);
+}
+
+/* No sheet at all: a dark veil with soft edges, darkest on the left. */
+static void dm_veil(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int a)
+{
+    for (int j = 0; j < h; j++) {
+        int ey = j < 60 ? j * 255 / 60 : (h - 1 - j < 60 ? (h - 1 - j) * 255 / 60 : 255);
+        for (int i = 0; i < w; i += 4) {
+            int ex = i < 90 ? i * 255 / 90 : (i > w * 2 / 3 ? (w - i) * 255 / (w / 3) : 255);
+            int k = a * ex / 255 * ey / 255;
+            dm_box(cv, x + i, y + j, 4, 1, rgb, k);
+        }
+    }
+}
+
+/* The shark eye beside the wordmark, drawn with 4 x 4 samples a pixel.
+ * Style 0: a slanted almond in the accent colour with a round black eye and one glint.
+ * Style 1: a black eye that fills the almond, a thin accent rim, a glint (the shark's look).
+ * Style 2: an accent eye with a black upright slit in a dark almond, accent rim. */
+static int g_dm_eye = 1;
+static void dm_eye(uint32_t *cv, int x, int y, int w, int h, uint32_t mark, uint32_t ink)
+{
+    const float a = w * 0.5f, b = h * 0.5f;
+    const float R = (a * a + b * b) / (2.0f * b), d = R - b;   /* the two arcs of the almond */
+    const float co = 0.9659f, si = -0.2588f;                   /* outer corner up by 15 degrees */
+    const float rim = h * 0.11f;                               /* the rim, styles 1 and 2 */
+    const float Ri = R - rim;
+    const float ix = a * 0.16f, ir = b * (g_dm_eye == 0 ? 0.80f : 0.98f);
+    const float gx = ix + ir * 0.36f, gy = -ir * 0.42f, gr = ir * (g_dm_eye == 1 ? 0.17f : 0.20f);
+    int pad = h / 2;
+    for (int py = -pad; py < h + pad; py++)
+        for (int px = -pad; px < w + pad; px++) {
+            unsigned rs = 0, gs = 0, bs = 0, n = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    float dx = px + (sx + 0.5f) / 4 - a, dy = py + (sy + 0.5f) / 4 - b;
+                    float u = dx * co + dy * si, v = -dx * si + dy * co;
+                    float up = u * u + (v - d) * (v - d), dn = u * u + (v + d) * (v + d);
+                    if (up > R * R || dn > R * R) continue;
+                    int inner = up <= Ri * Ri && dn <= Ri * Ri;
+                    float e = (u - ix) * (u - ix) + v * v;
+                    uint32_t col;
+                    if (g_dm_eye == 0) {
+                        col = mark;
+                        if ((u - gx) * (u - gx) + (v - gy) * (v - gy) <= gr * gr) col = ink;
+                        else if (e <= ir * ir) col = 0x000000;
+                    } else if (g_dm_eye == 1) {
+                        col = !inner ? mark : 0x000000;
+                        if (inner && (u - gx) * (u - gx) + (v - gy) * (v - gy) <= gr * gr) col = ink;
+                    } else {
+                        float sw = ir * 0.16f, sl = ir * 0.92f;          /* the slit */
+                        col = !inner ? mark : 0x000000;
+                        if (inner && e <= ir * ir * 0.72f) col = mark;
+                        if (inner && (u - ix) * (u - ix) / (sw * sw) + v * v / (sl * sl) <= 1.0f) col = 0x000000;
+                        if (inner && (u - gx) * (u - gx) + (v - gy) * (v - gy) <= gr * gr * 0.5f) col = ink;
+                    }
+                    rs += (col >> 16) & 255; gs += (col >> 8) & 255; bs += col & 255; n++;
+                }
+            if (!n) continue;
+            int X = x + px, Y = y + py;
+            if (X < 0 || Y < 0 || X >= DM_SCREEN_W || Y >= DM_SCREEN_H) continue;
+            dm_dot(cv + (long)Y * DM_SCREEN_W + X, ((rs / n) << 16) | ((gs / n) << 8) | (bs / n), n * 255 / 16);
+        }
+}
+
+/* The cursor: a leaning bar behind the line. Fainter while the keys work elsewhere. */
 static void dm_cursor(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int awake)
 {
-    dm_pane(cv, x, y, w, h, 5, rgb, awake ? 105 : 45);
+    dm_slant(cv, x, y, w, h, rgb, awake ? 105 : 45);
 }
 
 static int dm_signal_steps(int dbm) { return dm_limit((dbm + 92) / 9, 0, 5); }
@@ -244,8 +313,20 @@ static void dm_sidebar(const dm_view_t *v)
     int y = DM_WIN_Y;
     int awake = !v->u->inside && v->u->view == V_PAGES;
 
-    /* the wordmark, exactly as on the banner */
+    /* the wordmark, exactly as on the banner, and the shark eye beside it */
     dm_stamp(cv, v->sx + 50, y + 44, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
+    dm_eye(cv, v->sx + 50 + DM_MARK_W + 26, y + 54, 84, 34, v->t.mark, v->t.ink);
+
+    /* what the DJI screen showed (it stays hidden while the menu is open) */
+    int sy = y + DM_WIN_H - 136 - 96;
+    char line[48];
+    if (v->env->sd_gb >= 0) snprintf(line, sizeof line, "SD card  %d GB free", v->env->sd_gb);
+    else snprintf(line, sizeof line, "No SD card");
+    dm_text(cv, v->sx + 50, sy, DM_S, line, v->env->sd_gb >= 0 ? v->t.soft : DM_AMBER);
+    if (v->env->battery >= 0) {
+        snprintf(line, sizeof line, "Goggles  %d %%", v->env->battery);
+        dm_text(cv, v->sx + 50, sy + 44, DM_S, line, v->env->battery > 15 ? v->t.soft : DM_AMBER);
+    }
 
     /* the chosen page: a solid fill in the mark colour, dark letters on it */
     for (int p = 0; p <= DM_PAGE_N; p++) {
@@ -255,7 +336,7 @@ static void dm_sidebar(const dm_view_t *v)
         uint32_t fill = home && v->c->analog ? DM_AMBER : v->t.mark;
         if (home) dm_box(cv, v->sx + 40, ry - 24, DM_SIDE_W - 80, 1, v->t.soft, 90);
         if (here) {
-            dm_pane(cv, v->sx + 20, ry, DM_SIDE_W - 40, 68, 5, fill, awake ? 255 : 185);
+            dm_slant(cv, v->sx + 20, ry, DM_SIDE_W - 40, 68, fill, awake ? 255 : 185);
             dm_text_flat(cv, v->sx + 50, ry + 23, DM_M, dm_page_name(p, v->c), v->t.ground);
         } else {
             dm_text(cv, v->sx + 50, ry + 23, DM_M, dm_page_name(p, v->c),
@@ -274,11 +355,12 @@ static void dm_header(const dm_view_t *v, const char *title)
     int right = v->px + v->pw - 56;
     dm_text(cv, v->px + 56, y, DM_L, title, v->t.ink);
 
-    const char *state = !v->c->analog ? "DJI O4"
-                      : (v->s->link ? "Analog live" : "Analog, no signal");
-    dm_text_right(cv, right, y + 8, DM_S, state, v->c->analog ? v->t.ink : v->t.soft);
+    int ready = !v->c->analog && v->c->radio;      /* switched quietly, picture still off */
+    const char *state = v->c->analog ? (v->s->link ? "Analog live" : "Analog, no signal")
+                      : ready ? "Analog ready" : "DJI O4";
+    dm_text_right(cv, right, y + 8, DM_S, state, v->c->analog || ready ? v->t.ink : v->t.soft);
     int x = right - dm_text_w(DM_S, state) - 20;
-    dm_disc(cv, x, y + 16, 7, v->c->analog && v->s->link ? v->t.mark : v->t.soft);
+    dm_disc(cv, x, y + 16, 7, (v->c->analog && v->s->link) || ready ? v->t.mark : v->t.soft);
     if (v->s->recording) {
         x -= 34;
         dm_text_right(cv, x, y + 8, DM_S, "Recording", DM_RED);
@@ -509,7 +591,7 @@ static void dm_list(const dm_view_t *v)
         dm_option(item, i, v->c, v->env, word, sizeof word);
         if (i == at) dm_cursor(cv, v->px + 22, y, v->pw - 44, DM_LIST_H - 6, v->t.mark, 1);
         if (item == I_TINT) {
-            dm_gills(cv, x, y + 13, 3, 3, 8, 30, 6, 0, DM_TINT[i].mark, DM_TINT[i].mark);
+            dm_gills(cv, x, y + 13, 3, 3, 8, 30, 6, 0, DM_ACCENT[i], DM_ACCENT[i]);
             x += 60;
         }
         dm_text(cv, x, y + 18, DM_M, word, i == at ? v->t.ink : v->t.soft);
@@ -615,27 +697,116 @@ static void dm_clips(const dm_view_t *v)
     }
 }
 
+/* -------------------------------------------- while the goggles are busy -- */
+
+/* The radio is being switched: the big wordmark breathes, a thin line fills up. */
+static void dm_radio_view(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    const dm_radio_t *r = &v->env->radio;
+    int cx = DM_WIN_X + DM_WIN_W / 2;
+    int my = 450;                 /* right over the wordmark in our wallpaper (centre 956, 564) */
+    int working = r->state == DM_RADIO_SETUP || r->state == DM_RADIO_BACK;
+    dm_stamp(cv, 956 - DM_MARK_L_W / 2, my, DM_MARK_L, DM_MARK_L_W, DM_MARK_L_H, v->t.ink,
+             working ? 60 + v->env->pulse * 195 / 255 : 255);
+
+    const char *head, *line;
+    uint32_t col = v->t.ink, bar = v->t.mark;
+    switch (r->state) {
+    case DM_RADIO_BACK:  head = "Back to DJI O4";       line = "The radio goes back to DJI digital."; break;
+    case DM_RADIO_READY: head = "Analog is ready";      line = ""; break;
+    case DM_RADIO_FAIL:  head = "Analog did not start"; line = "The goggles go back to DJI O4. Try again from the menu.";
+                         col = bar = DM_AMBER; break;
+    default:             head = "Starting analog";      line = "One moment, the radio is still switching over."; break;
+    }
+    int ty = my + DM_MARK_L_H + 80;
+    dm_text(cv, cx - dm_text_w(DM_L, head) / 2, ty, DM_L, head, col);
+    int bw = 640, bx = cx - bw / 2, by = ty + 82;
+    dm_pane(cv, bx, by, bw, 8, 4, v->t.soft, 60);
+    int fill = bw * r->pct / 100;
+    if (fill > 0) dm_pane(cv, bx, by, fill < 8 ? 8 : fill, 8, 4, bar, 255);
+    dm_text(cv, cx - dm_text_w(DM_S, line) / 2, by + 46, DM_S, line, v->t.soft);
+    if (v->env->scan_asked) {
+        const char *h = v->env->stopping ? "The scan is called off" : "Back  call off the scan";
+        dm_text(cv, cx - dm_text_w(DM_S, h) / 2, DM_WIN_Y + DM_WIN_H - 56, DM_S, h,
+                v->env->stopping ? v->t.mark : v->t.soft);
+    }
+}
+
+/* A scan is running: where it is, how far, the strongest so far, and how to stop. */
+static void dm_scan_view(const dm_view_t *v)
+{
+    uint32_t *cv = v->cv;
+    const dm_scan_t *sc = &v->env->scan;
+    int x = DM_WIN_X + 90, right = DM_WIN_X + DM_WIN_W - 90;
+    int y = DM_WIN_Y + 56;
+    char t[64], big[4];
+
+    dm_stamp(cv, x, y, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
+    dm_eye(cv, x + DM_MARK_W + 26, y + 10, 84, 34, v->t.mark, v->t.ink);
+    dm_text(cv, x + DM_MARK_W + 150, y + 16, DM_L, "Scanning",
+            dm_mix(v->t.soft, v->t.ink, 60 + v->env->pulse * 195 / 255));
+    snprintf(t, sizeof t, "%d of %d channels", sc->done, sc->total);
+    dm_text_right(cv, right, y + 26, DM_M, t, v->t.soft);
+
+    int hy = y + 190;
+    snprintf(big, sizeof big, "%c%d", DM_BAND_LETTER[sc->band], sc->chan + 1);
+    dm_text(cv, x, hy, DM_XL, big, v->t.ink);
+    int bx = x + dm_text_w(DM_XL, big) + 44;
+    snprintf(t, sizeof t, "%d MHz", DM_MHZ[sc->band][sc->chan]);
+    dm_text(cv, bx, hy + 6, DM_L, t, v->t.ink);
+    dm_text(cv, bx, hy + 66, DM_S, DM_BAND_NAME[sc->band], v->t.soft);
+
+    /* one gill per channel, lit as far as the scan has got */
+    int n = sc->total > 0 ? sc->total : 1;
+    int step = (right - x) / n, gw = step * 2 / 3;
+    if (gw < 3) gw = 3;
+    dm_gills(cv, x, hy + 170, n, sc->done, gw, 44, step - gw, 0, v->t.mark, v->t.soft);
+
+    int sy = hy + 290;
+    dm_text(cv, x, sy, DM_S, "Strongest so far", v->t.soft);
+    if (sc->done > 0) {
+        snprintf(t, sizeof t, "%c%d    %d MHz", DM_BAND_LETTER[sc->best_band], sc->best_chan + 1,
+                 DM_MHZ[sc->best_band][sc->best_chan]);
+        dm_text(cv, x, sy + 44, DM_L, t, v->t.ink);
+        snprintf(t, sizeof t, "%d dBm", sc->best_dbm);
+        dm_text_right(cv, right, sy + 54, DM_M, t, v->t.ink);
+        dm_gills(cv, right - dm_text_w(DM_M, t) - 150, sy + 44, 5, dm_signal_steps(sc->best_dbm),
+                 12, 40, 8, 1, v->t.mark, v->t.soft);
+    }
+
+    const char *h = v->env->stopping ? "Stopping ..."
+                  : v->env->scan_from_dji ? "Back  stop scanning"
+                                          : "Back  stop and keep your channel";
+    dm_text(cv, x, DM_WIN_Y + DM_WIN_H - 56, DM_S, h, v->env->stopping ? v->t.mark : v->t.soft);
+}
+
 /* ------------------------------------------------------------ the window -- */
 
 /* Clears the window's place on the canvas and draws the menu into it. */
 static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, const dm_ui_t *u,
                      const dm_env_t *env)
 {
-    dm_view_t v = { cv, c, s, u, env, DM_TINT[dm_limit(c->tint, 0, 3)], 0, 0, 0 };
-    /* over the analog picture the window is solid; only over the DJI home it is glass */
-    int solid = c->analog ? 100 : dm_limit(c->opacity, 20, 100);
+    dm_view_t v = { cv, c, s, u, env,
+                    { DM_GROUND, DM_INK, DM_SOFT, DM_ACCENT[dm_limit(c->tint, 0, DM_ACCENT_N - 1)] }, 0, 0, 0 };
+    int busy = env->show == DM_SHOW_RADIO || env->show == DM_SHOW_SCAN;
+    int solid = busy ? 100 : dm_limit(c->opacity, 20, 100);   /* how dark the veil is */
     v.sx = c->side ? DM_WIN_X + DM_WIN_W - DM_SIDE_W : DM_WIN_X;
     v.px = c->side ? DM_WIN_X : DM_WIN_X + DM_SIDE_W;
     v.pw = DM_WIN_W - DM_SIDE_W;
 
-    for (int y = DM_WIN_Y; y < DM_WIN_Y + DM_WIN_H; y++)
-        memset(cv + (long)y * DM_SCREEN_W + DM_WIN_X, 0, (size_t)DM_WIN_W * 4);
+    /* The whole screen is ours: our wallpaper hides the DJI screen and the video. */
+    for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++)
+        cv[i] = 0xFF000000u | (env->wall_px ? env->wall_px[i] & 0xFFFFFFu : DM_GROUND);
 
-    g_dm_shade = (100 - solid) * 3;                       /* glass needs a shadow under the letters */
-    dm_pane(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, v.t.ground, 255 * solid / 100);
-    /* sidebar and page are the same glass; a line keeps them apart */
-    dm_box(cv, c->side ? v.sx - 2 : v.sx + DM_SIDE_W, DM_WIN_Y, 2, DM_WIN_H, v.t.mark, 120);
-
+    g_dm_shade = (100 - solid) * 3;                       /* a shadow under the letters at the soft edges */
+    int a = 255 * solid / 100;
+    dm_veil(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, v.t.ground, a < 235 ? a : 235);
+    if (busy) {
+        if (env->show == DM_SHOW_RADIO) dm_radio_view(&v);
+        else dm_scan_view(&v);
+        return;
+    }
     dm_sidebar(&v);
     if (u->view == V_LIST) dm_list(&v);
     else if (u->view == V_GRID) dm_grid(&v);
@@ -643,7 +814,6 @@ static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, cons
     else if (u->view == V_REMOVE || u->view == V_REMOVED) dm_remove(&v);
     else dm_page(&v);
 
-    dm_ring(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, 2, v.t.mark, 170);
 }
 
 #endif /* DM_PAINT_H */

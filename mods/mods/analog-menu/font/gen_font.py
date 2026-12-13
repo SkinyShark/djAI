@@ -73,6 +73,15 @@ def main():
     for k in range(0, len(data), 32):
         o.append('    ' + ','.join(str(b) for b in data[k:k + 32]) + ',')
     o.append('};')
+    big = Image.open(os.path.join(HERE, 'djai_wordmark_l.png')).convert('L')
+    o.append('')
+    o.append('#define DM_MARK_L_W %d' % big.width)
+    o.append('#define DM_MARK_L_H %d' % big.height)
+    data = big.tobytes()
+    o.append('static const unsigned char DM_MARK_L[%d] = {' % len(data))
+    for k in range(0, len(data), 32):
+        o.append('    ' + ','.join(str(b) for b in data[k:k + 32]) + ',')
+    o.append('};')
     o += ['', '#endif']
     open(os.path.join(HERE, '..', 'dm_glyphs.h'), 'w').write('\n'.join(o) + '\n')
 

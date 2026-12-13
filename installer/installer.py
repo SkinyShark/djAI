@@ -1040,10 +1040,10 @@ cp {stage}/uninstall.sh /vendor/odji/
 cp {stage}/gps.default.so.stock /vendor/odji/
 cp {stage}/mods/*.so /vendor/odji/mods/
 sh -c "cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true"
-sh -c "cp {stage}/bg/*.jpg /vendor/odji/bg/ 2>/dev/null || true"
+sh -c "cp {stage}/bg/*.jpg {stage}/bg/*.rgb /vendor/odji/bg/ 2>/dev/null || true"
 chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
 chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so
-sh -c "chmod 644 /vendor/odji/bg/*.jpg 2>/dev/null || true"
+sh -c "chmod 644 /vendor/odji/bg/*.jpg /vendor/odji/bg/*.rgb 2>/dev/null || true"
 sh -c "chcon -R u:object_r:vendor_file:s0 /vendor/odji || true\""""
     vendor_write(adb, install_odji_cmd, keep_ro=True)
 
