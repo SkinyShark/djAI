@@ -1125,6 +1125,154 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
     return field_done;
 }
 
+/* ---- Four receivers combined (maximal ratio) into the FM baseband ----
+ * rec: n records of int8 [I0 Q0 I1 Q1 I2 Q2 I3 Q3], as the radio's dump engine writes them for three or
+ * four receivers. bb: n int8 phase steps, 127 = pi, the same contract as the radio-side discriminator.
+ * Per block: each receiver's DC comes off; receivers are lined up to the sample (the radio's start-up
+ * calibration leaves whole-sample delay differences that change from start to start, measured -1..0
+ * samples, so they are found by correlation and not assumed); powers and correlations with the
+ * reference receiver, from every 4th sample, are smoothed over blocks (fades are slower than a block);
+ * each receiver is turned onto the reference and weighed by its amplitude, y = sum conj(c_a) x_a,
+ * which for equal noise is maximal ratio combining. The reference moves only to a receiver with twice
+ * its power, since every move turns the output phase once. A 7-tap low-pass at 6 MHz (Hamming sinc,
+ * 0.83 at 4.2 MHz) cleans y before its phase step is taken. */
+#define X4_MAXD 2
+static const float X4_LP[7] = { 0.00741f, -0.04789f, 0.15389f, 0.77319f, 0.15389f, -0.04789f, 0.00741f };
+
+void fm_cvbs_x4_reset(fm_cvbs_x4_t *s)
+{
+    uint8_t *p = (uint8_t *)s;
+    for (uint32_t i = 0; i < sizeof(*s); i++) p[i] = 0;
+    s->ref = -1;
+}
+
+static float x4_atan2(float y, float x)          /* |error| < 1e-4 rad */
+{
+    const float ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+    if (ax == 0.0f && ay == 0.0f) return 0.0f;
+    const int sw = ay > ax;
+    const float z = sw ? ax / ay : ay / ax, z2 = z * z;
+    float a = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))));
+    if (sw) a = 1.57079633f - a;
+    if (x < 0) a = 3.14159265f - a;
+    return y < 0 ? -a : a;
+}
+
+/* sample k (may be negative: from the block before) of receiver r, DC removed */
+static inline void x4_at(const fm_cvbs_x4_t *s, const int8_t *rec, int r, int k, float *re, float *im)
+{
+    if (k >= 0) { *re = (float)rec[8 * k + 2 * r] - s->dc_re[r]; *im = (float)rec[8 * k + 2 * r + 1] - s->dc_im[r]; }
+    else        { *re = s->hist_re[r][4 + k]; *im = s->hist_im[r][4 + k]; }
+}
+
+/* lags of every receiver against the reference, -X4_MAXD..X4_MAXD, by the largest |correlation| */
+static void x4_find_delays(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n)
+{
+    int lag[4] = {0, 0, 0, 0};
+    for (int r = 0; r < 4; r++) {
+        if (r == s->ref || s->p[r] < 1.0f) continue;
+        float best = -1.0f;
+        for (int d = -X4_MAXD; d <= X4_MAXD; d++) {
+            float cr = 0, ci = 0, pa = 0, pb = 0;
+            for (int k = 8; k + 8 < (int)n; k += 2) {
+                float ar, ai, br, bi;
+                x4_at(s, rec, s->ref, k, &ar, &ai);
+                x4_at(s, rec, r, k + d, &br, &bi);
+                cr += br * ar + bi * ai; ci += bi * ar - br * ai;
+                pa += ar * ar + ai * ai; pb += br * br + bi * bi;
+            }
+            const float m = (cr * cr + ci * ci) / (pa * pb + 1e-9f);
+            if (m > best) { best = m; lag[r] = d; }
+        }
+    }
+    /* receiver r runs lag[r] samples behind the reference (r[k + lag] ~ ref[k]): hold back the others so
+     * the latest one sets the pace, delay[r] = max(lag) - lag[r] >= 0 */
+    int mx = 0;
+    for (int r = 0; r < 4; r++) if (lag[r] > mx) mx = lag[r];
+    for (int r = 0; r < 4; r++) s->delay[r] = mx - lag[r];
+}
+
+uint32_t fm_cvbs_x4_to_bb(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int8_t *bb)
+{
+    if (!s || !rec || !bb || n < 64u) return 0u;
+    /* DC and powers (every 4th sample) */
+    float sum_re[4] = {0}, sum_im[4] = {0}, pw[4] = {0};
+    uint32_t cnt = 0u;
+    for (uint32_t k = 0; k < n; k += 4u, cnt++)
+        for (int r = 0; r < 4; r++) {
+            const float a = (float)rec[8 * k + 2 * r], b = (float)rec[8 * k + 2 * r + 1];
+            sum_re[r] += a; sum_im[r] += b; pw[r] += a * a + b * b;
+        }
+    const float kb = s->primed ? 0.25f : 1.0f;
+    for (int r = 0; r < 4; r++) {
+        const float mr = sum_re[r] / (float)cnt, mi = sum_im[r] / (float)cnt;
+        s->dc_re[r] += kb * (mr - s->dc_re[r]); s->dc_im[r] += kb * (mi - s->dc_im[r]);
+        const float pr = pw[r] / (float)cnt - mr * mr - mi * mi;
+        s->p[r] += kb * ((pr > 0 ? pr : 0) - s->p[r]);
+    }
+    /* reference: the strongest, moved only for twice the power */
+    int best = 0;
+    for (int r = 1; r < 4; r++) if (s->p[r] > s->p[best]) best = r;
+    if (s->ref < 0 || s->p[best] > 2.0f * s->p[s->ref]) {
+        if (s->ref >= 0 && best != s->ref) s->ref_changes++;
+        s->ref = best;
+        for (int r = 0; r < 4; r++) { s->c_re[r] = 0; s->c_im[r] = 0; }
+        s->primed = 0;
+    }
+    if (s->primed == 0 || (s->primed & 255) == 0) x4_find_delays(s, rec, n);
+    /* correlations with the reference, on the lined-up samples */
+    const int D = s->delay[s->ref];
+    float cr[4] = {0}, ci[4] = {0};
+    for (int k = 4; k < (int)n; k += 4) {
+        float ar, ai;
+        x4_at(s, rec, s->ref, k - D, &ar, &ai);
+        for (int r = 0; r < 4; r++) {
+            float br, bi;
+            x4_at(s, rec, r, k - s->delay[r], &br, &bi);
+            cr[r] += br * ar + bi * ai; ci[r] += bi * ar - br * ai;
+        }
+    }
+    const float kc = s->primed ? 0.25f : 1.0f;
+    float wn = 0.0f;
+    for (int r = 0; r < 4; r++) {
+        s->c_re[r] += kc * (cr[r] / (float)cnt - s->c_re[r]);
+        s->c_im[r] += kc * (ci[r] / (float)cnt - s->c_im[r]);
+        s->w_re[r] = s->c_re[r]; s->w_im[r] = -s->c_im[r];        /* conj(c_r) */
+        const float m = s->w_re[r] * s->w_re[r] + s->w_im[r] * s->w_im[r];
+        if (m > wn) wn = m;
+    }
+    const float g = (wn > 0.0f) ? 1.0f / fast_sqrtf(wn) : 0.0f;    /* the reference's weight -> 1 */
+    float wr[4], wi[4];
+    for (int r = 0; r < 4; r++) { wr[r] = s->w_re[r] * g; wi[r] = s->w_im[r] * g; }
+    /* combine, low-pass, phase step */
+    for (int k = 0; k < (int)n; k++) {
+        float yr = 0.0f, yi = 0.0f;
+        for (int r = 0; r < 4; r++) {
+            float xr, xi;
+            x4_at(s, rec, r, k - s->delay[r], &xr, &xi);
+            yr += wr[r] * xr - wi[r] * xi;
+            yi += wr[r] * xi + wi[r] * xr;
+        }
+        float fr = X4_LP[6] * yr, fi = X4_LP[6] * yi;
+        for (int t = 0; t < 6; t++) { fr += X4_LP[t] * s->lp_re[t]; fi += X4_LP[t] * s->lp_im[t]; }
+        for (int t = 0; t < 5; t++) { s->lp_re[t] = s->lp_re[t + 1]; s->lp_im[t] = s->lp_im[t + 1]; }
+        s->lp_re[5] = yr; s->lp_im[5] = yi;
+        const float dr = fr * s->prev_re + fi * s->prev_im, di = fi * s->prev_re - fr * s->prev_im;
+        s->prev_re = fr; s->prev_im = fi;
+        int v = (int)(x4_atan2(di, dr) * (127.0f / 3.14159265f) + (di >= 0 ? 0.5f : -0.5f));
+        bb[k] = (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v));
+    }
+    /* keep the last samples for the delays of the next block */
+    for (int r = 0; r < 4; r++)
+        for (int t = 0; t < 4; t++) {
+            const int k = (int)n - 4 + t;
+            s->hist_re[r][t] = (float)rec[8 * k + 2 * r] - s->dc_re[r];
+            s->hist_im[r][t] = (float)rec[8 * k + 2 * r + 1] - s->dc_im[r];
+        }
+    s->primed++;
+    return n;
+}
+
 void fm_cvbs_div_reset(fm_cvbs_div_t *s)
 {
     s->w_re = 1.0f; s->w_im = 0.0f;

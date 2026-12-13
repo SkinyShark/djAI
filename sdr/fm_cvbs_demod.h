@@ -178,6 +178,22 @@ typedef struct {
     int   primed;         /* 0 until the first block seeds the tracker */
 } fm_cvbs_div_t;
 
+/* Four receivers into one FM baseband (see fm_cvbs_x4_to_bb) */
+typedef struct {
+    float dc_re[4], dc_im[4];       /* each receiver's DC, smoothed */
+    float p[4];                     /* powers, smoothed over blocks */
+    float c_re[4], c_im[4];         /* each one's correlation with the reference, smoothed */
+    float w_re[4], w_im[4];         /* combining weights of the last block */
+    float hist_re[4][4], hist_im[4][4];  /* the last samples of the block before, for the delays */
+    float lp_re[6], lp_im[6];       /* low-pass history */
+    float prev_re, prev_im;         /* last filtered sample, for the discriminator */
+    int   delay[4];                 /* samples each receiver is held back to line up with the others */
+    int   ref;                      /* reference receiver */
+    int   primed;                   /* blocks seen */
+    uint32_t ref_changes;
+} fm_cvbs_x4_t;
+void fm_cvbs_x4_reset(fm_cvbs_x4_t *s);
+uint32_t fm_cvbs_x4_to_bb(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int8_t *bb);
 void fm_cvbs_div_reset(fm_cvbs_div_t *s);
 /* Combine two co-timed interleaved-i8 IQ streams (a, b) into one i8 IQ stream (out),
  * count = IQ samples (each stream is 2*count int8). out may alias a. */
