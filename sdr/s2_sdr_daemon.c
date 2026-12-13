@@ -5033,12 +5033,18 @@ int c_main(int argc, char **argv)
                             { s64 pf = sys_open(PATH_PLAYING, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (pf >= 0) sys_close((int)pf); }
                             g_play_gen++;
                         } else if (starts_with(line, "usb-bench")) {
-                            /* "usb-bench [MiB]": how fast the hook's ordinary USB send path moves bytes to
-                             * us (its RX dump region as the source), read back synchronously in 1 MiB pieces. */
-                            s32 mib = (line[9] == ' ') ? parse_dec(line + 10) : 32;
+                            /* "usb-bench [MiB [zc [KiB]]]": how fast the hook moves bytes to us (its RX dump
+                             * region as the source), read back synchronously in 1 MiB pieces. zc = 1: the
+                             * hook's zero-copy path with KiB per USB request (default 64). */
+                            const char *ba = line + 9;
+                            s32 mib = 32, bzc = 0, bkib = 0;
+                            if (*ba == ' ') { mib = parse_dec(++ba); while (*ba && *ba != ' ') ba++; }
+                            if (*ba == ' ') { bzc = parse_dec(++ba); while (*ba && *ba != ' ') ba++; }
+                            if (*ba == ' ') { bkib = parse_dec(++ba); }
                             if (mib < 1 || mib > 256) mib = 32;
+                            if (bkib < 0 || bkib > 1024) bkib = 0;
                             const u32 total = (u32)mib << 20;
-                            struct odji_req breq = { ODJI_MAGIC, CMD_BENCH_TX, total, 0u, 0u, 0u };
+                            struct odji_req breq = { ODJI_MAGIC, CMD_BENCH_TX, total, 0u, bzc ? 1u : 0u, (u32)bkib << 10 };
                             u64 b0 = now_us();
                             u32 got = 0u;
                             int bok = (fd >= 0) &&
@@ -5050,11 +5056,15 @@ int c_main(int argc, char **argv)
                                 u32 blk = total - got;
                                 if (blk > 0x00100000u) blk = 0x00100000u;
                                 if (bulk_read_exact(fd, g_iq_buf, blk, 3000) != 0) { bok = 0; break; }
+                                if (got == 0u)   /* keep the first MiB for checking what arrived */
+                                    write_file_atomic(ODJI_DIR "/usbbench.tmp", ODJI_DIR "/usbbench.bin", g_iq_buf, blk);
                                 got += blk;
                             }
                             u64 bus = now_us() - b0;
                             char bb2[128], *bp2 = bb2;
-                            bp2 = buf_str(bp2, "[usb-bench] bytes=");
+                            bp2 = buf_str(bp2, bzc ? "[usb-bench] zc kib=" : "[usb-bench] copy kib=");
+                            bp2 = buf_u64(bp2, (u64)(bkib ? bkib : (bzc ? 64 : 24)));
+                            bp2 = buf_str(bp2, " bytes=");
                             bp2 = buf_u64(bp2, got);
                             bp2 = buf_str(bp2, " us=");
                             bp2 = buf_u64(bp2, bus);

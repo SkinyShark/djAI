@@ -223,6 +223,70 @@ static void usb_tx_pool_upgrade(void *dev)
     }
     g_usb_req_seen = (n << 8) | up;
 }
+
+/* Bulk write without the copy. The stock write op (0xae00) takes the write lock (dev+0x2c, 0xd0e6 /
+ * 0xd10c), gets a pooled request, memcpys the data into req[0], sets req[3] = length and queues it on the
+ * IN endpoint *(dev+0x7c) (0x123d8; the controller DMAs from req[0] + req[1], no address translation),
+ * putting it back on failure. Doing the same with req[0] pointed at the data itself lets the USB
+ * controller read the RX ring directly. The request's own buffer is kept here and put back by
+ * usb_zc_restore() once the request is home again, before any copying writer can get it. */
+typedef int  (*usb_lock_fn)(void *lk);
+typedef void (*usb_unlock_fn)(void *lk);
+typedef int  (*usb_ep_queue_fn)(void *ep, void *req, uint32_t flag);
+#define USB_WR_LOCK    ((usb_lock_fn)0x0000d0e7u)
+#define USB_WR_UNLOCK  ((usb_unlock_fn)0x0000d10du)
+#define USB_EP_QUEUE   ((usb_ep_queue_fn)0x000123d9u)
+#define USB_ZC_TRACK   8u
+static uint32_t *g_zc_req[USB_ZC_TRACK];
+static uint32_t  g_zc_buf[USB_ZC_TRACK], g_zc_cap[USB_ZC_TRACK];
+static uint32_t  g_zc_n;
+
+static int usb_zc_write(void *dev, const uint8_t *src, uint32_t len, uint32_t max_chunk)
+{
+    uint8_t *d = (uint8_t *)dev;
+    if (*(volatile uint8_t *)(d + 0x8cu) == 0u) return -1;
+    void *lk = d + 0x2cu;
+    if (USB_WR_LOCK(lk) != 0) return -1;
+    uint32_t *r = (uint32_t *)USB_POOL_GET((void *)(uintptr_t)(REG32((uintptr_t)d + 0x98u) + 4u), 10u);
+    if (r == NULL) { USB_WR_UNLOCK(lk); return 0; }
+    uint32_t i = 0u;
+    while (i < g_zc_n && g_zc_req[i] != r) i++;
+    if (i == g_zc_n) {
+        if (g_zc_n >= USB_ZC_TRACK) { USB_POOL_PUT(r); USB_WR_UNLOCK(lk); return -1; }
+        g_zc_req[i] = r; g_zc_buf[i] = r[0]; g_zc_cap[i] = r[2]; g_zc_n++;
+    }
+    uint32_t n = (len > max_chunk) ? max_chunk : len;
+    r[0] = (uint32_t)(uintptr_t)src - r[1];
+    r[3] = n;
+    int rc = USB_EP_QUEUE((void *)(uintptr_t)REG32((uintptr_t)d + 0x7cu), r, 1u);
+    if (rc != 0) { r[0] = g_zc_buf[i]; USB_POOL_PUT(r); }
+    USB_WR_UNLOCK(lk);
+    return (rc != 0) ? -1 : (int)n;
+}
+
+/* Give every tracked request its own buffer back. Requests still out on the bus stay tracked for the
+ * next call (usb_send_all calls this before each copying write). */
+static void usb_zc_restore(void *dev)
+{
+    if (g_zc_n == 0u || dev == NULL) return;
+    void *pool = (void *)(uintptr_t)(REG32((uintptr_t)dev + 0x98u) + 4u);
+    uint32_t *got[USB_ZC_TRACK * 2u];
+    uint32_t n = 0u;
+    for (uint32_t w = 0u; w < 20u && n < USB_ZC_TRACK * 2u; ) {
+        uint32_t *r = (uint32_t *)USB_POOL_GET(pool, 2u);
+        if (r == NULL) { w++; continue; }
+        got[n++] = r;
+        for (uint32_t i = 0u; i < g_zc_n; i++) {
+            if (g_zc_req[i] == r) {
+                r[0] = g_zc_buf[i]; r[2] = g_zc_cap[i];
+                g_zc_n--; g_zc_req[i] = g_zc_req[g_zc_n]; g_zc_buf[i] = g_zc_buf[g_zc_n]; g_zc_cap[i] = g_zc_cap[g_zc_n];
+                break;
+            }
+        }
+        if (g_zc_n == 0u) break;
+    }
+    for (uint32_t i = 0u; i < n; i++) USB_POOL_PUT(got[i]);
+}
 #endif
 static uint32_t g_stream_stats[32];
 static uint32_t g_warm_cont;   /* streams that continued sample-exact from the previous one */
@@ -2658,6 +2722,9 @@ static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
 {
     uint32_t sent = 0;
     uint32_t retries = 0;
+#ifdef TARGET_G3_1400
+    usb_zc_restore(dev);   /* no copying write into a request that still points at the RX ring */
+#endif
     while (sent < len) {
         uint32_t chunk = len - sent;
         if (chunk > 65536u) chunk = 65536u;
@@ -2942,6 +3009,23 @@ static void odji_sdr_task(void *arg)
             struct odji_rsp hdr = { ODJI_MAGIC, CMD_BENCH_TX, t0, total };
             usb_send_all(opened, (const uint8_t *)&hdr, sizeof(hdr));
             uint32_t rem = total;
+#ifdef TARGET_G3_1400
+            if (req->a2 & 1u) {
+                /* a2 bit 0: zero-copy, a3 = bytes per request (0 = 64 KiB) */
+                const uint32_t zmax = req->a3 ? req->a3 : 0x00010000u;
+                uint32_t off = 0u, retries = 0u;
+                while (rem > 0u) {
+                    uint32_t blk = rem;
+                    if (blk > 0x00100000u - off) blk = 0x00100000u - off;
+                    int n = usb_zc_write(opened, (const uint8_t *)(uintptr_t)(src + off), blk, zmax);
+                    if (n > 0) { rem -= (uint32_t)n; off = (off + (uint32_t)n) & 0x000fffffu; retries = 0u; }
+                    else if (n < 0 || ++retries > 500u) break;
+                }
+                VTASK_DELAY(20);
+                usb_zc_restore(opened);
+                break;
+            }
+#endif
             while (rem > 0u) {
                 uint32_t blk = rem > 0x00100000u ? 0x00100000u : rem;
                 if (usb_send_all(opened, (const uint8_t *)(uintptr_t)src, blk) < 0) break;
