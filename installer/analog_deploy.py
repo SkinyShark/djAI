@@ -137,6 +137,10 @@ def do_status():
 
 def do_stop():
     log("[1/3] Stopping s2_sdr_daemon and clearing volatile UI state...")
+    # picture sharing first: its WiFi (driver, hotspot, DHCP) must not outlive analog
+    sh("[ -f /data/local/tmp/odji/djai_share.sh ] && "
+       "/system/bin/sh /data/local/tmp/odji/djai_share.sh off >/dev/null 2>&1; true",
+       check=False)
     sh("pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true; "
        "rm -f /data/local/tmp/odji/analog-on /tmp/odji-sdr-canvas.bin /tmp/odji-rf-popup.txt",
        check=False)
@@ -303,6 +307,15 @@ def do_start(with_ui=True):
     else:
         sh("rm -f /data/local/tmp/odji/mods/mod_menu_inject.so "
            "/data/local/tmp/odji/menu-inject-on", check=False)
+    # Sharing the picture (menu: Video > Share my picture): the picture server and
+    # the switch that starts it (through the cable, own WiFi, or a WiFi it joins).
+    cast, share = PAYLOAD / "djai_cast", PAYLOAD / "djai_share.sh"
+    if cast.is_file() and share.is_file():
+        push(cast, "/data/local/tmp/odji/djai_cast")
+        push(share, "/data/local/tmp/odji/djai_share.sh")
+        sh("chmod 755 /data/local/tmp/odji/djai_cast /data/local/tmp/odji/djai_share.sh")
+    else:
+        log("  note: djai_cast not in payload (skipping picture sharing)")
 
     themes = PAYLOAD / "themes"
     if themes.is_dir():
@@ -311,7 +324,9 @@ def do_start(with_ui=True):
                 else _push_tree(t, "/data/local/tmp/odji/themes/%s" % t.name)
     walls = PAYLOAD / "bg"
     if walls.is_dir():
-        for w in sorted(walls.glob("*.jpg")):
+        # *.jpg for the DJI home screen; *.rgb, the same pictures as raw pixels,
+        # for the djAI menu, which lays them under itself (without: plain dark)
+        for w in sorted(walls.glob("*.jpg")) + sorted(walls.glob("*.rgb")):
             push(w, "/data/local/tmp/odji/bg/")
         sh(_BG_CONF_PAYLOAD, check=False)
 

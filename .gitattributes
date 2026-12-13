@@ -14,8 +14,10 @@ installer/payload/s2_sdr_daemon    binary
 installer/payload/s2_usb3_ctl      binary
 installer/payload/die_probe        binary
 installer/payload/test_dlopen_gps  binary
+installer/payload/djai_cast         binary
 *.so   binary
 *.bin  binary
 *.ppm  binary
 *.jpg  binary
+*.rgb  binary
 *.png  binary
