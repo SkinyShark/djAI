@@ -4160,6 +4160,11 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             return 0;                                                              \
         } while (0)
     if (strip_idx == 0) {
+        /* PAL runs a fixed 312.5-line field, so its cadence needs no learning. When the caller
+         * leaves the predicted field length unset (it only forecasts for NTSC), the top strip
+         * fills in the PAL constant itself, so the vertical coast below guards PAL the same as NTSC. */
+        if (is_pal && d->tbc_pred_field_lines < 250.0 && d->tbc_L_exact > 200.0)
+            d->tbc_pred_field_lines = 312.5;
         /* Top Strip: scan lines [-5 .. +13] around predicted v_rel to verify & snap broad V-sync! */
         int pre_l = 5;
         int vs_meas_ok = 0;
@@ -4335,7 +4340,19 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         need_active -= hl;
         if (need_active < 6) { d->strip_fail = 8; d->strip_fail_arg = (int)total_locked; return 0; }
     }
-    if ((int)total_locked < (need_active * 65) / 100) { d->strip_fail = 8; d->strip_fail_arg = (int)total_locked; return 0; }
+    if ((int)total_locked < (need_active * 65) / 100) {
+        /* The top strip carries the vertical-blanking lines, which never H-lock like active video,
+         * so a strict 65% drops it in fields that are otherwise fine and freezes the top of the frame.
+         * Once the origin has earned trust and the band is not near-dead, keep the band that was just
+         * drawn on the predicted cadence instead of discarding it; a genuinely weak top (< 30% locked)
+         * still hard-fails through to full recovery. */
+        if (strip_idx == 0 && d->vcoast_trust >= 4 && d->tbc_pred_field_lines > 250.0 &&
+            (int)total_locked >= (need_active * 30) / 100) {
+            d->strip_pred = 1;
+        } else {
+            d->strip_fail = 8; d->strip_fail_arg = (int)total_locked; return 0;
+        }
+    }
     PROF_T(ps3);
 
     /* Fill any 1..3-row isolated dropout gaps within the strip */
