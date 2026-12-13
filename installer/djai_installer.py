@@ -921,7 +921,7 @@ def build_gui():
     _scrh = root.winfo_screenheight()
     _winh = min(940, max(620, _scrh - 130))
     root.geometry(f"920x{_winh}+60+24")
-    root.minsize(760, 560)
+    root.minsize(760, 460)
     root.maxsize(3000, _winh)
 
     # Fonts: the system UI face when available (San Francisco on macOS).
@@ -930,19 +930,56 @@ def build_gui():
                              "Inter", "Helvetica") if f in fams), "Helvetica")
     MONO_F = next((f for f in ("SF Mono", "Menlo", "Consolas",
                                "DejaVu Sans Mono") if f in fams), "Courier")
-    f_h1   = tkfont.Font(family=UI_F, size=30, weight="bold")
-    f_sub  = tkfont.Font(family=UI_F, size=13)
-    f_btn  = tkfont.Font(family=UI_F, size=14, weight="bold")
-    f_hero = tkfont.Font(family=UI_F, size=20, weight="bold")
-    f_desc = tkfont.Font(family=UI_F, size=12)
-    f_mono = tkfont.Font(family=MONO_F, size=12)
-    f_card = tkfont.Font(family=UI_F, size=13)
-    f_cardt= tkfont.Font(family=UI_F, size=16, weight="bold")
-    f_icon = tkfont.Font(family=UI_F, size=58, weight="bold")
-    f_chip = tkfont.Font(family=UI_F, size=12, weight="bold")
-    f_chipS = tkfont.Font(family=UI_F, size=10, weight="bold")
-    f_sect = tkfont.Font(family=UI_F, size=11, weight="bold")
-    f_glyph= tkfont.Font(family=UI_F, size=17, weight="bold")
+    # Sizes in PIXELS (negative): Tk makes a point 1 px on macOS but 1.33 px on
+    # Windows, so point sizes made every text a third taller there and the page
+    # had to scroll. In pixels both systems show the same layout.
+    def _font(px, bold=False, family=None):
+        return tkfont.Font(family=family or UI_F, size=-px,
+                           weight="bold" if bold else "normal")
+    f_h1   = _font(20, True)       # the wordmark in the header
+    f_sub  = _font(12)
+    f_btn  = _font(14, True)
+    f_hero = _font(18, True)
+    f_desc = _font(12)
+    f_mono = _font(12, family=MONO_F)
+    f_card = _font(13)
+    f_cardt= _font(15, True)
+    f_chip = _font(12, True)
+    f_chipS = _font(10, True)
+    f_sect = _font(11, True)
+    f_glyph= _font(17, True)
+
+    def _ls(f):
+        return f.metrics("linespace")
+
+    # Heights from the fonts, so a wider or taller system font never cuts text off.
+    H_HERO   = 10 + _ls(f_hero) + 2 + _ls(f_desc) + 10       # title + one line
+    H_TILE   = 10 + _ls(f_btn) + 2 + 2 * _ls(f_desc) + 10    # title + two lines
+    H_TILE_C = max(40, _ls(f_btn) + 20)                      # compact: title only
+    H_MINI   = max(38, 2 * _ls(f_desc) + 12)
+    LOG_LINES, LOG_MIN = 5, 2       # the ACTIVITY log gives up lines down to LOG_MIN
+    fit_st = {"compact": False, "pending": False}   # see fit()
+
+    def _lines(text, font, width, most):
+        """text wrapped to `width` px in at most `most` lines; a longer text ends
+        in an ellipsis instead of running out of its tile."""
+        lines, cur = [], ""
+        for wd in (text or "").split():
+            t = (cur + " " + wd).strip()
+            if not cur or font.measure(t) <= width:
+                cur = t
+            else:
+                lines.append(cur)
+                cur = wd
+        if cur:
+            lines.append(cur)
+        if len(lines) > most:
+            lines = lines[:most]
+            last = lines[-1]
+            while last and font.measure(last + "…") > width:
+                last = last[:-1]
+            lines[-1] = last.rstrip() + "…"
+        return "\n".join(lines)
 
     C_LINE  = "#21434d"   # hairline borders
     C_DEEP  = "#0b1d23"   # log / inset surfaces
@@ -1018,19 +1055,26 @@ def build_gui():
         root.iconphoto(True, root._imgs["icon"])
     except Exception:
         pass
+    # One slim row: small logo, wordmark, subtitle, the status pills on the right.
     head = tk.Frame(root, bg=C_BG)
-    head.pack(fill="x", padx=PAD, pady=(12, 6))
+    head.pack(fill="x", padx=PAD, pady=(10, 6))
     try:
-        root._imgs["logo"] = tk.PhotoImage(file=str(ASSETS / "djai_logo.png"))
+        try:
+            from PIL import Image, ImageTk
+            _im = Image.open(str(ASSETS / "djai_logo.png")).convert("RGBA")
+            root._imgs["logo"] = ImageTk.PhotoImage(
+                _im.resize((34, 34), Image.LANCZOS))
+        except Exception:
+            _im = tk.PhotoImage(file=str(ASSETS / "djai_logo.png"))
+            root._imgs["logo"] = _im.subsample(2) if _im.height() > 48 else _im
         tk.Label(head, image=root._imgs["logo"], bg=C_BG, bd=0).pack(
-            side="left", padx=(0, 14))
+            side="left", padx=(0, 10))
     except Exception:
         pass
-    ttl = tk.Frame(head, bg=C_BG)
-    ttl.pack(side="left")
-    tk.Label(ttl, text="djAI", font=f_h1, fg=C_TEXT, bg=C_BG).pack(anchor="w")
-    tk.Label(ttl, text="Analog FPV for Goggles 3" + ("   ·   DEMO" if DEMO else ""),
-             font=f_sub, fg=C_MUTED, bg=C_BG).pack(anchor="w")
+    tk.Label(head, text="djAI", font=f_h1, fg=C_TEXT, bg=C_BG).pack(side="left")
+    tk.Label(head, text="Analog FPV for Goggles 3" + ("   ·   DEMO" if DEMO else ""),
+             font=f_sub, fg=C_MUTED, bg=C_BG).pack(side="left", padx=(10, 0),
+                                                  pady=(3, 0))
 
     # ---- status pills -------------------------------------------------------
     chips = tk.Frame(head, bg=C_BG)
@@ -1066,7 +1110,7 @@ def build_gui():
 
     # ---- activity bar: moves while a step is running -----------------------
     bar = tk.Canvas(root, height=3, bg=C_PANEL, highlightthickness=0, bd=0)
-    bar.pack(fill="x", padx=PAD, pady=(0, 8))
+    bar.pack(fill="x", padx=PAD, pady=(0, 6))
     bar_st = {"x": 0.0}
 
     def bar_tick():
@@ -1103,8 +1147,10 @@ def build_gui():
             mid_vsb.pack(side="right", fill="y")
         elif not need and mid_vsb.winfo_ismapped():
             mid_vsb.pack_forget()
-    mid.bind("<Configure>", _mid_sync)
-    mid_canvas.bind("<Configure>", _mid_sync)
+    # fit() (below, once the log exists) keeps the page free of scrolling
+    hooks = {"fit": lambda: None}
+    mid.bind("<Configure>", lambda e: (_mid_sync(), hooks["fit"]()))
+    mid_canvas.bind("<Configure>", lambda e: (_mid_sync(), hooks["fit"]()))
 
     def _mid_wheel(e):
         # don't hijack the wheel while the pointer is over the ACTIVITY log
@@ -1117,29 +1163,55 @@ def build_gui():
             mid_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
     mid_canvas.bind_all("<MouseWheel>", _mid_wheel)
 
-    # ---- action / recovery card (hidden until needed) ---------------------
+    # ---- action / status card (hidden until needed) ------------------------
+    # Compact: icon and title on one line, the text flowed to the card's width,
+    # the buttons in a column on the right. A short card then takes about the
+    # room of the start button it stands in for.
     card_fr = tk.Frame(mid, bg=C_PANEL, highlightthickness=1,
                        highlightbackground=C_LINE)
-    card_bar = tk.Frame(card_fr, bg=C_ACTION, width=6)
+    card_bar = tk.Frame(card_fr, bg=C_ACTION, width=5)
     card_bar.pack(side="left", fill="y")
+    card_btns = tk.Frame(card_fr, bg=C_PANEL)
+    card_btns.pack(side="right", padx=(8, 12), pady=10)
     card_in = tk.Frame(card_fr, bg=C_PANEL)
     card_in.pack(side="left", fill="both", expand=True)
-    card_icon = tk.Label(card_in, font=f_icon, bg=C_PANEL, anchor="center",
-                         justify="center")
     card_title = tk.Label(card_in, font=f_cardt, bg=C_PANEL, anchor="w",
                            justify="left")
     card_body = tk.Label(card_in, font=f_card, bg=C_PANEL, fg=C_TEXT,
                          anchor="w", justify="left")
-    card_btns = tk.Frame(card_in, bg=C_PANEL)
-    card_title.pack(fill="x", padx=18, pady=(14, 4))
-    card_body.pack(fill="x", padx=18, pady=(0, 10))
-    card_btns.pack(fill="x", padx=14, pady=(0, 14))
+    card_title.pack(fill="x", padx=(14, 4), pady=(10, 2))
+    card_body.pack(fill="x", padx=(14, 4), pady=(0, 10))
+    card_in.bind("<Configure>", lambda e: card_body.config(
+        wraplength=max(200, e.width - 22)))
+
+    def _flow(lines):
+        """The card's lines were broken by hand for a narrow card: join them into
+        paragraphs again, so the label wraps them to the real width. A blank line,
+        or a line that starts with a bullet, an arrow or a number, starts a new
+        paragraph."""
+        out, cur = [], ""
+        for ln in lines:
+            t = " ".join(ln.split())
+            if not t:
+                if cur:
+                    out.append(cur)
+                cur = ""
+            elif cur and t[0] not in "→•-–✓✗⚠(0123456789":
+                cur += " " + t
+            else:
+                if cur:
+                    out.append(cur)
+                cur = t
+        if cur:
+            out.append(cur)
+        return "\n".join(out)
 
     def hide_card():
         card_fr.pack_forget()
         if not hero_cv.winfo_ismapped():      # the big start button comes back
-            hero_fr.config(height=82)
+            hero_fr.config(height=H_HERO)
             hero_cv.pack(fill="x")
+        hooks["fit"]()
 
     def show_card(c):
         if not c:
@@ -1152,31 +1224,33 @@ def build_gui():
         card_fr.config(highlightbackground=c["color"], highlightcolor=c["color"])
         card_bar.config(bg=c["color"])
         icon = c.get("icon")
-        if icon:
-            card_icon.config(text=icon, fg=c["color"])
-            card_icon.pack(fill="x", padx=18, pady=(16, 0), before=card_title)
+        card_title.config(text=(icon + "  " if icon else "") + c["title"],
+                          fg=c["color"])
+        body = _flow(c["body"])
+        card_body.config(text=body)
+        if body:
+            card_body.pack(fill="x", padx=(14, 4), pady=(0, 10), after=card_title)
         else:
-            card_icon.pack_forget()
-        card_title.config(text=c["title"], fg=c["color"])
-        card_body.config(text="\n".join(c["body"]))
+            card_body.pack_forget()
         for w in card_btns.winfo_children():
             w.destroy()
         for i, (label, actkey) in enumerate(c["buttons"]):
             if i == 0:
                 b = clickable(card_btns, label, C_INK, c["color"], C_TEXT,
                               lambda a=actkey: card_action(a),
-                              anchor="center", padx=20, pady=7)
+                              anchor="center", padx=18, pady=6)
             else:
                 b = clickable(card_btns, label, C_TEXT, C_PANEL2, "#27505b",
                               lambda a=actkey: card_action(a),
-                              anchor="center", padx=20, pady=7)
+                              anchor="center", padx=18, pady=6)
             # card buttons must work while a step runs (Cancel / Stop)
             b.bind("<Button-1>", lambda e, a=actkey: card_action(a))
-            b.pack(side="left", padx=(4, 6))
+            b.pack(side="top", fill="x", pady=(0 if i == 0 else 6, 0))
         # the card is "what to do now": it takes the place of the start button
         hero_cv.pack_forget()
         hero_fr.config(height=1)
         card_fr.pack(fill="x", padx=PAD, pady=(0, 0), before=btns_fr)
+        hooks["fit"]()
 
     # ---- step tiles ----------------------------------------------------------
     btns_fr = tk.Frame(mid, bg=C_BG)
@@ -1232,9 +1306,11 @@ def build_gui():
         badge, title = TILE_UI.get(key, ("•", STEPS[key]["label"].strip()))
         desc = HERO_DESC if kind == "hero" else SHORT_DESC.get(
             key, STEPS[key].get("desc", ""))
-        h = {"hero": 82, "tile": 92, "mini": 52}[kind]
-        cv = tk.Canvas(parent, height=h, bg=_bg_of(parent),
-                       highlightthickness=0, bd=0, cursor="hand2")
+        cv = tk.Canvas(parent, height={"hero": H_HERO, "tile": H_TILE,
+                                       "mini": H_MINI}[kind],
+                       bg=_bg_of(parent), highlightthickness=0, bd=0,
+                       cursor="hand2")
+        cv._kind = kind
         st = {"hover": False}
 
         def draw(_e=None):
@@ -1242,6 +1318,9 @@ def build_gui():
             w = cv.winfo_width()
             if w < 20:
                 return
+            compact = kind == "tile" and fit_st["compact"]
+            h = {"hero": H_HERO, "tile": H_TILE_C if compact else H_TILE,
+                 "mini": H_MINI}[kind]
             busy = running["flag"]
             act = is_active(key)
             locked = (key in VIDEO_KEYS) and not gate["djai"]
@@ -1251,17 +1330,21 @@ def build_gui():
             if kind == "hero":
                 fill = C_PANEL2 if busy and not act else (
                     "#8fe3f4" if hov else C_ACCENT)
-                rrect(cv, 1, 1, w - 1, h - 1, 22, fill=fill, outline="")
+                rrect(cv, 1, 1, w - 1, h - 1, 18, fill=fill, outline="")
                 ink = C_DIM if busy and not act else C_INK
-                rrect(cv, 20, 22, 72, h - 22, 16, fill=ink, outline="")
-                cv.create_text(47, h / 2, text="…" if act else badge,
+                bs = h - 20                         # the dark badge, a square
+                rrect(cv, 14, 10, 14 + bs, 10 + bs, 12, fill=ink, outline="")
+                cv.create_text(14 + bs / 2, h / 2, text="…" if act else badge,
                                font=f_hero, fill=fill)
-                cv.create_text(92, h / 2 - 13, anchor="w", font=f_hero, fill=ink,
+                tx = 14 + bs + 16
+                y0 = (h - (_ls(f_hero) + 2 + _ls(f_desc))) / 2
+                cv.create_text(tx, y0, anchor="nw", font=f_hero, fill=ink,
                                text="Working…" if act else title)
-                cv.create_text(92, h / 2 + 16, anchor="w", font=f_desc, fill=ink,
-                               text=desc)
+                cv.create_text(tx, y0 + _ls(f_hero) + 2, anchor="nw",
+                               font=f_desc, fill=ink,
+                               text=_lines(desc, f_desc, w - tx - 52, 1))
                 if not busy:
-                    cv.create_text(w - 34, h / 2, text="›", font=f_h1, fill=ink)
+                    cv.create_text(w - 28, h / 2, text="›", font=f_h1, fill=ink)
                 return
             fill = C_PANEL2 if hov else C_PANEL
             line = (C_LINE if locked else
@@ -1279,20 +1362,31 @@ def build_gui():
                 if desc:
                     x0 = 46 + f_btn.measure(title) + 16
                     if w - x0 > 160:
-                        cv.create_text(x0, h / 2 + 1, anchor="w", font=f_desc,
+                        cv.create_text(x0, h / 2, anchor="w", font=f_desc,
                                        fill=C_DIM if busy else C_MUTED,
-                                       text=desc, width=w - x0 - 14)
+                                       text=_lines(desc, f_desc, w - x0 - 14, 2))
                 return
-            rrect(cv, 16, 16, 52, 52, 11, fill=C_DEEP, outline="")
-            cv.create_text(34, 34, text="…" if act else badge, font=f_glyph,
-                           fill=acc)
-            cv.create_text(64, 34, anchor="w", font=f_btn, fill=fg,
-                           text="Working…" if act else title)
-            cv.create_text(18, 64, anchor="nw", font=f_desc,
-                           fill=C_DIM if (locked or (busy and not act)) else C_MUTED,
-                           text=("Locked — install or start djAI first"
-                                 if locked else desc),
-                           width=w - 34)
+            # badge on the left; title and (unless compact) two lines of text beside it
+            bs = 28
+            rrect(cv, 14, (h - bs) / 2, 14 + bs, (h + bs) / 2, 9, fill=C_DEEP,
+                  outline="")
+            cv.create_text(14 + bs / 2, h / 2, text="…" if act else badge,
+                           font=f_glyph, fill=acc)
+            tx = 14 + bs + 12
+            ttl = "Working…" if act else title
+            if compact:
+                cv.create_text(tx, h / 2, anchor="w", font=f_btn, fill=fg,
+                               text=ttl)
+                return
+            text = _lines("Locked — install or start djAI first" if locked
+                          else desc, f_desc, w - tx - 12, 2)
+            n = text.count("\n") + 1 if text else 0
+            y0 = (h - (_ls(f_btn) + (2 + n * _ls(f_desc) if n else 0))) / 2
+            cv.create_text(tx, y0, anchor="nw", font=f_btn, fill=fg, text=ttl)
+            if text:
+                cv.create_text(tx, y0 + _ls(f_btn) + 2, anchor="nw", font=f_desc,
+                               fill=C_DIM if (locked or (busy and not act))
+                               else C_MUTED, text=text)
 
         def _on_click(_e):
             if running["flag"]:
@@ -1323,7 +1417,7 @@ def build_gui():
 
     def section(text):
         tk.Label(btns_fr, text=text.upper(), font=f_sect, fg=C_ACCENT2,
-                 bg=C_BG, anchor="w").pack(fill="x", pady=(16, 6))
+                 bg=C_BG, anchor="w").pack(fill="x", pady=(10, 4))
 
     def tile_row(keys, kind="tile"):
         row = tk.Frame(btns_fr, bg=C_BG)
@@ -1335,7 +1429,7 @@ def build_gui():
                 padx=(0 if i == 0 else 6, 0 if i == len(keys) - 1 else 6))
         return row
 
-    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=82)
+    hero_fr = tk.Frame(btns_fr, bg=C_BG, height=H_HERO)
     hero_fr.pack(fill="x")
     hero_cv = make_tile(hero_fr, "auto_connect", "hero")
     hero_cv.pack(fill="x")
@@ -1343,11 +1437,11 @@ def build_gui():
     tile_row(("ramtest", "ramstop"))
     section("Install — permanent (writes /vendor)")
     tile_row(("install",))
-    tk.Frame(btns_fr, bg=C_BG, height=8).pack()
+    tk.Frame(btns_fr, bg=C_BG, height=6).pack()
     tile_row(("reinstall", "uninstall"), "mini")
     section("Video")
     tile_row(("video_live", "video_pull", "video_screen"))
-    tk.Frame(btns_fr, bg=C_BG, height=8).pack()
+    tk.Frame(btns_fr, bg=C_BG, height=6).pack()
     tile_row(("video_wifi",), "mini")
 
     # ---- log --------------------------------------------------------------
@@ -1355,12 +1449,12 @@ def build_gui():
     # Pin the ACTIVITY log as a fixed-height band at the very bottom so it is
     # ALWAYS visible. btns_fr above it takes the remaining space and is squeezed
     # first when a card appears; the log keeps its fixed height (log_txt height).
-    log_fr.pack(side="bottom", fill="x", expand=False, padx=PAD, pady=(4, 14))
+    log_fr.pack(side="bottom", fill="x", expand=False, padx=PAD, pady=(2, 12))
     # Now that the log has claimed the bottom, let the scrollable content fill
     # the rest of the window above it.
     mid_wrap.pack(side="top", fill="both", expand=True, padx=0, pady=(0, 0))
     loghdr = tk.Frame(log_fr, bg=C_BG)
-    loghdr.pack(fill="x", pady=(12, 6))
+    loghdr.pack(fill="x", pady=(8, 4))
     tk.Label(loghdr, text="ACTIVITY", font=f_sect, fg=C_ACCENT2,
              bg=C_BG, anchor="w").pack(side="left")
     def copy_log():
@@ -1380,15 +1474,57 @@ def build_gui():
                        highlightbackground=C_LINE)
     log_box.pack(fill="both", expand=True)
     log_txt = tk.Text(log_box, bg=C_DEEP, fg=C_TEXT, font=f_mono,
-                      relief="flat", wrap="word", height=6,
-                      insertbackground=C_TEXT, padx=16, pady=12,
-                      spacing1=2, spacing3=2, highlightthickness=0, bd=0)
+                      relief="flat", wrap="word", height=LOG_LINES,
+                      insertbackground=C_TEXT, padx=12, pady=8,
+                      spacing1=1, spacing3=1, highlightthickness=0, bd=0)
     log_txt.pack(fill="both", expand=True)
     log_txt.config(state="disabled")
     log_txt.tag_config("ok", foreground=C_OK)
     log_txt.tag_config("warn", foreground=C_WARN)
     log_txt.tag_config("err", foreground=C_ERR)
     log_txt.tag_config("info", foreground=C_MUTED)
+
+    # ---- no scrolling: fit the page into the window ------------------------
+    # When the page is taller than the window (a long card, a short screen), the
+    # ACTIVITY log gives up lines (down to LOG_MIN), then the big tiles drop their
+    # second line. When room frees up (the card goes), both come back. The
+    # scrollbar stays only as the very last resort.
+    def set_compact(v):
+        if fit_st["compact"] == v:
+            return
+        fit_st["compact"] = v
+        for cv in step_buttons.values():
+            if getattr(cv, "_kind", "") == "tile":
+                cv.config(height=H_TILE_C if v else H_TILE)
+                cv._draw()
+
+    def fit():
+        """Worked out afresh each time, so nothing depends on what came before:
+        full tiles if they fit with the log at LOG_MIN lines, else compact tiles;
+        the log gets every whole line of room that is left."""
+        fit_st["pending"] = False
+        try:
+            root.update_idletasks()
+            line = _ls(f_mono) + 2               # + spacing1 + spacing3
+            gain = 3 * (H_TILE - H_TILE_C)       # three rows of big tiles
+            lines = int(log_txt.cget("height"))
+            room = mid_canvas.winfo_height() + (lines - LOG_MIN) * line
+            need = mid.winfo_reqheight() + (gain if fit_st["compact"] else 0)
+            compact = need > room
+            if compact:
+                need -= gain
+            set_compact(compact)
+            log_txt.config(height=LOG_MIN + max(0, room - need) // line)
+            root.update_idletasks()
+            _mid_sync()
+        except Exception:
+            pass
+
+    def schedule_fit():
+        if not fit_st["pending"]:
+            fit_st["pending"] = True
+            root.after_idle(fit)
+    hooks["fit"] = schedule_fit
 
     def log(line, tag=None):
         if _LOGF is not None:
@@ -2323,45 +2459,26 @@ def build_gui():
                 pass
             os._exit(0)
 
-    # Size the window to actually HOLD its content so nothing has to be scrolled
-    # just to reveal the ACTIVITY log: grow the window by however much the content
-    # overflows the scroll canvas, capped at the screen height. The scroll region
-    # then only engages on a screen too short to fit everything -- never on a
-    # normal display. (macOS/Aqua ignores maxsize, so we set geometry explicitly.)
+    # Size the window to HOLD the page (header, tiles, log), capped at the usable
+    # work area; on a shorter screen fit() makes the page give way instead of
+    # scrolling. (macOS/Aqua ignores maxsize, so the geometry is set explicitly.)
+    # The margin leaves room for the OS chrome: Windows has a taskbar and a title
+    # bar (and DPI scaling makes its logical screen short), macOS the menu bar.
+    fit_st["pending"] = True         # no fit() while the window gets its size
     root.update_idletasks()
-    # Leave room for the OS chrome so the window fits the usable WORK AREA, not
-    # the raw screen: Windows has a taskbar + title bar (and DPI scaling makes the
-    # logical screen short), macOS only the menu bar. Otherwise the bottom of the
-    # page sits under the taskbar and merely looks like it needs scrolling.
+    log_txt.config(height=LOG_LINES)  # measure the page as designed
+    set_compact(False)
+    root.update_idletasks()
     _margin = 112 if sys.platform == "win32" else 80
-    _cap_h = max(560, _scrh - _margin)
-    for _ in range(3):
-        try:
-            _overflow = mid.winfo_reqheight() - mid_canvas.winfo_height()
-        except Exception:
-            _overflow = 0
-        if _overflow > 1 and _winh < _cap_h:
-            _winh = min(_cap_h, _winh + _overflow)
-            root.geometry(f"920x{_winh}+60+16")
-            root.update_idletasks()
-        else:
-            break
-    # If the page STILL overflows (a short or heavily DPI-scaled screen), shrink
-    # the one elastic element -- the ACTIVITY log -- so the page fits WITHOUT ever
-    # scrolling, which the fixed tiles must never do. The tiles keep their padding.
-    try:
-        root.update_idletasks()
-        _ov = mid.winfo_reqheight() - mid_canvas.winfo_height()
-        if _ov > 1:
-            _lh = int(log_txt.cget("height"))
-            _line = max(12, log_txt.winfo_reqheight() // max(1, _lh))
-            _drop = (_ov + _line - 1) // _line
-            log_txt.config(height=max(3, _lh - _drop))
-            root.update_idletasks()
-    except Exception:
-        pass
+    _cap_h = max(460, _scrh - _margin)
+    _need = (root.winfo_reqheight() - mid_canvas.winfo_reqheight()
+             + mid.winfo_reqheight())
+    # + 4 log lines of reserve where the screen has room: a long card then takes
+    # them from the log, and the tiles keep their text
+    _winh = min(_cap_h, _need + 2 + 4 * (_ls(f_mono) + 2))
     root.geometry(f"920x{_winh}+60+16")
-    root.maxsize(3000, _winh)
+    root.maxsize(3000, max(_winh, _cap_h))
+    fit()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     return root
