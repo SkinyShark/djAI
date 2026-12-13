@@ -73,8 +73,10 @@ static void dm_box(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int a
     }
 }
 
-/* A box with round corners (radius r), edges softened over one pixel. */
-static void dm_pane(uint32_t *cv, int x, int y, int w, int h, int r, uint32_t rgb, int a)
+/* A box with round corners (radius r), edges softened over one pixel.
+ * round: 1 = left corners, 2 = right corners, 3 = all four. */
+static void dm_pane_on(uint32_t *cv, int x, int y, int w, int h, int r, uint32_t rgb, int a,
+                       int round)
 {
     for (int j = 0; j < h; j++) {
         int inset = 0;
@@ -85,11 +87,41 @@ static void dm_pane(uint32_t *cv, int x, int y, int w, int h, int r, uint32_t rg
             while ((r - dx) * (r - dx) + dy * dy > r * r && dx < r) dx++;
             inset = dx;
         }
-        dm_box(cv, x + inset, y + j, w - 2 * inset, 1, rgb, a);
-        if (inset > 0) {
-            dm_box(cv, x + inset - 1, y + j, 1, 1, rgb, a / 2);
-            dm_box(cv, x + w - inset, y + j, 1, 1, rgb, a / 2);
+        int li = (round & 1) ? inset : 0, ri = (round & 2) ? inset : 0;
+        dm_box(cv, x + li, y + j, w - li - ri, 1, rgb, a);
+        if (li > 0) dm_box(cv, x + li - 1, y + j, 1, 1, rgb, a / 2);
+        if (ri > 0) dm_box(cv, x + w - ri, y + j, 1, 1, rgb, a / 2);
+    }
+}
+
+static void dm_pane(uint32_t *cv, int x, int y, int w, int h, int r, uint32_t rgb, int a)
+{
+    dm_pane_on(cv, x, y, w, h, r, rgb, a, 3);
+}
+
+/* How far a corner of radius r pulls the edge in, dy lines from the straight part. */
+static int dm_corner(int r, int dy)
+{
+    int dx = 0;
+    if (dy <= 0) return 0;
+    while ((r - dx) * (r - dx) + dy * dy > r * r && dx < r) dx++;
+    return dx;
+}
+
+/* The outline of a round-cornered box, t pixels thick. */
+static void dm_ring(uint32_t *cv, int x, int y, int w, int h, int r, int t, uint32_t rgb, int a)
+{
+    int ri = r - t;
+    for (int j = 0; j < h; j++) {
+        int out = dm_corner(r, j < r ? r - j : j - (h - r - 1));
+        if (j < t || j >= h - t) {
+            dm_box(cv, x + out, y + j, w - 2 * out, 1, rgb, a);
+            continue;
         }
+        int k = j - t, hi = h - 2 * t;
+        int in = t + dm_corner(ri, k < ri ? ri - k : k - (hi - ri - 1));
+        dm_box(cv, x + out, y + j, in - out, 1, rgb, a);
+        dm_box(cv, x + w - in, y + j, in - out, 1, rgb, a);
     }
 }
 
@@ -151,6 +183,15 @@ static void dm_text(uint32_t *cv, int x, int y, int face, const char *s, uint32_
     }
 }
 
+/* Dark letters on a bright fill: no shadow under them. */
+static void dm_text_flat(uint32_t *cv, int x, int y, int face, const char *s, uint32_t rgb)
+{
+    int keep = g_dm_shade;
+    g_dm_shade = 0;
+    dm_text(cv, x, y, face, s, rgb);
+    g_dm_shade = keep;
+}
+
 static void dm_text_right(uint32_t *cv, int right, int y, int face, const char *s, uint32_t rgb)
 {
     dm_text(cv, right - dm_text_w(face, s), y, face, s, rgb);
@@ -176,13 +217,10 @@ static void dm_gills(uint32_t *cv, int x, int y, int n, int lit, int w, int h, i
     }
 }
 
-/* The cursor: one gill, and behind the line a glow that fades out to the right. */
+/* The cursor: a plain bar behind the line. Fainter while the keys work elsewhere. */
 static void dm_cursor(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int awake)
 {
-    if (awake)
-        for (int i = 0; i < w; i += 2)
-            dm_box(cv, x + i, y, 2, h, rgb, 64 * (w - i) / w);
-    dm_gill(cv, x + 6, y + 10, 8, h - 20, rgb, awake ? 255 : 140);
+    dm_pane(cv, x, y, w, h, 12, rgb, awake ? 105 : 45);
 }
 
 static int dm_signal_steps(int dbm) { return dm_limit((dbm + 92) / 9, 0, 5); }
@@ -208,22 +246,23 @@ static void dm_sidebar(const dm_view_t *v)
 
     /* the wordmark, exactly as on the banner */
     dm_stamp(cv, v->sx + 50, y + 44, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
-    dm_gills(cv, v->sx + 50 + DM_MARK_W + 22, y + 46, 3, 3, 7, 50, 9, 0, v->t.mark, v->t.mark);
 
-    for (int p = 0; p < DM_PAGE_N; p++) {
-        int ry = y + 170 + p * 84;
+    /* the chosen page: a solid fill in the mark colour, dark letters on it */
+    for (int p = 0; p <= DM_PAGE_N; p++) {
+        int home = p == DM_HOME;
+        int ry = home ? y + DM_WIN_H - 112 : y + 170 + p * 84;
         int here = p == v->u->page;
-        if (here) dm_cursor(cv, v->sx + 22, ry, DM_SIDE_W - 44, 68, v->t.mark, awake);
-        dm_text(cv, v->sx + 62, ry + 23, DM_M, DM_PAGE_NAME[p], here ? v->t.ink : v->t.soft);
+        uint32_t fill = home && v->c->analog ? DM_AMBER : v->t.mark;
+        if (home) dm_box(cv, v->sx + 40, ry - 24, DM_SIDE_W - 80, 1, v->t.soft, 90);
+        if (here) {
+            dm_pane(cv, v->sx + 20, ry, DM_SIDE_W - 40, 68, 14, fill, awake ? 255 : 185);
+            dm_text_flat(cv, v->sx + 50, ry + 23, DM_M, DM_PAGE_NAME[p], v->t.ground);
+        } else {
+            dm_text(cv, v->sx + 50, ry + 23, DM_M, DM_PAGE_NAME[p], v->t.soft);
+        }
         if (p == DM_RECORD && v->s->recording)
-            dm_disc(cv, v->sx + DM_SIDE_W - 60, ry + 34, 9, DM_RED);
+            dm_disc(cv, v->sx + DM_SIDE_W - 58, ry + 34, 9, DM_RED);
     }
-
-    int hy = y + DM_WIN_H - 112;
-    int here = v->u->page == DM_HOME;
-    uint32_t col = v->c->analog ? DM_AMBER : v->t.mark;
-    if (here) dm_cursor(cv, v->sx + 22, hy, DM_SIDE_W - 44, 68, col, awake);
-    dm_text(cv, v->sx + 62, hy + 23, DM_M, DM_PAGE_NAME[DM_HOME], here ? v->t.ink : v->t.soft);
 }
 
 /* The top line of a page: its name, and in plain words what the goggles do. */
@@ -551,13 +590,19 @@ static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, cons
 
     g_dm_shade = (100 - solid) * 3;                       /* glass needs a shadow under the letters */
     dm_pane(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, v.t.ground, 255 * solid / 100);
-    dm_box(cv, v.sx, DM_WIN_Y + 22, DM_SIDE_W, DM_WIN_H - 44, 0x000000, 70 * solid / 100);
+    /* sidebar darker, page a little lighter, and a line between them */
+    dm_pane_on(cv, v.sx, DM_WIN_Y, DM_SIDE_W, DM_WIN_H, 22, 0x000000, 60 + solid,
+               c->side ? 2 : 1);
+    dm_box(cv, v.px, DM_WIN_Y, v.pw, DM_WIN_H, v.t.ink, 10);
+    dm_box(cv, c->side ? v.sx - 2 : v.sx + DM_SIDE_W, DM_WIN_Y, 2, DM_WIN_H, v.t.mark, 120);
 
     dm_sidebar(&v);
     if (u->view == V_LIST) dm_list(&v);
     else if (u->view == V_GRID) dm_grid(&v);
     else if (u->view == V_CLIPS) dm_clips(&v);
     else dm_page(&v);
+
+    dm_ring(cv, DM_WIN_X, DM_WIN_Y, DM_WIN_W, DM_WIN_H, 22, 2, v.t.mark, 170);
 }
 
 #endif /* DM_PAINT_H */

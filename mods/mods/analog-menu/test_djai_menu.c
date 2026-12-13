@@ -286,7 +286,11 @@ static void test_paint(void)
     CHECK((cv[(long)540 * DM_SCREEN_W + 960] >> 24) == 255, "solid means solid");
     c.opacity = 20;
     dm_paint(cv, &c, &s, &u, &env);
-    CHECK((cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24) == 51, "20 % lets the picture through");
+    unsigned glass = cv[(long)(DM_WIN_Y + 12) * DM_SCREEN_W + 1000] >> 24;
+    CHECK(glass >= 51 && glass < 70, "20 % lets the picture through");
+    CHECK((cv[(long)(DM_WIN_Y + 400) * DM_SCREEN_W + DM_WIN_X] >> 24) >= 170 &&
+          (cv[(long)(DM_WIN_Y + 400) * DM_SCREEN_W + DM_WIN_X + DM_WIN_W - 1] >> 24) >= 170,
+          "the window has a border");
     CHECK(dm_text_w(DM_M, "") == 0 && dm_text_w(DM_M, "iii") < dm_text_w(DM_M, "WWW"), "letters have their own widths");
     free(cv);
 }
