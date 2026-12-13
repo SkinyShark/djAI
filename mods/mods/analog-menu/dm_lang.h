@@ -87,6 +87,8 @@ static const dm_tr_t DM_TR[] = {
     {{ "Receiver width", "Empfangsbreite", "Largeur de réception", "Larghezza ricezione", "Ancho de recepción" }},
     {{ "Fine tune", "Feinabstimmung", "Réglage fin", "Sintonia fine", "Ajuste fino" }},
     {{ "Scan covers", "Suche umfasst", "La recherche couvre", "La ricerca copre", "La búsqueda cubre" }},
+    {{ "Info line in clips", "Infozeile im Clip", "Ligne d'info dans les clips", "Riga info nei clip",
+       "Línea de info en los clips" }},
     {{ "Info line on top", "Infozeile oben", "Ligne d'info en haut", "Riga info in alto", "Línea de info arriba" }},
     {{ "Antenna display", "Antennen-Anzeige", "Affichage antenne", "Indicatore antenna", "Indicador de antena" }},
     {{ "Screen refresh", "Bildwiederholung", "Rafraîchissement", "Frequenza schermo", "Refresco de pantalla" }},
@@ -175,6 +177,9 @@ static const dm_tr_t DM_TR[] = {
        "Analógico, sin señal" }},
     {{ "Analog ready", "Analog bereit", "Analogique prêt", "Analogico pronto", "Analógico listo" }},
     {{ "%d GB free", "%d GB frei", "%d Go libres", "%d GB liberi", "%d GB libres" }},
+    {{ "%d h %02d min left", "noch %d h %02d min", "%d h %02d min restantes", "%d h %02d min rimasti",
+       "quedan %d h %02d min" }},
+    {{ "%d min left", "noch %d min", "%d min restantes", "%d min rimasti", "quedan %d min" }},
     {{ "No SD card", "Keine SD-Karte", "Pas de carte SD", "Nessuna scheda SD", "Sin tarjeta SD" }},
     {{ "Recording", "Aufnahme läuft", "Enregistrement", "Registrazione", "Grabando" }},
 

@@ -163,6 +163,14 @@ static void test_fast_paths(void)
     fx = key(DM_OK);
     CHECK((fx & FX_SCREEN) && u.cmd_n == 0, "from the DJI home it only asks the computer");
 
+    /* the info line stays out of clips unless switched on */
+    fresh();
+    CHECK(c.osd_rec == 0, "clips without the info line by default");
+    u.page = DM_RECORD; u.row[DM_RECORD] = 2;
+    fx = key(DM_OK);
+    CHECK(c.osd_rec == 1 && u.cmd_n == 1 && !strcmp(u.cmd[0], "set-osd-rec 1") && (fx & FX_SAVE),
+          "Info line in clips: on, told to the receiver, saved");
+
     /* sharing the picture: chosen at once, switched a moment later by the menu program */
     fresh();
     n = dm_page_items(DM_VIDEO, &c, &env, items);
@@ -320,7 +328,7 @@ static void test_grid_and_clips(void)
           "picking while live tunes and closes");
 
     fresh();
-    u.page = DM_RECORD; u.row[DM_RECORD] = 2;
+    u.page = DM_RECORD; u.row[DM_RECORD] = 3;                    /* My clips */
     fx = key(DM_OK);
     CHECK(u.view == V_CLIPS && (fx & FX_CLIPS), "my clips asks for the list");
     CHECK(key(DM_OK) == 0 && u.cmd_n == 0, "nothing to play in an empty list");
@@ -482,7 +490,7 @@ static void test_paint(void)
     CHECK((cv[5] & 0xFFFFFF) == 0xFFFFFF, "outside the window the wallpaper is plain");
     env.wall_px = NULL;
     free(white);
-    env.battery = 87; env.sd_gb = 114;
+    env.battery = 87; env.sd_gb = 114; env.sd_min = 1357;
     dm_paint(cv, &c, &s, &u, &env);
     int lit = 0;
     for (int y = DM_WIN_Y + 50; y < DM_WIN_Y + 100; y++)
@@ -563,7 +571,7 @@ static int shot(int argc, char **argv)
     for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++)
         wall[i] = (uint32_t)bg[i * 3] << 16 | (uint32_t)bg[i * 3 + 1] << 8 | bg[i * 3 + 2];
     env.wall_px = wall;
-    env.sd_gb = 114;
+    env.sd_gb = 114; env.sd_min = 1357;            /* 22 h 37 min of recording left */
     env.battery = 87;
     if (getenv("DM_GRID")) {                  /* all previews, the 9 newest clips, one still being made */
         static unsigned short th[240 * 135];

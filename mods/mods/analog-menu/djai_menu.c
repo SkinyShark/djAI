@@ -291,11 +291,54 @@ static void load_wall(void)
 }
 
 /* Free space on the SD card in GB, -1 without a card. */
-static int sd_free_gb(void)
+/* Bytes a second a recording takes: measured on the newest clips, else this guess
+ * (djAI clips measured 1.2 .. 1.55 MB/s; the guess errs on the short side). */
+#define REC_RATE_GUESS 1400000LL
+static volatile long long g_rec_rate;
+
+/* Free space on the card: in GB, and as minutes of recording. -1 = no card. */
+static void sd_space(int *gb, int *min)
 {
     struct statvfs v;
-    if (statvfs("/mnt/media_rw/sdcard0", &v) != 0 || v.f_blocks == 0) return -1;
-    return (int)((unsigned long long)v.f_bavail * v.f_frsize / 1000000000ULL);
+    *gb = *min = -1;
+    if (statvfs("/mnt/media_rw/sdcard0", &v) != 0 || v.f_blocks == 0) return;
+    unsigned long long free = (unsigned long long)v.f_bavail * v.f_frsize;
+    long long rate = g_rec_rate > 0 ? g_rec_rate : REC_RATE_GUESS;
+    *gb = (int)(free / 1000000000ULL);
+    *min = (int)(free / (unsigned long long)rate / 60ULL);
+}
+
+/* Length of a clip from its preview file (the receiver writes it), in ms; 0 = unknown. */
+static unsigned thm_ms(int clip)
+{
+    char path[96];
+    unsigned char h[16];
+    snprintf(path, sizeof path, "%s/%04d.thm", DIR_THUMBS, clip);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int ok = read(fd, h, 16) == 16 && !memcmp(h, "THM1", 4);
+    close(fd);
+    return ok ? (unsigned)h[12] | (unsigned)h[13] << 8 | (unsigned)h[14] << 16 | (unsigned)h[15] << 24 : 0;
+}
+
+/* The highest rate among the newest clips of 5 s or more (bright, busy pictures make
+ * bigger files, so the highest keeps the time left honest). */
+static void measure_rec_rate(const char *dir, const int *clip, int n)
+{
+    long long best = 0;
+    for (int i = 0; i < n && i < 6; i++) {
+        char path[128];
+        struct stat st;
+        unsigned ms = thm_ms(clip[i]);
+        snprintf(path, sizeof path, "%s/djAI_%04d.avi", dir, clip[i]);
+        if (ms < 5000 || stat(path, &st) != 0) continue;
+        long long r = (long long)st.st_size * 1000 / ms;
+        if (r > best) best = r;
+    }
+    if (best > 200000 && best != g_rec_rate) {
+        g_rec_rate = best;
+        say("recording takes %lld KB/s (from the newest clips)", best / 1000);
+    }
 }
 
 static int newest_first(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
@@ -329,6 +372,10 @@ static void find_clips(void)
             g_env.clip[g_env.clip_n++] = num;
         }
         closedir(dir);
+        if (g_env.clip_n > 0) {
+            qsort(g_env.clip, (size_t)g_env.clip_n, sizeof g_env.clip[0], newest_first);
+            measure_rec_rate(dirs[d], g_env.clip, g_env.clip_n);
+        }
     }
     qsort(g_env.clip, (size_t)g_env.clip_n, sizeof g_env.clip[0], newest_first);
     g_thumb_clip = -1;
@@ -758,7 +805,7 @@ static void on_open(void)
     g_env.waiting = 0;
     g_cfg.radio = g_st.radio;
     load_wall();
-    g_env.sd_gb = sd_free_gb();
+    sd_space(&g_env.sd_gb, &g_env.sd_min);
     g_env.battery = g_battery;
     g_env.dji_lang = dji_language();
     find_planes();
@@ -911,10 +958,13 @@ static void every_second(long now, int open_now)
     if (slurp(F_STATUS, buf, sizeof buf) <= 0) return;
     dm_status_read(buf, &s);
 
-    int sd = open_now ? sd_free_gb() : g_env.sd_gb;
+    int sd = g_env.sd_gb, sd_min = g_env.sd_min;
+    if (open_now) sd_space(&sd, &sd_min);
     pthread_mutex_lock(&g_lock);
     int bat = g_battery;
-    int redraw = memcmp(&s, &g_st, sizeof s) != 0 || sd != g_env.sd_gb || bat != g_env.battery;
+    int redraw = memcmp(&s, &g_st, sizeof s) != 0 || sd != g_env.sd_gb || sd_min != g_env.sd_min ||
+                 bat != g_env.battery;
+    g_env.sd_min = sd_min;
     if (open_now) {
         __typeof__(g_env.share) was = g_env.share;
         read_share(&g_env);

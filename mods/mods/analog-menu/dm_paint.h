@@ -371,12 +371,17 @@ static void dm_header(const dm_view_t *v, const char *title)
         dm_icon_battery(cv, x, y + 9, v->env->battery, low ? DM_AMBER : v->t.soft, low ? DM_AMBER : v->t.mark);
         x -= 44;
     }
-    uint32_t sd_ink = v->env->sd_gb >= 0 ? v->t.ink : DM_AMBER;
-    if (v->env->sd_gb >= 0) snprintf(t, sizeof t, dm_tr("%d GB free"), v->env->sd_gb);
-    else snprintf(t, sizeof t, "No SD card");
+    /* the card: how long you can still record (amber under 10 minutes) */
+    int sd_low = v->env->sd_gb < 0 || (v->env->sd_min >= 0 && v->env->sd_min < 10);
+    uint32_t sd_ink = sd_low ? DM_AMBER : v->t.ink;
+    if (v->env->sd_gb < 0) snprintf(t, sizeof t, "No SD card");
+    else if (v->env->sd_min >= 60)
+        snprintf(t, sizeof t, dm_tr("%d h %02d min left"), v->env->sd_min / 60, v->env->sd_min % 60);
+    else if (v->env->sd_min >= 0) snprintf(t, sizeof t, dm_tr("%d min left"), v->env->sd_min);
+    else snprintf(t, sizeof t, dm_tr("%d GB free"), v->env->sd_gb);
     dm_text_right(cv, x, y + 8, DM_S, t, sd_ink);
     x -= dm_text_w(DM_S, t) + 14 + 24;
-    dm_icon_sd(cv, x, y + 5, v->env->sd_gb >= 0 ? v->t.soft : DM_AMBER);
+    dm_icon_sd(cv, x, y + 5, sd_low ? DM_AMBER : v->t.soft);
     x -= 44;
 
     dm_text_right(cv, x, y + 8, DM_S, state, v->c->analog || ready ? v->t.ink : v->t.soft);

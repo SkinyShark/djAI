@@ -59,6 +59,7 @@ typedef struct {
     int standard;          /* 0 auto, 1 NTSC, 2 PAL */
     int fine;              /* -2 .. +2 */
     int infobar;           /* line of text at the top of the picture */
+    int osd_rec;           /* 1 = the info line and REC go into clips and the shared picture too */
     int ant_hud;           /* 0 off, 1 left, 2 right */
     int startup;           /* 0 = DJI O4, 1 = like last time */
     int lang;              /* 0 = like DJI, else 1 + DM_LANG_ */
@@ -97,6 +98,7 @@ static const dm_field_t DM_FIELDS[] = {
     DM_F("standard",        standard,   0, 2, 0),
     DM_F("finetune",        fine,      -2, 2, 0),
     DM_F("banner",          infobar,    0, 1, 1),
+    DM_F("osd_rec",         osd_rec,    0, 1, 0),
     DM_F("ant_hud",         ant_hud,    0, 2, 0),
     DM_F("startup",         startup,    0, 1, 0),
     DM_F("menu_lang",       lang,       0, DM_LANG_N, 0),
@@ -283,7 +285,7 @@ static const char *const DM_SHARE_WORD[DM_SHARE_N] = { "off", "cable", "hotspot"
 
 enum {
     I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID,
-    I_AUTOREC, I_CLIPS, I_CLIPVIEW,
+    I_AUTOREC, I_OSDREC, I_CLIPS, I_CLIPVIEW,
     I_SCREEN, I_SHARE, I_WATCH, I_HOTSPOT,
     I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW, I_FINE, I_SCANSET,
     I_INFOBAR, I_ANTHUD, I_OLED,
@@ -344,6 +346,7 @@ typedef struct {
     int stopping;                      /* Back was pressed, the scan is being stopped */
     const uint32_t *wall_px;           /* the home wallpaper, 1920 x 1080, or NULL */
     int sd_gb;                         /* free on the SD card, -1 = no card */
+    int sd_min;                        /* ... as minutes of recording, -1 = not known */
     int battery;                       /* goggles battery in %, -1 = not known */
     int dji_lang;                      /* the language set in DJI O4, as DM_LANG_ */
     struct {                           /* sharing as it really runs (share.state, cast.state) */
@@ -412,7 +415,7 @@ static const char *dm_page_name(int page, const dm_cfg_t *c)
 static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *out)
 {
     static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, -1 };
-    static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, I_CLIPVIEW, -1 };
+    static const int record[]  = { I_REC, I_AUTOREC, I_OSDREC, I_CLIPS, I_CLIPVIEW, -1 };
     static const int video[]   = { I_SCREEN, I_SHARE, I_WATCH, I_HOTSPOT, -1 };
     static const int picture[] = { I_VMODE, I_ASPECT, I_ANTENNA, I_GAIN, I_STANDARD, I_BW,
                                    I_FINE, I_SCANSET, I_INFOBAR, I_ANTHUD, I_OLED, -1 };
@@ -436,7 +439,7 @@ static int dm_kind(int item)
     switch (item) {
     case I_GO: case I_SCAN: case I_REC: case I_GRID: case I_SCREEN: case I_CLIPS: case I_REMOVE:
         return K_DO;
-    case I_AUTOREC: case I_INFOBAR: case I_BEEP_MENU: case I_BEEP_DJI: case I_WARN_DJI:
+    case I_AUTOREC: case I_OSDREC: case I_INFOBAR: case I_BEEP_MENU: case I_BEEP_DJI: case I_WARN_DJI:
         return K_SWITCH;
     case I_VOLUME: case I_OPACITY: return K_LEVEL;
     case I_ABOUT: case I_WATCH: case I_HOTSPOT: return K_NOTE;
@@ -466,6 +469,7 @@ static const char *dm_title(int item, const dm_cfg_t *c, const dm_status_t *s)
     case I_FINE:      return "Fine tune";
     case I_SCANSET:   return "Scan covers";
     case I_INFOBAR:   return "Info line on top";
+    case I_OSDREC:    return "Info line in clips";
     case I_ANTHUD:    return "Antenna display";
     case I_OLED:      return "Screen refresh";
     case I_BEEP_MENU: return "Menu beeps";
@@ -563,6 +567,7 @@ static int dm_current(int item, const dm_cfg_t *c, const dm_status_t *s, const d
     case I_FINE:      return c->fine + 2;
     case I_SCANSET:   return c->scan_all;
     case I_INFOBAR:   return c->infobar;
+    case I_OSDREC:    return c->osd_rec;
     case I_ANTHUD:    return c->ant_hud;
     case I_OLED:      return c->oled;
     case I_BEEP_MENU: return c->beep_menu;
@@ -792,6 +797,7 @@ static void dm_choose(int item, int at, dm_cfg_t *c, dm_status_t *s, const dm_en
     case I_FINE:      c->fine = at - 2; dm_send(u, "set-finetune %d", c->fine); break;
     case I_SCANSET:   c->scan_all = at; break;
     case I_INFOBAR:   c->infobar = at;  dm_send(u, "set-banner %d", at); break;
+    case I_OSDREC:    c->osd_rec = at;  dm_send(u, "set-osd-rec %d", at); break;
     case I_ANTHUD:    c->ant_hud = at;  dm_send(u, "set-ant-hud %d", at); break;
     case I_OLED:      c->oled = at;       u->fx |= FX_FILES; break;
     case I_BEEP_MENU: c->beep_menu = at;  u->fx |= FX_FILES; break;

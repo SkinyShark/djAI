@@ -1195,7 +1195,14 @@ static volatile u64     g_dvr_start_us = 0ULL;
 static volatile u32     g_dvr_frames = 0u;
 static int              g_dvr_thread_ok = 0;
 
-static void dvr_submit_frame(const u32 *src)
+/* The info line and the REC pill are drawn into the picture. Clips and the shared picture
+ * leave them out unless asked (analog.conf osd_rec=1, analog.cmd set-osd-rec 1): the picture
+ * under the top 16 rows is kept before the line is drawn and put back in the copy. */
+static volatile int g_osd_rec = 0;
+static u32 g_dvr_top[16u * CANVAS_W];
+static void dvr_clean_copy(u32 *dst, int side_hud);
+
+static void dvr_submit_frame(const u32 *src, int clean, int side_hud)
 {
     if (!g_dvr_thread_ok || !(__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ||
                               __atomic_load_n(&g_live_on, __ATOMIC_ACQUIRE))) return;
@@ -1204,6 +1211,7 @@ static void dvr_submit_frame(const u32 *src)
     if ((wr - rd) >= 2u) return; /* SD busy: never stall live FPV feed! */
     u32 *dst = g_dvr_ring[wr & 1u];
     for (u32 i = 0u; i < CANVAS_W * CANVAS_H; i++) dst[i] = src[i];
+    if (clean) dvr_clean_copy(dst, side_hud);
     __atomic_store_n(&g_dvr_wr, wr + 1u, __ATOMIC_RELEASE);
     sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
 }
@@ -1250,6 +1258,18 @@ static void px_text_clip(u32 *dst, u32 x, u32 y, const char *s, u32 col, u32 dy0
  * with zero video pixels obscured and row-clipped cleanly to [dy0..dy1) for SYNC4. */
 #define ANT_HUD_Y0 118u
 #define ANT_HUD_H  124u
+
+/* A clip without the info line, the REC pill and the antenna bands in the 4:3 side bars */
+static void dvr_clean_copy(u32 *dst, int side_hud)
+{
+    for (u32 i = 0u; i < 16u * CANVAS_W; i++) dst[i] = g_dvr_top[i];
+    if (!side_hud) return;
+    for (u32 y = ANT_HUD_Y0 - 2u; y < ANT_HUD_Y0 + ANT_HUD_H + 2u && y < CANVAS_H; y++) {
+        u32 *row = &dst[y * CANVAS_W];
+        for (u32 x = 0u; x < 80u; x++) row[x] = 0xff000000u;
+        for (u32 x = 560u; x < CANVAS_W; x++) row[x] = 0xff000000u;
+    }
+}
 #define ANT_HUD_W  68u
 
 static void draw_ant_hud_band(u32 *dst, int side, u32 ant_sel, u32 auto_ant_idx,
@@ -1468,6 +1488,11 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     }
 
     const int show_banner = __atomic_load_n(&g_show_banner, __ATOMIC_RELAXED) ? 1 : 0;
+    const int clean_dvr   = !__atomic_load_n(&g_osd_rec, __ATOMIC_RELAXED) &&
+                            (__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ||
+                             __atomic_load_n(&g_live_on, __ATOMIC_ACQUIRE));
+    if (is_first && clean_dvr)                    /* the picture, before anything is drawn on it */
+        for (u32 i = 0u; i < 16u * CANVAS_W; i++) g_dvr_top[i] = dst[i];
     const int ant_hud     = __atomic_load_n(&g_ant_hud, __ATOMIC_RELAXED);
     const int recording   = __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0;
     const int side_hud    = (!g_aspect_16_9 && (ant_hud == 1 || ant_hud == 2)) ? ant_hud : 0;
@@ -1548,7 +1573,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         px_text_buf(dst, 576, 5, rb, 0xffffd8d8);
     }
     if (is_last) {
-        dvr_submit_frame(dst);
+        dvr_submit_frame(dst, clean_dvr, side_hud);
     }
     /* SHM flags:
      *   bit 0: 4:3 pillarboxed
@@ -2458,6 +2483,8 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
         } else if (starts_with(line, "banner=")) {
             int v = parse_dec(line + 7);
             __atomic_store_n(&g_show_banner, v ? 1 : 0, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "osd_rec=")) {
+            __atomic_store_n(&g_osd_rec, parse_dec(line + 8) ? 1 : 0, __ATOMIC_RELAXED);
         } else if (starts_with(line, "ant_hud=")) {
             int v = parse_dec(line + 8);
             if (v < 0) v = 0;
@@ -4928,6 +4955,8 @@ int c_main(int argc, char **argv)
                             else if (starts_with(bv, "on") || starts_with(bv, "show")) on = 1;
                             else on = parse_dec(bv) ? 1 : 0;
                             __atomic_store_n(&g_show_banner, on, __ATOMIC_RELAXED);
+                        } else if (starts_with(line, "set-osd-rec ")) {
+                            __atomic_store_n(&g_osd_rec, parse_dec(line + 12) ? 1 : 0, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-ant-hud ")) {
                             const char *hv = line + 12;
                             int h = 1;
