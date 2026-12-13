@@ -2409,7 +2409,16 @@ static int ensure_analog_rf_ex(int *fdp, int keep_menu)
     return -1;
 }
 
-static int ensure_analog_rf(int *fdp) { return ensure_analog_rf_ex(fdp, 0); }
+/* With the djAI menu the switch happens behind the open menu: it stays open and says so. */
+static int djai_ui_here(void)
+{
+    s64 ui = sys_open(PATH_DJAI_UI, O_RDONLY, 0);
+    if (ui < 0) return 0;
+    sys_close((int)ui);
+    return 1;
+}
+
+static int ensure_analog_rf(int *fdp) { return ensure_analog_rf_ex(fdp, djai_ui_here()); }
 
 static void revert_to_stock_digital(int *fdp)
 {

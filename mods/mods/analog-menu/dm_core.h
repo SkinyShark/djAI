@@ -322,6 +322,9 @@ typedef struct {
     const uint32_t *wall_px;           /* the home wallpaper, 1920 x 1080, or NULL */
     int sd_gb;                         /* free on the SD card, -1 = no card */
     int battery;                       /* goggles battery in %, -1 = not known */
+    int video;                         /* the analog picture really runs */
+    int waiting;                       /* Start or Scan pressed, the picture is not there yet:
+                                        * the menu stays open meanwhile, no extra screen */
 } dm_env_t;
 
 /* The receiver's radio file: "STATE|PCT|LINE1|LINE2". Returns 1 if it says something. */

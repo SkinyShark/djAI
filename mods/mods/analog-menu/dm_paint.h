@@ -245,51 +245,77 @@ static void dm_veil(uint32_t *cv, int x, int y, int w, int h, uint32_t rgb, int 
     }
 }
 
-/* The shark eye beside the wordmark, drawn with 4 x 4 samples a pixel.
- * Style 0: a slanted almond in the accent colour with a round black eye and one glint.
- * Style 1: a black eye that fills the almond, a thin accent rim, a glint (the shark's look).
- * Style 2: an accent eye with a black upright slit in a dark almond, accent rim. */
-static int g_dm_eye = 1;
-static void dm_eye(uint32_t *cv, int x, int y, int w, int h, uint32_t mark, uint32_t ink)
+/* The shark eye beside the wordmark, after a real one: a pale grey lid ring, a dark
+ * groove, a grey iris with fine fibres, an upright dark pupil with a bright edge and
+ * a wet glint. g_dm_eye 1 draws the pupil edge in the accent colour.
+ * (cx, cy) is the centre, r the radius; drawn with 4 x 4 samples a pixel. */
+static int g_dm_eye = 0;
+
+static float dm_atan2(float y, float x)            /* good to a few tenths of a degree */
 {
-    const float a = w * 0.5f, b = h * 0.5f;
-    const float R = (a * a + b * b) / (2.0f * b), d = R - b;   /* the two arcs of the almond */
-    const float co = 0.9659f, si = -0.2588f;                   /* outer corner up by 15 degrees */
-    const float rim = h * 0.11f;                               /* the rim, styles 1 and 2 */
-    const float Ri = R - rim;
-    const float ix = a * 0.16f, ir = b * (g_dm_eye == 0 ? 0.80f : 0.98f);
-    const float gx = ix + ir * 0.36f, gy = -ir * 0.42f, gr = ir * (g_dm_eye == 1 ? 0.17f : 0.20f);
-    int pad = h / 2;
-    for (int py = -pad; py < h + pad; py++)
-        for (int px = -pad; px < w + pad; px++) {
+    float ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+    float mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax;
+    if (mx == 0.0f) return 0.0f;
+    float t = mn / mx, t2 = t * t;
+    float a = ((-0.0464964749f * t2 + 0.15931422f) * t2 - 0.327622764f) * t2 * t + t;
+    if (ay > ax) a = 1.57079637f - a;
+    if (x < 0) a = 3.14159274f - a;
+    return y < 0 ? -a : a;
+}
+
+static float dm_sin(float a)                       /* a smooth wave, any angle */
+{
+    const float tau = 6.28318531f;
+    a -= tau * (float)(int)(a / tau);
+    if (a < 0) a += tau;
+    if (a > 3.14159274f) a -= tau;                  /* now -pi .. pi */
+    float b = 1.27323954f * a - 0.405284735f * a * (a < 0 ? -a : a);
+    return 0.225f * (b * (b < 0 ? -b : b) - b) + b;
+}
+
+static uint32_t dm_scale(uint32_t c, float f)
+{
+    if (f < 0) f = 0;
+    unsigned r = (unsigned)(((c >> 16) & 255) * f), g = (unsigned)(((c >> 8) & 255) * f), b = (unsigned)((c & 255) * f);
+    return (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (b > 255 ? 255 : b);
+}
+
+static void dm_eye(uint32_t *cv, int cx, int cy, int r, uint32_t mark, uint32_t ink)
+{
+    const float R = (float)r;
+    const uint32_t edge = g_dm_eye ? mark : 0xD8E0E4u;
+    for (int py = -r - 1; py <= r + 1; py++)
+        for (int px = -r - 1; px <= r + 1; px++) {
             unsigned rs = 0, gs = 0, bs = 0, n = 0;
             for (int sy = 0; sy < 4; sy++)
                 for (int sx = 0; sx < 4; sx++) {
-                    float dx = px + (sx + 0.5f) / 4 - a, dy = py + (sy + 0.5f) / 4 - b;
-                    float u = dx * co + dy * si, v = -dx * si + dy * co;
-                    float up = u * u + (v - d) * (v - d), dn = u * u + (v + d) * (v + d);
-                    if (up > R * R || dn > R * R) continue;
-                    int inner = up <= Ri * Ri && dn <= Ri * Ri;
-                    float e = (u - ix) * (u - ix) + v * v;
-                    uint32_t col;
-                    if (g_dm_eye == 0) {
-                        col = mark;
-                        if ((u - gx) * (u - gx) + (v - gy) * (v - gy) <= gr * gr) col = ink;
-                        else if (e <= ir * ir) col = 0x000000;
-                    } else if (g_dm_eye == 1) {
-                        col = !inner ? mark : 0x000000;
-                        if (inner && (u - gx) * (u - gx) + (v - gy) * (v - gy) <= gr * gr) col = ink;
-                    } else {
-                        float sw = ir * 0.16f, sl = ir * 0.92f;          /* the slit */
-                        col = !inner ? mark : 0x000000;
-                        if (inner && e <= ir * ir * 0.72f) col = mark;
-                        if (inner && (u - ix) * (u - ix) / (sw * sw) + v * v / (sl * sl) <= 1.0f) col = 0x000000;
-                        if (inner && (u - gx) * (u - gx) + (v - gy) * (v - gy) <= gr * gr * 0.5f) col = ink;
+                    float x = px + (sx + 0.5f) / 4 - 0.5f, y = py + (sy + 0.5f) / 4 - 0.5f;
+                    float d2 = x * x + y * y;
+                    if (d2 > R * R) continue;
+                    float d = __builtin_sqrtf(d2) / R, ang = dm_atan2(y, x);
+                    float ex = x / (0.19f * R), ey = y / (0.52f * R);      /* the pupil */
+                    float rx = x / (0.27f * R), ry = y / (0.60f * R);      /* its bright edge */
+                    float gx = x - 0.24f * R, gy = y + 0.36f * R;          /* the glint */
+                    uint32_t c;
+                    if (gx * gx + gy * gy <= 0.0081f * R * R) c = ink;
+                    else if (d >= 0.78f) {                                  /* the pale lid ring */
+                        float top = 0.5f - 0.5f * y / R;                    /* 1 at the top, 0 below */
+                        float f = (0.62f + 0.38f * top) * (0.93f + 0.07f * dm_sin(ang * 38.0f));
+                        if (d > 0.93f) f *= 1.0f - (d - 0.93f) * 5.0f;      /* rounds off outside */
+                        c = dm_scale(0xC6D0D6u, f);
+                    } else if (d >= 0.70f) c = 0x14191Cu;                  /* the groove */
+                    else if (ex * ex + ey * ey <= 1.0f) c = 0x040506u;      /* the pupil */
+                    else if (rx * rx + ry * ry <= 1.0f) c = edge;
+                    else {                                                  /* the iris and its fibres */
+                        float t = (d - 0.30f) / 0.40f;
+                        float f = (1.05f - 0.40f * t) * (0.84f + 0.16f * dm_sin(ang * 52.0f + 2.5f * dm_sin(ang * 9.0f)));
+                        if (y < -0.30f * R) f *= 0.85f;                     /* shade of the upper lid */
+                        c = dm_scale(0x7E8A94u, f);
                     }
-                    rs += (col >> 16) & 255; gs += (col >> 8) & 255; bs += col & 255; n++;
+                    rs += (c >> 16) & 255; gs += (c >> 8) & 255; bs += c & 255; n++;
                 }
             if (!n) continue;
-            int X = x + px, Y = y + py;
+            int X = cx + px, Y = cy + py;
             if (X < 0 || Y < 0 || X >= DM_SCREEN_W || Y >= DM_SCREEN_H) continue;
             dm_dot(cv + (long)Y * DM_SCREEN_W + X, ((rs / n) << 16) | ((gs / n) << 8) | (bs / n), n * 255 / 16);
         }
@@ -324,7 +350,7 @@ static void dm_sidebar(const dm_view_t *v)
 
     /* the wordmark, exactly as on the banner, and the shark eye beside it */
     dm_stamp(cv, v->sx + 50, y + 44, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
-    dm_eye(cv, v->sx + 50 + DM_MARK_W + 26, y + 54, 84, 34, v->t.mark, v->t.ink);
+    dm_eye(cv, v->sx + 50 + DM_MARK_W + 54, y + 44 + 34, 32, v->t.mark, v->t.ink);
 
     /* what the DJI screen showed (it stays hidden while the menu is open) */
     int sy = y + DM_WIN_H - 136 - 96;
@@ -365,7 +391,10 @@ static void dm_header(const dm_view_t *v, const char *title)
     dm_text(cv, v->px + 56, y, DM_L, title, v->t.ink);
 
     int ready = !v->c->analog && v->c->radio;      /* switched quietly, picture still off */
-    const char *state = v->c->analog ? (v->s->link ? "Analog live" : "Analog, no signal")
+    int switching = v->env->radio.state == DM_RADIO_SETUP;
+    const char *state = switching ? "Getting analog ready"
+                      : v->env->waiting ? "Starting analog"
+                      : v->c->analog ? (v->s->link ? "Analog live" : "Analog, no signal")
                       : ready ? "Analog ready" : "DJI O4";
     dm_text_right(cv, right, y + 8, DM_S, state, v->c->analog || ready ? v->t.ink : v->t.soft);
     int x = right - dm_text_w(DM_S, state) - 20;
@@ -752,10 +781,11 @@ static void dm_scan_view(const dm_view_t *v)
     char t[64], big[4];
 
     dm_stamp(cv, x, y, DM_MARK, DM_MARK_W, DM_MARK_H, v->t.ink, 255);
-    dm_eye(cv, x + DM_MARK_W + 26, y + 10, 84, 34, v->t.mark, v->t.ink);
+    dm_eye(cv, x + DM_MARK_W + 54, y + 34, 32, v->t.mark, v->t.ink);
     dm_text(cv, x + DM_MARK_W + 150, y + 16, DM_L, "Scanning",
             dm_mix(v->t.soft, v->t.ink, 60 + v->env->pulse * 195 / 255));
-    snprintf(t, sizeof t, "%d of %d channels", sc->done, sc->total);
+    if (sc->total > 0) snprintf(t, sizeof t, "%d of %d channels", sc->done, sc->total);
+    else snprintf(t, sizeof t, "Starting");
     dm_text_right(cv, right, y + 26, DM_M, t, v->t.soft);
 
     int hy = y + 190;
@@ -796,7 +826,8 @@ static void dm_scan_view(const dm_view_t *v)
 /* The menu over the live picture (not a busy screen): only the window is covered. */
 static int dm_over_video(const dm_cfg_t *c, const dm_env_t *env)
 {
-    return c->analog && env->show != DM_SHOW_RADIO && env->show != DM_SHOW_SCAN;
+    (void)c;
+    return env->video && env->show != DM_SHOW_RADIO && env->show != DM_SHOW_SCAN;
 }
 
 static void dm_paint(uint32_t *cv, const dm_cfg_t *c, const dm_status_t *s, const dm_ui_t *u,

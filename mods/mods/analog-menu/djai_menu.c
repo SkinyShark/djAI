@@ -76,6 +76,7 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_thread;
 static volatile int g_running;
+static volatile int g_battery = -1;   /* goggles battery in %, -1 while unknown */
 
 static dm_cfg_t g_cfg;
 static dm_status_t g_st;
@@ -90,9 +91,10 @@ static int g_thumb_clip = -1;        /* clip number g_thumb belongs to */
 /* Two canvases: one is shown, the other is painted; swapped under the lock. */
 static uint32_t *g_show, *g_spare;
 static volatile int g_open;          /* the shown canvas holds the menu or a busy screen */
-static long g_wait_since;            /* you asked for analog and may have to wait for the radio */
+static long g_wait_since;            /* when the menu began to wait for the picture or scan */
 static int g_scan_seen;              /* the scan file has shown up since the scan was asked */
 static long g_scan_asked_at;
+static long g_menu_closed_at;         /* when the menu last closed */
 static volatile unsigned long g_rev = 1;
 static unsigned long g_painted_rev;
 static unsigned long g_mixed_rev;   /* painted picture last put over the DJI screen */
@@ -611,6 +613,7 @@ static void start_removal(void)
 
 static void act(int fx, int was_analog)
 {
+    int starts = 0;                     /* asks for the picture or a scan */
     for (int i = 0; i < g_ui.cmd_n; i++) {
         const char *c = g_ui.cmd[i];
         if (!strncmp(c, "search", 6)) {
@@ -621,7 +624,7 @@ static void act(int fx, int was_analog)
             g_scan_seen = 0;
             g_scan_asked_at = now_ms();
         }
-        if (!strncmp(c, "set-mode analog", 15) || !strncmp(c, "play ", 5)) g_wait_since = now_ms();
+        if (!strncmp(c, "set-mode analog", 15) || !strncmp(c, "search", 6)) starts = 1;
         command(c);
     }
     if (fx & FX_SAVE) save_settings();
@@ -631,7 +634,15 @@ static void act(int fx, int was_analog)
     else if (g_tick && g_ui.beep) g_tick(g_ui.beep - 1);
     if (fx & FX_CLIPS) find_clips();
     if (fx & FX_REMOVE) start_removal();
-    if (fx & FX_CLOSE) unlink(F_OPEN);
+    if ((fx & FX_CLOSE) && starts && !video_running()) {
+        /* Stay open until the picture (or the scan) is there: no DJI screen in between and,
+         * if the radio still has to switch, no extra screen either; the header says it. */
+        pthread_mutex_lock(&g_lock);
+        g_env.waiting = 1;
+        g_rev++;
+        pthread_mutex_unlock(&g_lock);
+        g_wait_since = now_ms();
+    } else if (fx & FX_CLOSE) unlink(F_OPEN);
 }
 
 static void on_open(void)
@@ -641,10 +652,12 @@ static void on_open(void)
     if (slurp(F_SETTINGS, buf, sizeof buf) > 0) dm_cfg_read(buf, &g_cfg);
     if (slurp(F_STATUS, buf, sizeof buf) > 0) dm_status_read(buf, &g_st);
     g_cfg.analog = video_running();
+    g_env.video = g_cfg.analog;
+    g_env.waiting = 0;
     g_cfg.radio = g_st.radio;
     load_wall();
     g_env.sd_gb = sd_free_gb();
-    g_env.battery = -1;                    /* the goggles do not tell us yet */
+    g_env.battery = g_battery;
     find_planes();
     find_walls();
     int to_clips = exists(F_TO_CLIPS);
@@ -658,6 +671,38 @@ static void on_open(void)
     say("open: %c%d analog=%d", DM_BAND_LETTER[g_cfg.band], g_cfg.chan + 1, g_cfg.analog);
 }
 
+/* The goggles' own battery. No file holds it: DJI's charger service reads the fuel gauge
+ * and the DJI screen writes the value to the system log every second, as
+ * "get battery dynamic info: voltage[8282mv], percent[100]". A small thread reads the
+ * latest of those lines now and then, so nobody ever waits for it. */
+static int battery_from_log(void)
+{
+    FILE *p = popen("logcat -d -t 3000 -s DUSS70:I 2>/dev/null | grep -a 'get battery dynamic info' | tail -1", "r");
+    if (!p) return -1;
+    char line[512];
+    int pct = -1;
+    while (fgets(line, sizeof line, p)) {
+        const char *at = strstr(line, "percent[");
+        if (at) {
+            int v = atoi(at + 8);
+            if (v >= 0 && v <= 100) pct = v;
+        }
+    }
+    pclose(p);
+    return pct;
+}
+
+static void *battery_worker(void *arg)
+{
+    (void)arg;
+    while (g_running) {
+        int pct = battery_from_log();
+        if (pct >= 0) g_battery = pct;
+        for (int i = 0; i < 20 && g_running; i++) sleep(1);
+    }
+    return NULL;
+}
+
 /* Once a second, open or closed. */
 static void every_second(long now, int open_now)
 {
@@ -668,8 +713,10 @@ static void every_second(long now, int open_now)
 
     int sd = open_now ? sd_free_gb() : g_env.sd_gb;
     pthread_mutex_lock(&g_lock);
-    int redraw = memcmp(&s, &g_st, sizeof s) != 0 || sd != g_env.sd_gb;
+    int bat = g_battery;
+    int redraw = memcmp(&s, &g_st, sizeof s) != 0 || sd != g_env.sd_gb || bat != g_env.battery;
     g_st = s;
+    g_env.battery = bat;
     g_cfg.radio = s.radio;
     g_env.sd_gb = sd;
     if (open_now && strcmp(g_wall_name, g_cfg.wall_home)) { load_wall(); redraw = 1; }
@@ -761,19 +808,26 @@ static void *worker(void *unused)
             if (read_busy() && shown != DM_SHOW_NONE) { pthread_mutex_lock(&g_lock); g_rev++; pthread_mutex_unlock(&g_lock); }
         }
 
-        /* what the window shows: the menu first, then a scan, then the radio at work */
+        /* The menu waits for the picture or scan it asked for, then gets out of the way. */
+        int video = video_running();
+        if (video != g_env.video || g_env.waiting) {
+            pthread_mutex_lock(&g_lock);
+            if (video != g_env.video) { g_env.video = video; g_rev++; }
+            if (g_env.waiting && (video || g_env.scan.on || !open_now || now - g_wait_since >= 60000)) {
+                if ((video || g_env.scan.on) && open_now) { unlink(F_OPEN); open_now = 0; }
+                g_env.waiting = 0;
+                g_rev++;
+            }
+            pthread_mutex_unlock(&g_lock);
+        }
+        if (shown == DM_SHOW_MENU && !open_now) g_menu_closed_at = now;
+
+        /* what the window shows: the menu first, then a scan */
         int show = DM_SHOW_NONE;
         if (open_now) show = DM_SHOW_MENU;
         else if (g_env.scan.on) show = DM_SHOW_SCAN;
-        else if (g_env.radio.state != DM_RADIO_IDLE && g_env.radio.state != DM_RADIO_BACK &&
-                 (g_env.scan_asked || (g_wait_since && now - g_wait_since < 60000)))
-            show = DM_SHOW_RADIO;                     /* only when you wait for it; else it stays hidden */
-        if (g_wait_since && (video_running() || now - g_wait_since >= 60000)) g_wait_since = 0;
-        else if (g_env.scan_asked && !g_scan_seen && now - g_scan_asked_at < 8000) {
-            show = DM_SHOW_RADIO;                     /* radio ready, the scan is about to start */
-            g_env.radio.state = DM_RADIO_READY;
-            g_env.radio.pct = 100;
-        }
+        else if (g_env.scan_asked && !g_scan_seen && now - g_menu_closed_at < 8000)
+            show = DM_SHOW_SCAN;                      /* the menu closed, the first channel comes */
         if (g_env.scan_asked && g_scan_seen && !g_env.scan.on) {
             g_env.scan_asked = 0;                     /* the scan is over (done or called off) */
             g_env.stopping = 0;
@@ -901,6 +955,8 @@ static int start(void)
 
     g_running = 1;
     if (pthread_create(&g_thread, NULL, worker, NULL) != 0) { g_running = 0; return 1; }
+    pthread_t bt;
+    if (pthread_create(&bt, NULL, battery_worker, NULL) == 0) pthread_detach(bt);
     return 0;
 }
 

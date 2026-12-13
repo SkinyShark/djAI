@@ -138,6 +138,16 @@ static void test_fast_paths(void)
     fx = key(DM_OK);
     CHECK(!strcmp(u.cmd[0], "record-toggle") && !(fx & FX_CLOSE) && u.note[0], "stopping stays in the menu");
 
+    /* while the radio still switches the header says so, and our screen stays whole */
+    {
+        static uint32_t wcv[DM_SCREEN_W * DM_SCREEN_H];
+        dm_cfg_t wc = c; dm_env_t we = env; dm_ui_t wu = u;
+        wc.analog = 1; we.video = 0; we.waiting = 1; we.radio.state = DM_RADIO_SETUP;
+        wu.view = V_PAGES; wu.page = DM_FLY;
+        dm_paint(wcv, &wc, &s, &wu, &we);
+        CHECK((wcv[0] >> 24) == 255, "waiting for the picture: still our whole screen, no DJI in between");
+    }
+
     /* recording without analog is refused with a sentence */
     fresh();
     u.row[DM_FLY] = 2;
@@ -354,12 +364,12 @@ static void test_paint(void)
             }
     CHECK(cv[0] >> 24 == 255 && cv[(long)DM_SCREEN_W * DM_SCREEN_H - 1] >> 24 == 255 &&
           cv[(long)(DM_WIN_Y - 1) * DM_SCREEN_W + 900] >> 24 == 255, "the whole screen is covered: DJI and video stay hidden");
-    c.analog = 1; c.side = 0; u.view = V_PAGES; u.page = DM_FLY;
+    c.analog = 1; env.video = 1; c.side = 0; u.view = V_PAGES; u.page = DM_FLY;
     dm_paint(cv, &c, &s, &u, &env);
     CHECK((cv[(long)(DM_WIN_Y + 820) * DM_SCREEN_W + 900] >> 24) == 255 && (cv[0] >> 24) == 0 &&
           (cv[(long)540 * DM_SCREEN_W + 40] >> 24) == 0,
           "over the live picture the window is solid and the picture stays visible around it");
-    c.analog = 0;
+    c.analog = 0; env.video = 0;
     uint32_t *white = malloc((size_t)DM_SCREEN_W * DM_SCREEN_H * 4);
     for (long i = 0; i < (long)DM_SCREEN_W * DM_SCREEN_H; i++) white[i] = 0xFFFFFF;
     env.wall_px = white;
@@ -376,8 +386,8 @@ static void test_paint(void)
     int eye = 0;
     for (int y = DM_WIN_Y + 40; y < DM_WIN_Y + 140; y++)
         for (int x = DM_WIN_X + 50 + DM_MARK_W; x < DM_WIN_X + 330; x++)
-            eye |= (cv[(long)y * DM_SCREEN_W + x] & 0xFFFFFF) == DM_ACCENT[0];
-    CHECK(eye, "the shark eye sits beside the wordmark in the accent colour");
+            eye |= (cv[(long)y * DM_SCREEN_W + x] & 0xFFFFFF) == 0x040506u;
+    CHECK(eye, "the shark eye with its dark pupil sits beside the wordmark");
     int teal = 0;
     for (int i = 0; i < DM_ACCENT_N; i++) {
         unsigned r = DM_ACCENT[i] >> 16 & 255, g = DM_ACCENT[i] >> 8 & 255, b = DM_ACCENT[i] & 255;
@@ -407,6 +417,7 @@ static int shot(int argc, char **argv)
     int page = atoi(argv[3]), state = atoi(argv[7]);
     c.band = 4; c.chan = 2;
     c.analog = state > 0;
+    env.video = c.analog;
     c.opacity = atoi(argv[8]);
     c.tint = argc > 10 ? atoi(argv[10]) : 0;
     c.side = argc > 11 ? atoi(argv[11]) : 0;
@@ -453,6 +464,7 @@ static int shot(int argc, char **argv)
     env.sd_gb = 114;
     env.battery = 87;
     if (getenv("DM_EYE")) g_dm_eye = atoi(getenv("DM_EYE"));
+    if (getenv("DM_WAIT")) { env.waiting = 1; env.video = 0; env.radio.state = DM_RADIO_SETUP; }
     if (getenv("DM_SHOW")) {                  /* 2 = radio screen, 3 = scan screen */
         env.show = atoi(getenv("DM_SHOW"));
         env.scan_asked = 1; env.radio.state = DM_RADIO_SETUP; env.radio.pct = 60;
