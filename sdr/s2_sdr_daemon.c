@@ -852,6 +852,20 @@ static int g_invert_fm    = 0;        /* 0 = standard FPV FM polarity, 1 = inver
 static int g_std_override = 0;        /* 0 = AUTO, 1 = NTSC, 2 = PAL */
 static volatile int g_video_mode = 0; /* 0 = QUALITY (Color ~31FPS), 1 = FAST B/W (7.68M ~40FPS), 2 = RAW CLR */
 static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
+/* The DJI radio service (dji_sdrs_agent, started again by the analog setup for the RF front
+ * end) resets the radio chip about 50 s after the analog picture is gone, i.e. with no
+ * transmitter: "SDRS Heartbeat hold P1/S1 reset pin", then the stock images are put back
+ * and analog stays dead. In analog mode we switch the radio back by ourselves, at growing
+ * intervals while nothing is received, so a quad switched on later gets its picture back. */
+static u32 g_radio_tries   = 0u;      /* switch-backs in a row that did not last */
+static u64 g_radio_lost_us = 0u;      /* when the radio was found reset; 0 = not lost */
+static u64 g_radio_back_us = 0u;      /* when it was last switched back */
+static const u32 RADIO_RETRY_S[] = { 10u, 30u, 60u, 120u, 300u };   /* 10 s: let the stock images land first */
+static u32 radio_retry_s(void)
+{
+    u32 n = sizeof(RADIO_RETRY_S) / sizeof(RADIO_RETRY_S[0]);
+    return RADIO_RETRY_S[g_radio_tries < n ? g_radio_tries : n - 1u];
+}
 static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
 static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
 static u32 g_psd_peak[256];       /* peak-hold PSD */
@@ -1777,6 +1791,8 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "tuned_band="); p = buf_u64(p, g_pub_band);         p = buf_str(p, "\n");
     p = buf_str(p, "tuned_ch=");   p = buf_u64(p, g_pub_ch);           p = buf_str(p, "\n");
     p = buf_str(p, "scan_seq=");   p = buf_u64(p, g_scans_done);         p = buf_str(p, "\n");
+    p = buf_str(p, "radio_lost="); p = buf_u64(p, g_radio_lost_us ? 1u : 0u); p = buf_str(p, "\n");
+    p = buf_str(p, "radio_tries="); p = buf_u64(p, g_radio_tries);       p = buf_str(p, "\n");
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
 
@@ -2225,6 +2241,30 @@ static void render_scan_progress(u32 done, u32 total, u32 cur_b, u32 cur_c, u32 
     shm_commit_draw_buf(slot, 2u, cur_mhz, best_db, 0u, 0u, ++g_scan_seq);
 }
 
+/* The radio was reset (no transmitter, see g_radio_tries): say so instead of a frozen picture.
+ * wait_s = seconds until the radio is switched back; 0 = switching now. */
+static void render_radio_lost(u32 freq_mhz, u32 wait_s)
+{
+    u32 slot = 0u;
+    u32 *dst = shm_acquire_draw_buf(&slot);
+    px_fill_buf(dst, 0, 0, CANVAS_W, CANVAS_H, 0xff08121c);
+    px_fill_buf(dst, 100, 120, 440, 120, 0xff102436);
+    px_fill_buf(dst, 100, 120, 440, 2, 0xffe0a030);
+    px_fill_buf(dst, 100, 238, 440, 2, 0xffe0a030);
+    px_fill_buf(dst, 100, 120, 2, 120, 0xffe0a030);
+    px_fill_buf(dst, 538, 120, 2, 120, 0xffe0a030);
+    char l1[64], *p = l1;
+    p = buf_str(p, "NO TRANSMITTER ON "); p = buf_u64(p, freq_mhz); p = buf_str(p, " MHZ");
+    px_text_buf(dst, 124, 140, l1, 0xffe8f7ff);
+    px_text_buf(dst, 124, 164, "THE RADIO WAS RESET BY THE GOGGLES.", 0xff9ec0d8);
+    char l2[64], *q = l2;
+    if (wait_s) { q = buf_str(q, "SWITCHING IT BACK TO ANALOG IN "); q = buf_u64(q, wait_s); q = buf_str(q, " S"); }
+    else q = buf_str(q, "SWITCHING IT BACK TO ANALOG NOW...");
+    px_text_buf(dst, 124, 184, l2, 0xff7de3ff);
+    px_text_buf(dst, 124, 212, "SWITCH YOUR QUAD ON, OR HOLD UP FOR THE MENU", 0xffb6ff3b);
+    shm_commit_draw_buf(slot, 2u, freq_mhz, -110, 0u, 0u, ++g_scan_seq);
+}
+
 /* ---- Live hardware 5.8 GHz channel scan (common=A,B,E,F,R,H | all=all 11 bands) ---- */
 /* The djAI menu asked to call the scan off? to_dji: the scan was started over the DJI
  * home, so no picture afterwards (the radio stays analog, the menu comes back). */
@@ -2444,6 +2484,20 @@ static int djai_ui_here(void)
 }
 
 static int ensure_analog_rf(int *fdp) { return ensure_analog_rf_ex(fdp, djai_ui_here()); }
+
+/* Bandwidth and channel onto a radio that was just switched to analog; the nf tuned, 0 = none. */
+static u32 analog_tune_fresh(int fd, u32 freq_mhz, struct odji_rsp *rsp)
+{
+    u32 rb = 0u, tres[2] = {0};
+    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, rsp, &rb, 4u, 3000);
+    u32 nf = g_nf_override ? g_nf_override : mhz_to_nf(freq_mhz);
+    if (nf && !g_nf_override && g_finetune_nf != 0) {
+        u32 fnf = (u32)((s32)nf + g_finetune_nf);
+        if (fnf >= 0x08ecu && fnf <= 0x0adfu) nf = fnf;
+    }
+    if (nf) s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, rsp, tres, sizeof(tres), 3000);
+    return nf;
+}
 
 static void revert_to_stock_digital(int *fdp)
 {
@@ -4753,6 +4807,10 @@ int c_main(int argc, char **argv)
                             }
 
                             int was_analog = (cur_mode == 1);
+                            /* the radio was reset under us (or never switched): tune it even on the same channel */
+                            if (fd < 0 || !g_rf_hooked) last_tuned_nf = 0u;
+                            g_radio_lost_us = 0u;
+                            g_radio_tries = 0u;
                             if (ensure_analog_rf(&fd) == 0) {
                                 u32 rb = 0, tres[2] = {0};
                                 s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
@@ -5184,6 +5242,10 @@ int c_main(int argc, char **argv)
          * directly into our 1 MiB lock-free circular ring (g_bb_ring) with ZERO blocking FIFO!
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
         if (cur_mode == 1 && fd >= 0) {
+            if (g_radio_tries && now_us() - g_radio_back_us > 90000000ULL) {
+                out_str("[radio] analog has lasted 90 s since the switch-back: picture is back\n");
+                g_radio_tries = 0u;
+            }
             int is_probe = 0;
             u32 asel;
             if (cur_ant >= 1u && cur_ant <= 4u) {
@@ -5456,6 +5518,52 @@ int c_main(int argc, char **argv)
             static u32 idle_ticks;
             if ((++idle_ticks % 20u) == 0u) {
                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+            }
+            /* Analog wanted, but the radio is gone (reset by the DJI radio service, see
+             * g_radio_tries): switch it back to analog and tune it again, at growing intervals. */
+            if (cur_mode == 1 && fd < 0) {
+                u64 tnow = now_us();
+                if (!g_radio_lost_us) {
+                    g_radio_lost_us = tnow;
+                    char m[128], *mp = m;
+                    mp = buf_str(mp, "[radio] analog radio lost (reset by the DJI radio service: no transmitter?), switching back in ");
+                    mp = buf_u64(mp, radio_retry_s()); mp = buf_str(mp, " s\n");
+                    out_str(m);
+                    write_analog_status(0, -110, frames, (u32)((tnow - t_start) / 1000000ULL));
+                    render_radio_lost(cur_freq, radio_retry_s());
+                } else if (tnow - g_radio_lost_us < (u64)radio_retry_s() * 1000000ULL) {
+                    static u32 s_lost_shown;              /* the countdown, once a second */
+                    u32 left = radio_retry_s() - (u32)((tnow - g_radio_lost_us) / 1000000ULL);
+                    if (left != s_lost_shown) { s_lost_shown = left; render_radio_lost(cur_freq, left); }
+                } else {
+                    render_radio_lost(cur_freq, 0u);
+                    char m[96], *mp = m;
+                    mp = buf_str(mp, "[radio] switching the radio back to analog, try ");
+                    mp = buf_u64(mp, g_radio_tries + 1u); mp = buf_str(mp, "\n");
+                    out_str(m);
+                    g_radio_tries++;
+                    if (ensure_analog_rf_ex(&fd, 1) == 0) {
+                        u32 nf = analog_tune_fresh(fd, cur_freq, &rsp);
+                        last_tuned_nf = nf;
+                        pipe_pending_reset = 1;
+                        g_ant_probe_idx = 0u;
+                        g_ant_probe_rem = (cur_ant == 0u) ? 4u : 0u;
+                        mset(g_psd_peak, 0, sizeof(g_psd_peak));
+                        g_radio_back_us = now_us();
+                        g_radio_lost_us = 0u;
+                        out_str("[radio] analog radio back, tuned again\n");
+                    } else {
+                        g_radio_lost_us = now_us();      /* the next try after the next interval */
+                        char e[96], *ep = e;
+                        ep = buf_str(ep, "[radio] switch-back failed, next try in ");
+                        ep = buf_u64(ep, radio_retry_s()); ep = buf_str(ep, " s\n");
+                        out_str(e);
+                    }
+                    write_analog_status(0, cur_dbm, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                }
+            } else if (cur_mode != 1 && g_radio_lost_us) {
+                g_radio_lost_us = 0u;                     /* digital or standby: nothing to bring back */
+                g_radio_tries = 0u;
             }
             /* Radio switched to analog but no picture (standby, or ready while the djAI menu
              * is open): every 4 s fetch one short field of picture data. A plain ping is not
