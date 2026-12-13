@@ -97,7 +97,10 @@ static void test_fast_paths(void)
     fresh();
     c.analog = 1;
     dm_open(&u, &c, &env, 0);
-    CHECK(u.row[DM_FLY] == 2, "while live the menu opens on Record now");
+    CHECK(u.row[DM_FLY] == 1, "while live the menu opens on Record now");
+    int items[16];
+    int n = dm_page_items(DM_FLY, &c, &env, items);
+    CHECK(n == 5 && items[0] == I_SCAN && items[1] == I_REC, "no way back to DJI on the Fly page while live");
     fx = key(DM_OK);
     CHECK(!strcmp(u.cmd[0], "record-toggle") && (fx & FX_HAND_REC) && (fx & FX_CLOSE),
           "one press records and gets out of the way");
@@ -118,17 +121,20 @@ static void test_moving(void)
     key(DM_BACK);
     CHECK(!u.inside, "Back leaves the page for the sidebar");
     key(DM_UP);
-    CHECK(u.page == DM_FLY, "the sidebar stops at the top");
-    for (int i = 0; i < 9; i++) key(DM_DOWN);
-    CHECK(u.page == DM_HOME, "the sidebar ends on DJI O4 home");
+    CHECK(u.page == DM_HOME, "Up from Fly is the way back to DJI O4");
+    key(DM_DOWN);
+    CHECK(u.page == DM_FLY, "and Down from there is Fly again");
+    key(DM_UP);
+    c.analog = 1;
+    CHECK(!strcmp(dm_page_name(DM_HOME, &c), "Back to DJI O4"), "the sidebar says Back to DJI O4 while live");
+    c.analog = 0;
     CHECK(key(DM_RIGHT) == 0 && !u.inside, "home has no page to enter");
     c.analog = 1;
     int fx = key(DM_OK);
     CHECK(!c.analog && (fx & FX_CLOSE) && (fx & FX_SAVE) && !strcmp(u.cmd[0], "set-mode digital"),
           "home leaves analog and closes");
     fresh();
-    key(DM_BACK);
-    for (int i = 0; i < 9; i++) key(DM_DOWN);
+    key(DM_BACK); key(DM_UP);
     fx = key(DM_OK);
     CHECK((fx & FX_CLOSE) && u.cmd_n == 0, "home just closes when analog is off");
     fresh();
@@ -138,14 +144,14 @@ static void test_moving(void)
     /* Left / Right change a value in place */
     fresh();
     c.analog = 1;
-    u.row[DM_FLY] = 4;                       /* Channel */
+    u.row[DM_FLY] = 3;                       /* Channel (live: no Start analog line) */
     key(DM_RIGHT);
     CHECK(c.chan == 1 && !strcmp(u.cmd[0], "set-mode analog band R ch 2 freq 5695"), "Right: next channel, tuned at once");
     key(DM_LEFT); key(DM_LEFT);
     CHECK(c.chan == 0 && u.cmd_n == 0, "the value stops at its end, nothing is sent twice");
 
     /* OK opens the list */
-    u.row[DM_FLY] = 3;                       /* Band */
+    u.row[DM_FLY] = 2;                       /* Band */
     key(DM_OK);
     CHECK(u.view == V_LIST && u.item == I_BAND && u.pick == 4, "OK shows all options, cursor on the one set");
     key(DM_UP);
@@ -159,9 +165,9 @@ static void test_pages(void)
 {
     int items[16];
     fresh();
-    CHECK(dm_page_items(DM_PICTURE, &env, items) == 10, "no screen refresh line without that screen");
+    CHECK(dm_page_items(DM_PICTURE, &c, &env, items) == 10, "no screen refresh line without that screen");
     env.has_oled = 1;
-    CHECK(dm_page_items(DM_PICTURE, &env, items) == 11, "screen refresh line on the Goggles 3");
+    CHECK(dm_page_items(DM_PICTURE, &c, &env, items) == 11, "screen refresh line on the Goggles 3");
 
     u.page = DM_PICTURE; u.inside = 1; u.row[DM_PICTURE] = 2;       /* Antenna */
     key(DM_RIGHT);
@@ -212,6 +218,7 @@ static void test_grid_and_clips(void)
     CHECK(c.band == 3 && c.chan == 2 && (fx & FX_SAVE) && u.cmd_n == 0 && u.note[0],
           "picking while analog is off only saves the channel");
     c.analog = 1;
+    u.row[DM_FLY] = 4;                       /* All channels while live */
     key(DM_OK); key(DM_DOWN);
     fx = key(DM_OK);
     CHECK(c.band == 4 && (fx & FX_CLOSE) && !strcmp(u.cmd[0], "set-mode analog band R ch 3 freq 5732"),
@@ -322,7 +329,7 @@ static int shot(int argc, char **argv)
     if (page < DM_PAGE_N) u.row[page] = atoi(argv[4]);
     if (u.view == V_LIST) {
         int items[16];
-        dm_page_items(page, &env, items);
+        dm_page_items(page, &c, &env, items);
         u.item = items[u.row[page]];
         u.pick = dm_current(u.item, &c, &s, &env);
     }

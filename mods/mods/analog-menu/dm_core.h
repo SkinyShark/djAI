@@ -249,8 +249,8 @@ enum {
     DM_PAGE_N,
     DM_HOME = DM_PAGE_N        /* the last line of the sidebar */
 };
-static const char *const DM_PAGE_NAME[DM_PAGE_N + 1] = {
-    "Fly", "Record", "Picture", "Sound", "Look", "System", "DJI O4 home"
+static const char *const DM_PAGE_NAME[DM_PAGE_N] = {
+    "Fly", "Record", "Picture", "Sound", "Look", "System"
 };
 
 enum {
@@ -279,7 +279,16 @@ typedef struct {
     unsigned thumb_ms;                 /* its length */
 } dm_env_t;
 
-static int dm_page_items(int page, const dm_env_t *env, int *out)
+/* The name of a sidebar line. The last one leaves analog, so it says so while analog runs. */
+static const char *dm_page_name(int page, const dm_cfg_t *c)
+{
+    if (page == DM_HOME) return c->analog ? "Back to DJI O4" : "DJI O4 home";
+    return DM_PAGE_NAME[page];
+}
+
+/* The lines of a page. Leaving analog is only in the sidebar, so "Start analog"
+ * shows only while analog is off. */
+static int dm_page_items(int page, const dm_cfg_t *c, const dm_env_t *env, int *out)
 {
     static const int fly[]     = { I_GO, I_SCAN, I_REC, I_BAND, I_CHAN, I_GRID, -1 };
     static const int record[]  = { I_REC, I_AUTOREC, I_CLIPS, -1 };
@@ -293,6 +302,7 @@ static int dm_page_items(int page, const dm_env_t *env, int *out)
     if (page < 0 || page >= DM_PAGE_N) return 0;
     for (const int *p = all[page]; *p >= 0; p++) {
         if (*p == I_OLED && !env->has_oled) continue;
+        if (*p == I_GO && c->analog) continue;
         out[n++] = *p;
     }
     return n;
@@ -571,7 +581,7 @@ static void dm_open(dm_ui_t *u, const dm_cfg_t *c, const dm_env_t *env, int show
     memset(u, 0, sizeof *u);
     u->page = DM_FLY;
     u->inside = 1;
-    u->row[DM_FLY] = c->analog ? 2 : 0;          /* Record now / Start analog */
+    u->row[DM_FLY] = c->analog ? 1 : 0;          /* Record now / Start analog */
     if (show_clips && env->clip_n > 0) {
         u->page = DM_RECORD;
         u->row[DM_RECORD] = 2;
@@ -726,15 +736,16 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
     }
 
     if (!u->inside) {                          /* in the sidebar */
-        if (key == DM_UP)        u->page = dm_limit(u->page - 1, 0, DM_HOME);
-        else if (key == DM_DOWN) u->page = dm_limit(u->page + 1, 0, DM_HOME);
+        /* the list wraps round: Up from Fly is the way back to DJI O4 */
+        if (key == DM_UP)        u->page = (u->page + DM_HOME) % (DM_HOME + 1);
+        else if (key == DM_DOWN) u->page = (u->page + 1) % (DM_HOME + 1);
         else if (key == DM_BACK) u->fx |= FX_CLOSE;
         else if (u->page == DM_HOME) { if (key == DM_OK) dm_go_home(c, u); }
         else u->inside = 1;                    /* OK, LEFT or RIGHT: into the page */
         return u->fx;
     }
 
-    int n = dm_page_items(u->page, env, items);
+    int n = dm_page_items(u->page, c, env, items);
     int *row = &u->row[u->page];
     *row = dm_limit(*row, 0, n - 1);
     int item = items[*row];

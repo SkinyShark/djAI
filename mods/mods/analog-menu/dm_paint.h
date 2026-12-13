@@ -256,9 +256,10 @@ static void dm_sidebar(const dm_view_t *v)
         if (home) dm_box(cv, v->sx + 40, ry - 24, DM_SIDE_W - 80, 1, v->t.soft, 90);
         if (here) {
             dm_pane(cv, v->sx + 20, ry, DM_SIDE_W - 40, 68, 14, fill, awake ? 255 : 185);
-            dm_text_flat(cv, v->sx + 50, ry + 23, DM_M, DM_PAGE_NAME[p], v->t.ground);
+            dm_text_flat(cv, v->sx + 50, ry + 23, DM_M, dm_page_name(p, v->c), v->t.ground);
         } else {
-            dm_text(cv, v->sx + 50, ry + 23, DM_M, DM_PAGE_NAME[p], v->t.soft);
+            dm_text(cv, v->sx + 50, ry + 23, DM_M, dm_page_name(p, v->c),
+                    home && v->c->analog ? DM_AMBER : v->t.soft);
         }
         if (p == DM_RECORD && v->s->recording)
             dm_disc(cv, v->sx + DM_SIDE_W - 58, ry + 34, 9, DM_RED);
@@ -419,7 +420,7 @@ static void dm_page(const dm_view_t *v)
 {
     int items[16];
     int page = v->u->page;
-    dm_header(v, DM_PAGE_NAME[page]);
+    dm_header(v, dm_page_name(page, v->c));
 
     if (page == DM_HOME) {
         int y = DM_WIN_Y + 190;
@@ -430,11 +431,12 @@ static void dm_page(const dm_view_t *v)
             dm_text(v->cv, v->px + 62, y, DM_M, "Closes this menu.", v->t.ink);
             dm_text(v->cv, v->px + 62, y + 54, DM_M, "You are on the DJI home screen already.", v->t.soft);
         }
-        dm_footer(v, "OK  go home      Up / Down  pages      Back  close");
+        dm_footer(v, v->c->analog ? "OK  back to DJI O4      Up / Down  pages      Back  close"
+                                  : "OK  close      Up / Down  pages      Back  close");
         return;
     }
 
-    int n = dm_page_items(page, v->env, items);
+    int n = dm_page_items(page, v->c, v->env, items);
     int at = dm_limit(v->u->row[page], 0, n - 1);
     int y = DM_WIN_Y + 150;
     int room = 9;

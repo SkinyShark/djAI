@@ -3,7 +3,8 @@
 The menu inside the goggles, written from scratch for djAI 2.0. Hold the
 stick **up** to open it, press **Back** to close it.
 
-One large glass window. On the left the pages, on the right the page itself.
+One large glass window. On the left the pages and, at the bottom, the way
+back to DJI O4; on the right the page itself.
 How see-through the window is can be set (20 % to solid).
 
 ## Look
@@ -25,7 +26,7 @@ wordmark is the same lettering as on the project banner.
 | analog on the last channel | Up (open), OK |
 | scan and lock | Up, Down, OK |
 | record while flying analog | Up, OK |
-| back to the DJI O4 home screen | Up, Back, Down to "DJI O4 home", OK |
+| back to DJI O4 (leave analog) | Up, Back, Up, OK |
 
 While analog is live the cursor starts on "Record now". The last channel is
 shown big at the top of the Fly page. A finished scan becomes the last channel
@@ -33,8 +34,11 @@ by itself.
 
 ## Pages
 
-- **Fly:** start analog / back to DJI O4, scan and lock, record now, band,
+- **Fly:** start analog (while it is off), scan and lock, record now, band,
   channel, all 88 channels at once.
+- **Back to DJI O4** (last line of the sidebar, Up from Fly gets there):
+  leaves analog and shows the DJI home screen. While analog is off it reads
+  "DJI O4 home" and just closes the menu.
 - **Record:** record now, record by itself (starts after 3 s of signal, stops
   after 8 s without; a clip started or stopped by hand is left alone), my clips
   with a preview picture, play and delete.
@@ -50,7 +54,7 @@ by itself.
 
 | | Sidebar | Page | List of options |
 |---|---|---|---|
-| Up / Down | page | line | option |
+| Up / Down | page (wraps round) | line | option |
 | OK | into the page | do / switch / show all options | take it |
 | Left / Right | into the page | change the value in place | – |
 | Back | close | to the sidebar | leave as it is |
