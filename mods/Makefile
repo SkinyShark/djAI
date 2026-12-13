@@ -48,7 +48,9 @@ $(LOADER): loader/loader.c api.h | $(BUILD)
 $(BUILD)/mod_menu_inject.so: mods/menu-inject/menu_inject.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -DODJI_LOADER -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c mods/analog-menu/log_cleaner.h api.h | $(BUILD)
+# the djAI menu: one C file and its headers (mods/analog-menu/build.sh builds the same)
+MENU_H := $(wildcard mods/analog-menu/dm_*.h)
+$(BUILD)/mod_analog_menu.so: mods/analog-menu/djai_menu.c $(MENU_H) api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c api.h | $(BUILD)
@@ -76,7 +78,7 @@ $(BUILD)/mod_cal_hide.so: mods/cal-hide/cal_hide.c api.h | $(BUILD)
 check-host:
 	$(HOSTCC) -fsyntax-only -I. loader/loader.c \
 	    mods/menu-inject/menu_inject.c \
-	    mods/analog-menu/analog_menu.c \
+	    mods/analog-menu/djai_menu.c \
 	    mods/sdr-view/sdr_view.c \
 	    mods/input-guard/input_guard.c \
 	    mods/display-hook/display_hook.c \
@@ -94,16 +96,9 @@ test-menu:
 	sh mods/menu-inject/test_host.sh
 	python3 host/menu_actions.py --self-test
 
+# the djAI menu has no themes any more (one look over our wallpapers): its host test only
 test-analog:
 	sh mods/analog-menu/test_host.sh
-	for t in mods/analog-menu/themes/*/theme.json; do \
-	    python3 host/analog_theme.py --check $$t; \
-	done
-	rm -rf /tmp/odji-theme-smoke
-	python3 host/analog_theme.py --new "Smoke" --base dji-dark \
-	    --out /tmp/odji-theme-smoke
-	python3 host/analog_theme.py --check /tmp/odji-theme-smoke/smoke/theme.json
-	rm -rf /tmp/odji-theme-smoke
 
 test-sdr-view:
 	sh mods/sdr-view/test_host.sh

@@ -163,8 +163,9 @@ EOF
 }
 
 join_on() {
-    ssid=$(sed -n 's/^ssid=//p' "$W/join.conf" 2>/dev/null | head -1)
-    psk=$(sed -n 's/^psk=//p' "$W/join.conf" 2>/dev/null | head -1)
+    # tr: a file written from Windows may carry \r line ends
+    ssid=$(tr -d '\r' < "$W/join.conf" 2>/dev/null | sed -n 's/^ssid=//p' | head -1)
+    psk=$(tr -d '\r' < "$W/join.conf" 2>/dev/null | sed -n 's/^psk=//p' | head -1)
     [ -n "$ssid" ] || { log "no network chosen: set it in the djAI app"; state "mode=off" "error=no network set"; return 1; }
     case "$ssid$psk" in *'"'*|*'\'*) log "the network name or password has quotes"; state "mode=off" "error=bad network"; return 1;; esac
     {

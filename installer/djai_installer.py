@@ -1621,12 +1621,14 @@ def build_gui():
 
             def _write():
                 try:
+                    # bytes, not text: on Windows a text pipe turns every \n into
+                    # \r\n, and the goggles would read the name with a \r on the end
                     r = subprocess.run(
                         ["adb", "shell", "mkdir -p /data/local/tmp/odji/wifi && "
                          "umask 077 && cat > /data/local/tmp/odji/wifi/join.conf && echo SAVED"],
-                        input=f"ssid={ssid}\npsk={psk}\n", capture_output=True, text=True,
-                        timeout=10, env=run_env)
-                    ok = "SAVED" in (r.stdout or "")
+                        input=f"ssid={ssid}\npsk={psk}\n".encode("utf-8"),
+                        capture_output=True, timeout=10, env=run_env)
+                    ok = b"SAVED" in (r.stdout or b"")
                 except Exception:
                     ok = False
                 root.after(0, lambda: log(
@@ -2068,6 +2070,38 @@ def build_gui():
     #   absent  = not on USB at all
     conn_state = {"v": None}
 
+    usb_be = {}
+
+    def _goggles_on_usb():
+        """DJI goggles on USB at all (ADB on or not)? macOS asks ioreg; Windows and
+        Linux ask libusb (the app bundles it), which lists devices without a driver."""
+        if sys.platform == "darwin":
+            g = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
+                               capture_output=True, text=True, timeout=4)
+            return "Goggles3" in (g.stdout or "")
+        if "be" not in usb_be:
+            be = None
+            try:
+                import usb.backend.libusb1 as libusb1
+                dll = os.path.join(getattr(sys, "_MEIPASS", ""), "libusb-1.0.dll")
+                if getattr(sys, "_MEIPASS", "") and os.path.isfile(dll):
+                    be = libusb1.get_backend(find_library=lambda _n: dll)
+                if be is None:
+                    try:
+                        import libusb_package
+                        be = libusb_package.get_libusb1_backend()
+                    except Exception:
+                        be = None
+                if be is None:
+                    be = libusb1.get_backend()
+            except Exception:
+                be = None
+            usb_be["be"] = be
+        if usb_be["be"] is None:
+            return False
+        import usb.core
+        return usb.core.find(idVendor=0x2CA3, backend=usb_be["be"]) is not None
+
     def _conn_poll():
         if DEMO or running["flag"]:          # a running step owns the link
             root.after(2500, _conn_poll); return
@@ -2149,9 +2183,7 @@ def build_gui():
                     pass
             else:
                 try:
-                    g = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
-                                       capture_output=True, text=True, timeout=4)
-                    now = "present" if "Goggles3" in (g.stdout or "") else "absent"
+                    now = "present" if _goggles_on_usb() else "absent"
                 except Exception:
                     now = "absent"
             root.after(0, lambda: _apply(now))
