@@ -168,6 +168,7 @@ void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color)
 
     d->sync_level  = -1.0f;
     d->white_level =  1.0f;
+    d->clr_sat     = -1.0f;
     d->level_init  =  0.0f;
     d->line_pos    =  0.0f;
     d->cur_line    =  0;
@@ -2099,6 +2100,7 @@ static uint8_t  s_pp_v[CVBS_OUT_H_MAX][CVBS_OUT_W + 2 * PP_PAD] __attribute__((a
 static uint8_t  s_prev_y[CVBS_OUT_H_MAX][CVBS_OUT_W] __attribute__((aligned(16)));
 static uint8_t  s_prev_u[CVBS_OUT_H_MAX][CVBS_OUT_W] __attribute__((aligned(16)));
 static uint8_t  s_prev_v[CVBS_OUT_H_MAX][CVBS_OUT_W] __attribute__((aligned(16)));
+static uint8_t  s_clr_keep[CVBS_OUT_H_MAX];   /* row rendered grey under a colour hold: take the previous chroma */
 static uint16_t s_pp_chaos[CVBS_OUT_H_MAX]; /* per-row 2D horizontal+vertical rainbow-confetti count */
 static float    s_lo_cos[CVBS_OUT_W] __attribute__((aligned(16)));
 static float    s_lo_sin[CVBS_OUT_W] __attribute__((aligned(16)));
@@ -3117,6 +3119,21 @@ void fm_cvbs_set_picture(fm_cvbs_demod_t *d, cvbs_picture_t mode)
 /* Decode and render one phase-contiguous TBC segment (or sub-field active band [y_lo..y_hi))
  * with its OWN coherent color burst lock. Reuses seg->duty[] (0 redundant duty scans!) and
  * runs edge snap + burst demod in parallel across all cores! */
+/* Bands (strips or fields) a colour lock is kept through lost bursts: 10 fields at 4 strips (0.2 s) */
+#ifndef CVBS_CLR_HOLD
+#define CVBS_CLR_HOLD 40
+#endif
+
+/* Lines on either side whose back porches give a line's black level */
+#ifndef CVBS_BLACK_R
+#define CVBS_BLACK_R 7
+#endif
+
+/* How far a band's burst coherence must stand out of noise (coherence * sqrt(burst lines)) */
+#ifndef CVBS_COH_SIGMA
+#define CVBS_COH_SIGMA 3.0f
+#endif
+
 static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                     int sign, int is_pal, float span, float sync_thr,
                                     const tbc_seg_t *seg, const float *opt_duty,
@@ -3328,7 +3345,11 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             float mean_amp = amp_sum / (float)n_bvalid;
             float seg_coh = u_amp_seg / (mean_amp + 1e-5f);
 
-            if (u_amp_seg > 0.018f && seg_coh > 0.36f && uf_mag > 1e-5f) {
+            /* A short band has few burst lines, and noise alone often reaches a coherence of 0.36 over
+             * them (about 1/sqrt(n)): its colour would come from a random phase, a band of false colour.
+             * The coherence has to stand out of that by a margin; full strips are not affected. */
+            if (u_amp_seg > 0.018f && seg_coh > 0.36f && seg_coh * fast_sqrtf((float)n_bvalid) > CVBS_COH_SIGMA &&
+                uf_mag > 1e-5f) {
                 seg_color_ok = 1;
                 uf_unit_r = uf_r / uf_mag;
                 uf_unit_i = uf_i / uf_mag;
@@ -3338,10 +3359,29 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
                 acc_mul = (u_amp_seg > 0.025f) ? (0.15f / u_amp_seg) : 1.0f;
                 if (acc_mul < 0.85f) acc_mul = 0.85f;
                 if (acc_mul > 2.40f) acc_mul = 2.40f;
+                /* the saturation follows over a few bands instead of stepping band by band */
+                if (d->clr_sat < 0.0f) { d->clr_sat = chroma_sat; d->clr_acc = acc_mul; }
+                else {
+                    d->clr_sat += 0.5f * (chroma_sat - d->clr_sat);
+                    d->clr_acc += 0.5f * (acc_mul - d->clr_acc);
+                }
+                chroma_sat = d->clr_sat;
+                acc_mul    = d->clr_acc;
                 *io_color_ok = 1;
                 if (u_amp_seg > *io_u_amp) *io_u_amp = u_amp_seg;
             }
         }
+    }
+
+    {
+        int keep = 0;
+        /* hold only while the picture really is in colour: noise lets a band through now and then,
+         * and holding its colour would tint a grey picture */
+        if (do_burst) d->clr_hist = (d->clr_hist << 1) | (seg_color_ok ? 1u : 0u);
+        const int recent = __builtin_popcount(d->clr_hist & 0xffu);
+        if (seg_color_ok) d->clr_hold = CVBS_CLR_HOLD;
+        else if (do_burst && d->clr_hold > 0) { d->clr_hold--; keep = (recent >= 4) ? 1 : 0; }
+        for (int y = (y_lo > 0 ? y_lo : 0); y < y_hi && y < CVBS_OUT_H_MAX; y++) s_clr_keep[y] = (uint8_t)keep;
     }
 
     /* Map this segment's lines onto exact active rows y = 0 .. active_h-1 */
@@ -3447,7 +3487,27 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     rctx.uf_unit_r = uf_unit_r; rctx.uf_unit_i = uf_unit_i;
     rctx.L_exact = L_exact; rctx.w_sc_d = w_sc_d; rctx.w_sc_eff_d = w_sc_eff_d;
     rctx.prime_only = prime_only;
-    rctx.line_for_y = line_for_y; rctx.t_edge = t_edge; rctx.blank_avg = blank_avg;
+#ifndef CVBS_PORCH_MEDIAN
+#define CVBS_PORCH_MEDIAN 1
+#endif
+    /* A click on a back porch moves its whole line up or down (a bright or dark stripe). The black level
+     * changes slowly, so each line takes the median of the back porches of the locked lines around it. */
+    float blank_med[TBC_MAX_LINES];
+    if (CVBS_PORCH_MEDIAN) {
+        for (int m = 0; m < n_lines; m++) {
+            float v[2 * CVBS_BLACK_R + 1];
+            int k = 0;
+            for (int j = m - CVBS_BLACK_R; j <= m + CVBS_BLACK_R; j++) {
+                if (j < 0 || j >= n_lines || !line_locked[j]) continue;
+                float x = blank_avg[j];
+                int p = k++;
+                while (p > 0 && v[p - 1] > x) { v[p] = v[p - 1]; p--; }
+                v[p] = x;
+            }
+            blank_med[m] = (k >= 3) ? v[k >> 1] : blank_avg[m];
+        }
+    }
+    rctx.line_for_y = line_for_y; rctx.t_edge = t_edge; rctx.blank_avg = CVBS_PORCH_MEDIAN ? blank_med : blank_avg;
     rctx.b_re = b_re; rctx.b_im = b_im; rctx.line_locked = line_locked; rctx.b_ok = b_ok;
     rctx.row_written = row_written;
     rctx.slice_clr[0] = rctx.slice_clr[1] = rctx.slice_clr[2] = rctx.slice_clr[3] = 0u;
@@ -3923,6 +3983,17 @@ static void tbc_quality_postprocess_band(fm_cvbs_demod_t *d, int active_h,
     int save_tnr = (d == s_prev_owner) ? 1 : 0;
     int use_tnr  = (save_tnr && d->frames_completed > 0u && s_prev_valid_h == active_h) ? 1 : 0;
 
+    /* Colour hold: rows of a band that lost its burst under a hold take the previous picture's chroma */
+    if (use_tnr) {
+        for (int y = pp_y_lo; y < pp_y_hi; y++) {
+            if (!s_clr_keep[y]) continue;
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                s_pp_u[y][PP_PAD + x] = s_prev_u[y][x];
+                s_pp_v[y][PP_PAD + x] = s_prev_v[y][x];
+            }
+        }
+    }
+
     /* Clamp left/right borders on overlap rows outside [out_y0..out_y1) too */
     for (int y = pp_y_lo; y < out_y0; y++) {
         uint8_t *py = &s_pp_y[y][PP_PAD], *pu = &s_pp_u[y][PP_PAD], *pv = &s_pp_v[y][PP_PAD];
@@ -4122,9 +4193,12 @@ int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t 
     return 0;
 }
 
+static const int8_t *fm_cvbs_field_click_pairs(const int8_t *bb, uint32_t count);
+
 int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
 {
     if (!d || !bb || count < 32768u) return 0;
+    bb = fm_cvbs_field_click_pairs(bb, count);
 
     const float  fs      = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
     const double fs_d    = (double)fs;
@@ -4680,6 +4754,98 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 #endif
 static int8_t s_declick_buf[CVBS_DECLICK_MAX] __attribute__((aligned(16)));
 
+/* A click of a weak FM signal throws the phase of one sample off and back: the discriminator gives a
+ * step out and an equal step back on two neighbouring samples. Setting both to their mean puts that
+ * phase sample midway between its neighbours, which takes the click out whole. A video edge is a step
+ * one way and the colour carrier swings below the threshold, so both are left as they are. In place. */
+#ifndef CVBS_PAIR_THR
+#define CVBS_PAIR_THR 32
+#endif
+#ifndef CVBS_PAIR_MIN_RATE
+#define CVBS_PAIR_MIN_RATE 4000u   /* act only from one pair in this many samples on: a weak signal */
+#endif
+static uint8_t s_pair_mask[CVBS_DECLICK_MAX + 8u] __attribute__((aligned(16)));
+
+static inline int click_pair_test(const int8_t *x, uint32_t n)
+{
+    const int base = ((int)x[n - 1u] + (int)x[n + 2u]) >> 1;
+    const int e1 = (int)x[n] - base, e2 = (int)x[n + 1u] - base;
+    const int a1 = e1 < 0 ? -e1 : e1, a2 = e2 < 0 ? -e2 : e2, s = e1 + e2;
+    const int as = s < 0 ? -s : s;
+    return (a1 > CVBS_PAIR_THR) & (a2 > CVBS_PAIR_THR) & ((e1 ^ e2) < 0) & (as * 2 < a1 + a2);
+}
+
+/* Marks every n whose samples n and n+1 step out and back against x[n-1] and x[n+2]. */
+static void click_pairs_mark(const int8_t *x, uint32_t count)
+{
+    uint32_t n = 1u;
+    s_pair_mask[0] = 0u;
+#if CVBS_HAS_NEON
+    const int16x8_t thr = vdupq_n_s16(CVBS_PAIR_THR);
+    const uint8x16_t one = vdupq_n_u8(1u);
+    for (; n + 18u < count; n += 16u) {
+        const int8x16_t xa = vld1q_s8(x + n - 1u), xb = vld1q_s8(x + n), xc = vld1q_s8(x + n + 1u), xd = vld1q_s8(x + n + 2u);
+        uint8x8_t mh[2];
+        for (int h = 0; h < 2; h++) {
+            const int16x8_t a = h ? vmovl_high_s8(xa) : vmovl_s8(vget_low_s8(xa));
+            const int16x8_t b = h ? vmovl_high_s8(xb) : vmovl_s8(vget_low_s8(xb));
+            const int16x8_t c = h ? vmovl_high_s8(xc) : vmovl_s8(vget_low_s8(xc));
+            const int16x8_t dd = h ? vmovl_high_s8(xd) : vmovl_s8(vget_low_s8(xd));
+            const int16x8_t base = vhaddq_s16(a, dd);
+            const int16x8_t e1 = vsubq_s16(b, base), e2 = vsubq_s16(c, base);
+            const int16x8_t a1 = vabsq_s16(e1), a2 = vabsq_s16(e2), as = vabsq_s16(vaddq_s16(e1, e2));
+            uint16x8_t m = vandq_u16(vcgtq_s16(a1, thr), vcgtq_s16(a2, thr));
+            m = vandq_u16(m, vcltzq_s16(veorq_s16(e1, e2)));
+            m = vandq_u16(m, vcltq_s16(vshlq_n_s16(as, 1), vaddq_s16(a1, a2)));
+            mh[h] = vmovn_u16(m);
+        }
+        vst1q_u8(&s_pair_mask[n], vandq_u8(vcombine_u8(mh[0], mh[1]), one));
+    }
+#endif
+    for (; n + 2u < count; n++) s_pair_mask[n] = (uint8_t)click_pair_test(x, n);
+    for (n = (count > 2u ? count - 2u : 0u); n < count + 8u && n < CVBS_DECLICK_MAX + 8u; n++) s_pair_mask[n] = 0u;
+}
+/* a clean signal has next to none, so a sample of every eighth place decides: it is left exactly as it is */
+static int click_pairs_wanted(const int8_t *x, uint32_t count)
+{
+    if (!CVBS_PAIR_THR || count < 4u || count > CVBS_DECLICK_MAX) return 0;
+    uint32_t hits = 0u;
+    for (uint32_t n = 1u; n + 2u < count; n += 8u) hits += (uint32_t)click_pair_test(x, n);
+    if ((uint64_t)hits * 8u * CVBS_PAIR_MIN_RATE < (uint64_t)count) return 0;
+    click_pairs_mark(x, count);
+    return 1;
+}
+/* Sets each marked pair to its mean, from the mask click_pairs_wanted() left for these samples */
+static void click_pairs_apply(int8_t *x, uint32_t count)
+{
+    for (uint32_t n = 0u; n + 2u < count; ) {
+        uint64_t w;
+        const uint8_t *mp = &s_pair_mask[n];
+        w = (uint64_t)mp[0] | (uint64_t)mp[1] << 8 | (uint64_t)mp[2] << 16 | (uint64_t)mp[3] << 24 |
+            (uint64_t)mp[4] << 32 | (uint64_t)mp[5] << 40 | (uint64_t)mp[6] << 48 | (uint64_t)mp[7] << 56;
+        if (!w) { n += 8u; continue; }
+        if (mp[0]) {
+            const int mid = ((int)x[n] + (int)x[n + 1u]) >> 1;
+            x[n] = (int8_t)mid;
+            x[n + 1u] = (int8_t)mid;
+            n += 2u;
+        } else n++;
+    }
+}
+static void fm_cvbs_click_pairs_i8(int8_t *x, uint32_t count)
+{
+    if (click_pairs_wanted(x, count)) click_pairs_apply(x, count);
+}
+
+/* Field path: the same click pairs out of a weak field, in a copy (the caller's samples stay as they are) */
+static const int8_t *fm_cvbs_field_click_pairs(const int8_t *bb, uint32_t count)
+{
+    if (!click_pairs_wanted(bb, count)) return bb;
+    for (uint32_t i = 0u; i < count; i++) s_declick_buf[i] = bb[i];
+    click_pairs_apply(s_declick_buf, count);
+    return s_declick_buf;
+}
+
 static void fm_cvbs_declick_i8(const int8_t *in, int8_t *out, uint32_t count)
 {
     if (count == 0u) return;
@@ -4730,6 +4896,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
      * measured (the streaming path declicks per sample; the strip path had none). */
     if (count <= CVBS_DECLICK_MAX) {
         fm_cvbs_declick_i8(bb, s_declick_buf, count);
+        fm_cvbs_click_pairs_i8(s_declick_buf, count);
         bb = s_declick_buf;
     }
 
@@ -4795,8 +4962,11 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
      * has earned trust, draw the band on that prediction instead of dropping the whole strip
      * (which flashes the top of the picture). Bounded, so a dead signal still falls back to
      * full recovery. */
+    /* A hole the hook filled short moves everything after it by whole lines now and then: lines still
+     * lock, but on the wrong rows. Only a measured V-sync puts the field back, so no coasting then. */
+    if (d->hole_e > d->hole_s) d->hole_since_vs = 1;
     #define TOP_VS_COAST_OR_FAIL(code_, arg_)  do {                               \
-            if (d->vcoast_trust >= 4 && d->vcoast_run < 2 &&                       \
+            if (d->vcoast_trust >= 4 && d->vcoast_run < 2 && !d->hole_since_vs &&  \
                 d->tbc_pred_field_lines > 250.0) {                                \
                 v_rel = *io_vsync_rel;                                             \
                 d->tbc_field_lines = d->tbc_pred_field_lines;                      \
@@ -4878,7 +5048,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         }
     top_vs_resolved:;
         /* A clean measured sync builds trust in the prediction for later coasting. */
-        if (vs_meas_ok) { if (d->vcoast_trust < 8) d->vcoast_trust++; d->vcoast_run = 0; }
+        if (vs_meas_ok) { if (d->vcoast_trust < 8) d->vcoast_trust++; d->vcoast_run = 0; d->hole_since_vs = 0; }
         row_lead = tbc_strip_row_lead(is_pal, d->tbc_field_lines);
         first_active += row_lead;
 
@@ -4961,7 +5131,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
          * Once the origin has earned trust and the band is not near-dead, keep the band that was just
          * drawn on the predicted cadence instead of discarding it; a genuinely weak top (< 30% locked)
          * still hard-fails through to full recovery. */
-        if (strip_idx == 0 && d->vcoast_trust >= 4 && d->tbc_pred_field_lines > 250.0 &&
+        if (strip_idx == 0 && d->vcoast_trust >= 4 && !d->hole_since_vs && d->tbc_pred_field_lines > 250.0 &&
             (int)total_locked >= (need_active * 30) / 100) {
             d->strip_pred = 1;
         } else {

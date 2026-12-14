@@ -103,6 +103,8 @@ typedef struct {
     /* Predicted-origin coast (strip path): when the top strip's measured vertical sync is
      * unreliable, draw the band on the caller's predicted origin instead of dropping it. */
     int        vcoast_trust;       /* consecutive clean top-strip vertical-sync reads */
+    int        hole_since_vs;      /* a stream hole came after the last measured V-sync: the hook may have
+                                    * filled it short, so the predicted origin is not to be trusted */
     int        vcoast_run;         /* consecutive fields drawn on the prediction */
     cvbs_std_t detected_std;
 
@@ -171,6 +173,13 @@ typedef struct {
     int      pq_lc;           /* chroma blend with the rows above and below 0..128 */
     int      pq_fc;           /* chroma fade towards grey 0..128 */
     int      pq_force[3];     /* CVBS_PQ_FIXED: ly, lc, fc */
+
+    /* Colour hold (tbc_render_segment_band): a band whose burst drowns in noise shortly after a band
+     * with colour keeps the colour of the previous picture on its rows instead of turning grey */
+    int      clr_hold;        /* bands left that may still keep the colour */
+    float    clr_sat;         /* smoothed chroma saturation 0..1 (< 0: none yet) */
+    float    clr_acc;         /* smoothed burst gain correction */
+    uint32_t clr_hist;        /* colour result of the last bands, newest in bit 0 */
 } fm_cvbs_demod_t;
 
 typedef enum {
