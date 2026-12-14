@@ -2501,6 +2501,12 @@ static u8             g_slice_buf[FM_FIELD_PAL_B] __attribute__((aligned(64)));
 static u8             g_probe_buf[FM_FIELD_PAL_B] __attribute__((aligned(64)));
 static volatile u64   g_bb_wr             = 0ULL;
 static volatile u64   g_bb_epoch_start_wr = 0ULL;
+/* Where the last stream began in the ring. When the next request reaches the hook too late, the hook
+ * restarts at the live DMA edge and the samples in between are gone, unmarked: the field after such a
+ * seam can sit on the wrong rows. Strips of a field that a seam crosses keep the old picture, and the
+ * next field measures its V-sync (set-seam 0/1). */
+static volatile u64   g_bb_seam_wr = 0ULL;
+static volatile int   g_seam_guard = 1;
 static volatile u64   g_bb_wake_target    = ~0ULL;
 static volatile u64   g_bb_wake_ts_us     = 0ULL;
 static volatile u64   g_bb_last_write_us  = 0ULL; /* unconditional: time of the most recent ring write (latency cap ref) */
@@ -3083,6 +3089,7 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
     req.a2 = (a2 & 0xffu) | (0x80000000u | ((0x80u | (u32)g_gain_r25[g_rf_gain_idx]) << 16));
+    __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     if (g_prereq_stream && stream_req_same(&g_prereq, &req)) {
         g_prereq_stream = 0;              /* already on its way: just read it */
     } else {
@@ -3454,8 +3461,17 @@ static void demod_worker_main(void)
             g_demod.tbc_pred_field_lines = (next_slice == 0 && g_gapfill && s_s0_pred < 6u &&
                                             next_field_l > 250.0) ? next_field_l : -1.0;
             g_demod.strip_pred = 0;
-            int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
-                                                    next_slice, num_strips, &v_rel);
+            int seam_skip = 0;
+            if (g_seam_guard) {
+                const u64 seam = __atomic_load_n(&g_bb_seam_wr, __ATOMIC_ACQUIRE);
+                if ((double)seam > stream_vsync_abs && seam < win_end) {
+                    g_demod.hole_since_vs = 1;
+                    if (next_slice != 0) seam_skip = 1;
+                }
+            }
+            int sl_ok = seam_skip ? 0 : fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
+                                                                    next_slice, num_strips, &v_rel);
+            if (seam_skip) { g_demod.strip_fail = 12; g_demod.strip_fail_arg = 0; }
             g_demod.hole_s = 0; g_demod.hole_e = 0;   /* the full-field paths must not see a stale range */
             const int sl_pred = (sl_ok && next_slice == 0 && g_demod.strip_pred) ? 1 : 0;
             if (next_slice == 0) {
@@ -3473,7 +3489,8 @@ static void demod_worker_main(void)
                 else if (!win_hole) s_s0_miss++;
             }
             if (!sl_ok && g_gapfill && s_fw_run < (u32)num_strips &&
-                !(next_slice == 0 && s_s0_miss >= 3u)) {
+                !(next_slice == 0 && (s_s0_miss >= 3u || g_demod.hole_since_vs))) {
+                /* (after a hole the predicted origin may be off by whole lines: relock at once) */
                 /* Flywheel: the hook keeps the sample timeline across its DMA gaps, so the next strip
                  * is where the prediction says. Keep the old picture in this band and go on; strip 0
                  * re-measures the V-sync once it decodes again. A real signal loss runs out of the
@@ -3484,7 +3501,8 @@ static void demod_worker_main(void)
                 if (is_last_st) {
                     /* publish the field anyway (old content in the failed bands) so the display
                      * cadence and the DVR/live output stay at the field rate */
-                    g_demod.blit_yoff_q8 = is_pal ? 0 : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
+                    g_demod.blit_yoff_q8 = is_pal ? ((next_field_l > 312.5) ? -(g_bob_q8 * 3) / 2 : (g_bob_q8 * 3) / 2)
+                                          : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
                     render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, g_pipe_dbm, cur_ant,
                                            g_pipe_hsync, ++g_shm_seq_counter, 1, (const s8 *)g_slice_buf,
                                            win_len, next_slice, num_strips);
@@ -3578,7 +3596,8 @@ static void demod_worker_main(void)
                 stream_vsync_abs = (double)win_start + v_rel;
             }
             if (next_slice == 0) next_field_l = g_demod.tbc_field_lines;
-            g_demod.blit_yoff_q8 = is_pal ? 0 : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
+            g_demod.blit_yoff_q8 = is_pal ? ((next_field_l > 312.5) ? -(g_bob_q8 * 3) / 2 : (g_bob_q8 * 3) / 2)
+                                          : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
             render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
                                    hs, seq_now, 1, (const s8 *)g_slice_buf, win_len,
                                    next_slice, num_strips);
@@ -4897,6 +4916,8 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-outgap ")) {
                             s32 v = parse_dec(line + 11);
                             g_out_gap_us = (v < 0) ? 0u : (v > 20000 ? 20000u : (u32)v);
+                        } else if (starts_with(line, "set-seam ")) {
+                            g_seam_guard = parse_dec(line + 9) ? 1 : 0;
                         } else if (starts_with(line, "set-prereq ")) {
                             g_prereq_on = parse_dec(line + 11) ? 1 : 0;
                         } else if (starts_with(line, "set-nice-dec ")) {
