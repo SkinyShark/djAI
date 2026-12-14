@@ -180,6 +180,19 @@ typedef struct {
     float    clr_sat;         /* smoothed chroma saturation 0..1 (< 0: none yet) */
     float    clr_acc;         /* smoothed burst gain correction */
     uint32_t clr_hist;        /* colour result of the last bands, newest in bit 0 */
+
+    /* Carrier re-centring of the int8 baseband (see fm_cvbs_set_recentre) */
+    int      rc_off;          /* 1 = disabled: the input is decoded as it comes */
+    int      rc_centre;       /* taken off every sample, codes on the 254-code circle (0 = input untouched) */
+    int      rc_valid;        /* rc_tip / rc_offset_* hold an estimate */
+    int      rc_tip;          /* sync-tip code of the input as received */
+    int      rc_offset_codes; /* carrier minus tuned frequency, codes (sync tip against CVBS_RC_SYNC_NOM) */
+    int      rc_offset_khz;   /* the same in kHz */
+    uint32_t rc_switches;     /* centre changes so far */
+    uint32_t rc_zone;         /* sampled values next to the fold since the last decision */
+    uint32_t rc_seen;         /* sampled values since the last decision */
+    uint32_t rc_hist_n;
+    uint32_t rc_hist[254];    /* sparse histogram of the re-centred input since the last decision */
 } fm_cvbs_demod_t;
 
 typedef enum {
@@ -235,6 +248,9 @@ void fm_cvbs_div_combine_i8(fm_cvbs_div_t *s, const int8_t *a, const int8_t *b,
                             int8_t *out, uint32_t count);
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
+/* Carrier re-centring of the int8 FM baseband (on by default). The input stays untouched while
+ * nothing folds over at +/-pi; once it does, the signal centre is taken off every sample. */
+void fm_cvbs_set_recentre(fm_cvbs_demod_t *d, int enable);
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
 void fm_cvbs_set_parfor(fm_cvbs_demod_t *d, fm_cvbs_parfor_fn parfor);

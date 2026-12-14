@@ -1744,7 +1744,272 @@ int fm_cvbs_find_vsync_end_iq16(const int16_t *iq, uint32_t count, int invert_fm
     return (broad_count >= 2) ? last_broad_end : -1;
 }
 
-int fm_cvbs_process_bb_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
+/* ---- Carrier re-centring of the int8 FM baseband ----------------------------------------
+ * A sample is a phase step on a circle of 254 codes (-126..+127, 127 == pi). A carrier away
+ * from the tuned frequency adds a constant to every sample, and whatever passes +/-pi folds
+ * over to the other end. Taking the signal centre off on that circle equals retuning ahead
+ * of the discriminator. Centre 0 passes the caller's buffer through untouched. */
+#define CVBS_RC_MOD      254
+#ifndef CVBS_RC_MAX
+#define CVBS_RC_MAX      400000u
+#endif
+#define CVBS_RC_BLOCK    262144u   /* streaming path: samples per decision */
+#define CVBS_RC_MIN_SEEN 12000u    /* sampled values a decision needs (16 of every 64 are sampled) */
+#define CVBS_RC_HIST_CAP 8192u     /* histogram entries before the older half is forgotten */
+#define CVBS_RC_ZONE     111       /* |code| from here on counts as next to the fold */
+#define CVBS_RC_SNAP     12        /* a centre nearer to 0 than this is 0; smallest move */
+#ifndef CVBS_RC_SYNC_NOM
+#define CVBS_RC_SYNC_NOM (-65)     /* sync-tip code of a carrier on the tuned frequency */
+#endif
+static int8_t s_rc_buf[CVBS_RC_MAX] __attribute__((aligned(16)));
+
+static inline int rc_wrap(int x)
+{
+    while (x > 127)  x -= CVBS_RC_MOD;
+    while (x < -126) x += CVBS_RC_MOD;
+    return x;
+}
+
+static inline int rc_bin(int v) { return (v < 0) ? v + CVBS_RC_MOD : v; }
+
+static void rc_shift_plain(const int8_t *in, int8_t *out, uint32_t count, int c)
+{
+    for (uint32_t k = 0u; k < count; k++) {
+        int t = (int)in[k] - c;
+        if (t > 127) t -= CVBS_RC_MOD; else if (t < -126) t += CVBS_RC_MOD;
+        out[k] = (int8_t)t;
+    }
+}
+
+/* out[k] = in[k] - c on the 254-code circle; c in -126..127 */
+static void rc_shift_i8(const int8_t *in, int8_t *out, uint32_t count, int c)
+{
+    uint32_t k = 0u;
+#if CVBS_HAS_NEON && defined(__aarch64__)
+    /* 254 == -2 (mod 256): the fold-over correction is +/-2 on the wrapped byte difference */
+    const int8x16_t v_c = vdupq_n_s8((int8_t)c);
+    if (c > 0) {
+        const int8x16_t v_lim = vdupq_n_s8((int8_t)(c - 126));
+        const int8x16_t v_fix = vdupq_n_s8(-2);
+        for (; k + 16u <= count; k += 16u) {
+            int8x16_t v = vld1q_s8(in + k);
+            int8x16_t m = vreinterpretq_s8_u8(vcltq_s8(v, v_lim));
+            vst1q_s8(out + k, vaddq_s8(vsubq_s8(v, v_c), vandq_s8(m, v_fix)));
+        }
+    } else {
+        const int8x16_t v_lim = vdupq_n_s8((int8_t)(127 + c));
+        const int8x16_t v_fix = vdupq_n_s8(2);
+        for (; k + 16u <= count; k += 16u) {
+            int8x16_t v = vld1q_s8(in + k);
+            int8x16_t m = vreinterpretq_s8_u8(vcgtq_s8(v, v_lim));
+            vst1q_s8(out + k, vaddq_s8(vsubq_s8(v, v_c), vandq_s8(m, v_fix)));
+        }
+    }
+#endif
+    rc_shift_plain(in + k, out + k, count - k, c);
+}
+
+static inline uint32_t rc_zone16(const int8_t *p)
+{
+#if CVBS_HAS_NEON && defined(__aarch64__)
+    uint8x16_t m = vcgeq_s8(vabsq_s8(vld1q_s8(p)), vdupq_n_s8(CVBS_RC_ZONE));
+    return (uint32_t)vaddvq_u8(vshrq_n_u8(m, 7));
+#else
+    uint32_t z = 0u;
+    for (int j = 0; j < 16; j++) {
+        int v = p[j];
+        if (v != -128 && (v >= CVBS_RC_ZONE || v <= -CVBS_RC_ZONE)) z++;
+    }
+    return z;
+#endif
+}
+
+/* Sample 16 of every 64 values: count those next to the fold (returned for this buffer and
+ * added to the running count), and put one into the histogram. */
+static uint32_t rc_scan(fm_cvbs_demod_t *d, const int8_t *w, uint32_t count)
+{
+    uint32_t zone = 0u, blocks = 0u;
+    for (uint32_t i = 0u; i + 16u <= count; i += 64u) {
+        zone += rc_zone16(w + i);
+        d->rc_hist[rc_bin(rc_wrap((int)w[i]))]++;
+        blocks++;
+    }
+    d->rc_zone   += zone;
+    d->rc_seen   += blocks * 16u;
+    d->rc_hist_n += blocks;
+    if (d->rc_hist_n >= CVBS_RC_HIST_CAP) {
+        uint32_t n = 0u;
+        for (int u = 0; u < CVBS_RC_MOD; u++) { d->rc_hist[u] >>= 1; n += d->rc_hist[u]; }
+        d->rc_hist_n = n;
+    }
+    return zone;
+}
+
+/* The same count for a fold moved by `move` codes */
+static uint32_t rc_zone_at(const int8_t *w, uint32_t count, int move)
+{
+    int8_t t[16];
+    uint32_t zone = 0u;
+    for (uint32_t i = 0u; i + 16u <= count; i += 64u) {
+        rc_shift_i8(w + i, t, 16u, move);
+        zone += rc_zone16(t);
+    }
+    return zone;
+}
+
+/* Evaluate what was scanned since the last decision; w is the buffer just scanned and zone_w
+ * its own count. Updates the offset estimate and returns the centre to use from now on: the
+ * current one, unless the fold is busy and this buffer shows a place at least four times emptier. */
+static int rc_decide(fm_cvbs_demod_t *d, const int8_t *w, uint32_t count, uint32_t zone_w)
+{
+    const uint32_t *h = d->rc_hist;
+    const uint32_t n = d->rc_hist_n;
+    const int cur = d->rc_centre;
+    int pick = cur;
+
+    if (n >= 1024u) {
+        /* Sync tip: 2nd percentile counted up from the fold. It does not move with the picture. */
+        uint32_t acc = 0u, lim = n / 50u;
+        int t = 0;
+        for (; t < CVBS_RC_MOD - 1; t++) {
+            acc += h[rc_bin(-126 + t)];
+            if (acc > lim) break;
+        }
+        d->rc_tip          = rc_wrap(-126 + t + cur);
+        d->rc_offset_codes = rc_wrap(d->rc_tip - (CVBS_RC_SYNC_NOM));
+        const uint32_t fs  = d->sample_rate_hz ? d->sample_rate_hz : 15360000u;
+        d->rc_offset_khz   = (int)(((int64_t)d->rc_offset_codes * (int64_t)fs) / (CVBS_RC_MOD * 1000));
+        d->rc_valid        = 1;
+    }
+
+    if (n >= 1024u && zone_w >= 4u && d->rc_zone > d->rc_seen / 8192u + 3u) {
+        /* s[u]: mass within 16 codes of a fold placed above code u; t[u]: s smoothed, so that
+         * the minimum sits in the middle of the empty arc rather than at its edge. */
+        uint32_t s[CVBS_RC_MOD], t[CVBS_RC_MOD];
+        uint32_t run = 0u;
+        for (int k = -15; k <= 16; k++) run += h[(k + CVBS_RC_MOD) % CVBS_RC_MOD];
+        for (int u = 0; u < CVBS_RC_MOD; u++) {
+            s[u] = run;
+            run += h[(u + 17) % CVBS_RC_MOD];
+            run -= h[(u - 15 + CVBS_RC_MOD) % CVBS_RC_MOD];
+        }
+        run = 0u;
+        for (int k = -24; k <= 24; k++) run += s[(k + CVBS_RC_MOD) % CVBS_RC_MOD];
+        uint32_t t_min = 0xffffffffu;
+        for (int u = 0; u < CVBS_RC_MOD; u++) {
+            t[u] = run;
+            if (run < t_min) t_min = run;
+            run += s[(u + 25) % CVBS_RC_MOD];
+            run -= s[(u - 24 + CVBS_RC_MOD) % CVBS_RC_MOD];
+        }
+        /* middle of the longest run of near-minimum positions */
+        const uint32_t tol = t_min + n / 1024u;
+        int best_len = 0, best_end = 0, len = 0;
+        for (int u = 0; u < 2 * CVBS_RC_MOD; u++) {
+            if (t[u % CVBS_RC_MOD] <= tol) {
+                if (len < CVBS_RC_MOD) len++;
+                if (len > best_len) { best_len = len; best_end = u; }
+            } else {
+                len = 0;
+            }
+        }
+        const int u_new = ((best_end - best_len / 2) % CVBS_RC_MOD + CVBS_RC_MOD) % CVBS_RC_MOD;
+        const int code  = (u_new <= 127) ? u_new : u_new - CVBS_RC_MOD;
+        int c_new = rc_wrap(cur + rc_wrap(code - 127));
+        if (c_new > -CVBS_RC_SNAP && c_new < CVBS_RC_SNAP) c_new = 0;
+        const int move = rc_wrap(c_new - cur);
+        if ((move >= CVBS_RC_SNAP || move <= -CVBS_RC_SNAP) &&
+            rc_zone_at(w, count, move) * 4u < zone_w) pick = c_new;
+    }
+
+    d->rc_zone   = 0u;
+    d->rc_seen   = 0u;
+    return pick;
+}
+
+static inline float rc_wrapf(float x, float half)
+{
+    while (x > half)  x -= 2.0f * half;
+    while (x < -half) x += 2.0f * half;
+    return x;
+}
+
+/* Change the centre and carry every remembered absolute level along, so that the decoders see
+ * the same signal as before, only moved. */
+static void rc_set_centre(fm_cvbs_demod_t *d, int c)
+{
+    const int   move = rc_wrap(c - d->rc_centre);
+    const float sgn  = d->invert_fm ? -1.0f : 1.0f;
+    if (move == 0) return;
+
+    /* field / strip decoders: levels in codes */
+    const float dc = -(float)move * sgn;
+    d->tbc_sync_thr    = rc_wrapf(d->tbc_sync_thr + dc, 127.0f);
+    d->tbc_frame_blank = rc_wrapf(d->tbc_frame_blank + dc, 127.0f);
+
+    /* line decoder: levels in radians per sample */
+    const float dr = dc * (PI_F / 127.0f);
+    d->bb_s0          = rc_wrapf(d->bb_s0 + dr, PI_F);
+    d->bb_s1          = rc_wrapf(d->bb_s1 + dr, PI_F);
+    d->lpf_y          = rc_wrapf(d->lpf_y + dr, PI_F);
+    d->sync_lpf       = rc_wrapf(d->sync_lpf + dr, PI_F);
+    d->sync_level     = rc_wrapf(d->sync_level + dr, PI_F);
+    d->white_level    = rc_wrapf(d->white_level + dr, PI_F);
+    d->smoothed_blank = rc_wrapf(d->smoothed_blank + dr, PI_F);
+    if (d->sync_thr_locked != 0.0f) {
+        d->sync_thr_locked = rc_wrapf(d->sync_thr_locked + dr, PI_F);
+        if (d->sync_thr_locked == 0.0f) d->sync_thr_locked = 1e-6f;
+    }
+    int ll = d->line_len;
+    if (ll > CVBS_LINE_BUF_N) ll = CVBS_LINE_BUF_N;
+    for (int k = 0; k < ll; k++) {
+        d->line_buf[k] += dr;
+        d->sync_buf[k] += dr;
+    }
+
+    for (int u = 0; u < CVBS_RC_MOD; u++) d->rc_hist[u] = 0u;
+    d->rc_hist_n = 0u;
+    d->rc_zone   = 0u;
+    d->rc_seen   = 0u;
+    d->rc_centre = c;
+    d->rc_switches++;
+}
+
+/* The buffer a decoder should read: bb itself at centre 0, else its re-centred copy.
+ * may_switch = 0 only applies the centre (a helper that must agree with the current lock). */
+static const int8_t *rc_input(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count, int may_switch)
+{
+    if (d->rc_off) return bb;
+    const int8_t *w = bb;
+    if (d->rc_centre != 0) {
+        if (count > CVBS_RC_MAX) return bb;
+        rc_shift_i8(bb, s_rc_buf, count, d->rc_centre);
+        w = s_rc_buf;
+    }
+    if (!may_switch) return w;
+    const uint32_t zone_w = rc_scan(d, w, count);
+    if (d->rc_seen >= CVBS_RC_MIN_SEEN) {
+        const int c = rc_decide(d, w, count, zone_w);
+        if (c != d->rc_centre && (c == 0 || count <= CVBS_RC_MAX)) {
+            rc_set_centre(d, c);
+            w = bb;
+            if (c != 0) {
+                rc_shift_i8(bb, s_rc_buf, count, c);
+                w = s_rc_buf;
+            }
+        }
+    }
+    return w;
+}
+
+void fm_cvbs_set_recentre(fm_cvbs_demod_t *d, int enable)
+{
+    if (!d) return;
+    if (!enable && d->rc_centre != 0) rc_set_centre(d, 0);
+    d->rc_off = enable ? 0 : 1;
+}
+
+static int process_bb_i8_core(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
 {
     int fields = 0;
     if (!d || !bb || count == 0u) return 0;
@@ -1869,6 +2134,48 @@ int fm_cvbs_process_bb_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
     d->bb_s1       = bb1;
     float chunk_cr = (float)clicks / (float)count;
     d->click_rate  = 0.70f * d->click_rate + 0.30f * chunk_cr;
+    return fields;
+}
+
+int fm_cvbs_process_bb_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
+{
+    if (!d || !bb || count == 0u) return 0;
+    if (d->rc_off) return process_bb_i8_core(d, bb, count);
+
+    /* One decision per block. Blocks at centre 0 are not decoded one by one but joined into a
+     * single call on the caller's buffer, so an input that never folds is decoded exactly as
+     * without re-centring. */
+    int fields = 0;
+    uint32_t off = 0u, raw0 = 0u;
+    while (off < count) {
+        uint32_t n = count - off;
+        if (n > CVBS_RC_BLOCK) n = CVBS_RC_BLOCK;
+        const int8_t *w = bb + off;
+        if (d->rc_centre != 0) {
+            rc_shift_i8(bb + off, s_rc_buf, n, d->rc_centre);
+            w = s_rc_buf;
+        }
+        const uint32_t zone_w = rc_scan(d, w, n);
+        if (d->rc_seen >= CVBS_RC_MIN_SEEN) {
+            const int c = rc_decide(d, w, n, zone_w);
+            if (c != d->rc_centre) {
+                if (off > raw0) fields += process_bb_i8_core(d, bb + raw0, off - raw0);
+                raw0 = off;
+                rc_set_centre(d, c);
+                w = bb + off;
+                if (c != 0) {
+                    rc_shift_i8(bb + off, s_rc_buf, n, c);
+                    w = s_rc_buf;
+                }
+            }
+        }
+        if (d->rc_centre != 0) {
+            fields += process_bb_i8_core(d, w, n);
+            raw0 = off + n;
+        }
+        off += n;
+    }
+    if (off > raw0) fields += process_bb_i8_core(d, bb + raw0, off - raw0);
     return fields;
 }
 
@@ -4158,6 +4465,7 @@ int fm_cvbs_find_field_origin_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t 
     if (out_resume) *out_resume = 0u;
     if (!d || !bb || !out_v || !out_next_lines || !out_resume) return -1;
     if (d->tbc_L_exact < 200.0) return -1;
+    bb = rc_input(d, bb, count, 0);
     const int fo_is_pal = (d->detected_std == CVBS_STD_PAL);
     const double L     = d->tbc_L_exact, hL = 0.5 * L;
     const float  fs    = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
@@ -4198,6 +4506,7 @@ static const int8_t *fm_cvbs_field_click_pairs(const int8_t *bb, uint32_t count)
 int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
 {
     if (!d || !bb || count < 32768u) return 0;
+    bb = rc_input(d, bb, count, 1);
     bb = fm_cvbs_field_click_pairs(bb, count);
 
     const float  fs      = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
@@ -4876,6 +5185,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     if (!d || !bb || !io_vsync_rel || count < 12288u) return 0;
     if ((num_strips != 2 && num_strips != 4 && num_strips != 6 && num_strips != 8) || strip_idx < 0 || strip_idx >= num_strips) return 0;
     if (d->tbc_L_exact < 200.0 || d->tbc_span < 18.0f) { d->strip_fail = 1; return 0; }
+    bb = rc_input(d, bb, count, 1);
     PROF_T(ps0);
 
     const float  fs           = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
