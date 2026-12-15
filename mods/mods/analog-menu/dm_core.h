@@ -358,6 +358,7 @@ typedef struct {
     } share;
     int video;                         /* the analog picture really runs */
     int waiting;                       /* see DM_WAIT_: the menu stays open meanwhile, no extra screen */
+    int app;                           /* the djAI app on the computer is there (cable) and listens */
 } dm_env_t;
 
 /* The receiver's radio file: "STATE|PCT|LINE1|LINE2". Returns 1 if it says something. */
@@ -840,7 +841,7 @@ static void dm_go_home(dm_cfg_t *c, dm_ui_t *u)
     u->fx |= FX_CLOSE;
 }
 
-static void dm_do(int item, dm_cfg_t *c, const dm_status_t *s, dm_ui_t *u, long now)
+static void dm_do(int item, dm_cfg_t *c, const dm_status_t *s, const dm_env_t *env, dm_ui_t *u, long now)
 {
     switch (item) {
     case I_GO:
@@ -852,7 +853,13 @@ static void dm_do(int item, dm_cfg_t *c, const dm_status_t *s, dm_ui_t *u, long 
         break;
     case I_SCREEN:
         /* The computer screen needs the goggles' own picture path: analog ends first
-         * (the radio goes back to DJI O4), then the djAI app on the computer is asked. */
+         * (the radio goes back to DJI O4), then the djAI app on the computer is asked.
+         * Without the app nobody would answer: say so and keep the picture. */
+        if (!env->app) {
+            dm_say(u, now, "Open the djAI app on your computer (USB cable), then try again.");
+            u->note_until = now + 10000;
+            break;
+        }
         dm_go_home(c, u);
         u->fx |= FX_SCREEN;
         break;
@@ -1008,7 +1015,7 @@ static int dm_key(dm_ui_t *u, dm_cfg_t *c, dm_status_t *s, const dm_env_t *env, 
             dm_choose(item, !was, c, s, env, u);
         }
     } else if (key == DM_OK) {
-        if (kind == K_DO) dm_do(item, c, s, u, now);
+        if (kind == K_DO) dm_do(item, c, s, env, u, now);
         else if (kind == K_SWITCH) dm_choose(item, !dm_current(item, c, s, env), c, s, env, u);
         else if (kind == K_PICK || kind == K_LEVEL) {
             u->view = V_LIST;

@@ -153,15 +153,23 @@ static void test_fast_paths(void)
 
     /* the computer screen: analog ends first, then the computer is asked */
     fresh();
+    env.app = 1;
     c.analog = 1; c.radio = 1;
     u.page = DM_VIDEO; u.row[DM_VIDEO] = 0;
     fx = key(DM_OK);
     CHECK((fx & FX_SCREEN) && !c.analog && !c.radio && u.cmd_n == 1 && !strcmp(u.cmd[0], "set-mode digital"),
           "Computer screen ends analog first, then asks the computer");
     fresh();
+    env.app = 1;
     u.page = DM_VIDEO; u.row[DM_VIDEO] = 0;
     fx = key(DM_OK);
     CHECK((fx & FX_SCREEN) && u.cmd_n == 0, "from the DJI home it only asks the computer");
+    fresh();
+    c.analog = 1; c.radio = 1;
+    u.page = DM_VIDEO; u.row[DM_VIDEO] = 0;
+    fx = key(DM_OK);
+    CHECK(!(fx & FX_SCREEN) && c.analog && u.cmd_n == 0 && strstr(u.note, "djAI app"),
+          "without the djAI app: keeps the picture and says to open the app");
 
     /* the info line stays out of clips unless switched on */
     fresh();

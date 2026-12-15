@@ -2367,10 +2367,12 @@ def build_gui():
                 # "Computer screen" in the djAI menu on the goggles: it leaves a
                 # request file; start the screen cast as if the tile was clicked.
                 # Only a fresh request (< 60 s) counts, so an old one never starts
-                # a cast by surprise when the app opens later.
+                # a cast by surprise when the app opens later. /tmp/djai-app-here
+                # tells the menu this app listens; without it the menu says to open it.
                 try:
                     w = subprocess.run(
                         ["adb", "shell",
+                         'touch /tmp/djai-app-here; '
                          'for f in /tmp/djai-want-screen /tmp/djai-want-view; do '
                          '[ -e $f ] || continue; '
                          'age=$(( $(date +%s) - $(stat -c %Y $f) )); rm -f $f; '
@@ -2388,9 +2390,26 @@ def build_gui():
                             webbrowser.open("http://127.0.0.1:8080/")
                         root.after(1500, _view)
                     if "djai-want-screen" in (w.stdout or ""):
-                        def _cast():
-                            log("• the goggles asked for this computer's screen", "info")
-                            run_step("video_screen")
+                        def _cast(tries=0):
+                            if tries == 0:
+                                log("• the goggles asked for this computer's screen", "info")
+                            if not running["flag"]:
+                                run_step("video_screen")
+                                return
+                            busy = running.get("step")
+                            if busy == "video_screen":
+                                return          # the screen goes out already
+                            if tries == 0 and (busy == "video_live"
+                                               or STEPS.get(busy, {}).get("stoppable")):
+                                # live view etc. block the goggles' video path: end it first
+                                log("• stopping the running step for the screen", "info")
+                                _stop_running()
+                            if tries < 20 and (busy == "video_live"
+                                               or STEPS.get(busy, {}).get("stoppable")):
+                                root.after(500, lambda: _cast(tries + 1))
+                            else:
+                                log("⚠ djAI is busy: ask for the screen again when it is done",
+                                    "warn")
                         root.after(0, _cast)
                 except Exception:
                     pass

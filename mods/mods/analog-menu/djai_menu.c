@@ -73,6 +73,7 @@
 #define F_SHARE      DIR_STATE "/share.state"     /* ... and what it got running */
 #define F_CAST       DIR_STATE "/cast.state"      /* the picture server: who watches */
 #define F_WANT_VIEW  "/tmp/djai-want-view"        /* the djAI app opens the picture on the computer */
+#define F_APP_HERE   "/tmp/djai-app-here"         /* the djAI app on the computer touches it every few s */
 #define F_UI_HERE    "/tmp/djai-ui"               /* the receiver leaves its own screens out */
 
 #define MAX_PLANES 8
@@ -172,6 +173,15 @@ static void put(const char *path, const char *text)
 }
 
 static int exists(const char *path) { return access(path, F_OK) == 0; }
+
+/* The djAI app on the computer is connected and listens: it touched F_APP_HERE lately. */
+static int app_here(void)
+{
+    struct stat st;
+    if (stat(F_APP_HERE, &st) != 0) return 0;
+    long age = (long)time(NULL) - (long)st.st_mtime;
+    return age >= -5 && age <= 10;
+}
 
 static int video_running(void) { return exists(F_VIDEO_A) || exists(F_VIDEO_B); }
 
@@ -939,9 +949,11 @@ static void *share_worker(void *arg)
                 continue;
             }
             say("share: %s", DM_SHARE_WORD[want]);
+            int no_app = 0;
             if (want == DM_SHARE_CABLE) {
                 int fd = open(F_WANT_VIEW, O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 if (fd >= 0) close(fd);
+                no_app = !app_here();       /* the picture waits on the cable, but nobody opens it */
             }
             char cmd[160];
             snprintf(cmd, sizeof cmd, "sh %s %s >/dev/null 2>&1 </dev/null", sh, DM_SHARE_WORD[want]);
@@ -954,6 +966,11 @@ static void *share_worker(void *arg)
                          dm_tr(share_trouble(g_env.share.error)));
                 g_ui.note_until = now_ms() + 10000;
                 say("share: %s did not start (%s)", DM_SHARE_WORD[want], g_env.share.error);
+            } else if (no_app && g_cfg.share == DM_SHARE_CABLE) {
+                snprintf(g_ui.note, sizeof g_ui.note, "%s",
+                         dm_tr("Open the djAI app on your computer to see the picture there."));
+                g_ui.note_until = now_ms() + 10000;
+                say("share: cable without the djAI app");
             }
             g_rev++;
             pthread_mutex_unlock(&g_lock);
@@ -968,6 +985,10 @@ static void every_second(long now, int open_now)
 {
     char buf[2048];
     dm_status_t s = g_st;
+    int app = app_here();
+    pthread_mutex_lock(&g_lock);
+    g_env.app = app;
+    pthread_mutex_unlock(&g_lock);
     if (slurp(F_STATUS, buf, sizeof buf) <= 0) return;
     dm_status_read(buf, &s);
 
