@@ -5243,6 +5243,41 @@ static inline uint32x4_t neon_blend_u32x4(uint32x4_t a32, uint32x4_t b32, uint8x
 }
 #endif
 
+/* source row at sy_q8 (1/256 line), linear between the two rows around it, into out[CVBS_OUT_W] */
+static void blit_row_lin(const fm_cvbs_demod_t *d, int src_h, int sy_i, uint32_t *__restrict__ out)
+{
+    if (sy_i < 0) sy_i = 0; else if (sy_i > (src_h - 1) * 256) sy_i = (src_h - 1) * 256;
+    const int sy0 = sy_i >> 8, sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
+    const uint32_t frac = (uint32_t)sy_i & 0xffu;
+    const uint32_t *__restrict__ s0 = &d->fb[sy0 * CVBS_OUT_W];
+    const uint32_t *__restrict__ s1 = &d->fb[sy1 * CVBS_OUT_W];
+    if (frac == 0u) { for (int x = 0; x < CVBS_OUT_W; x++) out[x] = s0[x]; return; }
+#if CVBS_HAS_NEON
+    const uint8x8_t v_f = vdup_n_u8((uint8_t)frac), v_ia = vdup_n_u8((uint8_t)(256u - frac));
+    for (int x = 0; x < CVBS_OUT_W; x += 4)
+        vst1q_u32(out + x, neon_blend_u32x4(vld1q_u32(s0 + x), vld1q_u32(s1 + x), v_ia, v_f));
+#else
+    for (int x = 0; x < CVBS_OUT_W; x++) out[x] = blend_argb_q8(s0[x], s1[x], frac);
+#endif
+}
+
+/* the row for output row y: at sy_i, or with blit_vsoft the mean of the rows half a line above and below
+ * (weights 1/4 1/2 1/4 on whole lines) */
+static const uint32_t *blit_row_src(const fm_cvbs_demod_t *d, int src_h, int sy_i, uint32_t *tmp_a, uint32_t *tmp_b)
+{
+    if (!d->blit_vsoft) { blit_row_lin(d, src_h, sy_i, tmp_a); return tmp_a; }
+    blit_row_lin(d, src_h, sy_i - 128, tmp_a);
+    blit_row_lin(d, src_h, sy_i + 128, tmp_b);
+#if CVBS_HAS_NEON
+    for (int x = 0; x < CVBS_OUT_W; x += 4)
+        vst1q_u32(tmp_a + x, vreinterpretq_u32_u8(vrhaddq_u8(vreinterpretq_u8_u32(vld1q_u32(tmp_a + x)),
+                                                             vreinterpretq_u8_u32(vld1q_u32(tmp_b + x)))));
+#else
+    for (int x = 0; x < CVBS_OUT_W; x++) tmp_a[x] = blend_argb_q8(tmp_a[x], tmp_b[x], 128u);
+#endif
+    return tmp_a;
+}
+
 /* output rows at the top that stay black: the interlace shift (blit_yoff_q8) would let the first picture
  * line show in one field and not the other, a flickering line at the top edge */
 #define CVBS_TOP_BLANK 3
@@ -5265,34 +5300,10 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                 continue;
             }
             if (use_bilinear) {
-                int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
-                if (sy_i < 0) sy_i = 0; else if (sy_i > (src_h - 1) * 256) sy_i = (src_h - 1) * 256;
-                uint32_t sy_q8 = (uint32_t)sy_i;
-                int sy0 = (int)(sy_q8 >> 8);
-                int sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
-                uint32_t frac = sy_q8 & 0xffu;
-                const uint32_t *__restrict__ s0 = &d->fb[sy0 * CVBS_OUT_W];
-                const uint32_t *__restrict__ s1 = &d->fb[sy1 * CVBS_OUT_W];
-                if (frac == 0u) {
-                    for (int x = 0; x < CVBS_OUT_W; x++) dst[x] = s0[x];
-                } else {
-#if CVBS_HAS_NEON
-                    uint8x8_t v_f  = vdup_n_u8((uint8_t)frac);
-                    uint8x8_t v_ia = vdup_n_u8((uint8_t)(256u - frac));
-                    const uint8_t *p0 = (const uint8_t *)s0;
-                    const uint8_t *p1 = (const uint8_t *)s1;
-                    uint8_t *pd = (uint8_t *)dst;
-                    for (int b = 0; b < CVBS_OUT_W * 4; b += 16) {
-                        uint8x16_t a16 = vld1q_u8(p0 + b);
-                        uint8x16_t b16 = vld1q_u8(p1 + b);
-                        uint16x8_t lo = vmlal_u8(vmull_u8(vget_low_u8(a16),  v_ia), vget_low_u8(b16),  v_f);
-                        uint16x8_t hi = vmlal_u8(vmull_u8(vget_high_u8(a16), v_ia), vget_high_u8(b16), v_f);
-                        vst1q_u8(pd + b, vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8)));
-                    }
-#else
-                    for (int x = 0; x < CVBS_OUT_W; x++) dst[x] = blend_argb_q8(s0[x], s1[x], frac);
-#endif
-                }
+                const int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
+                uint32_t ta[CVBS_OUT_W] __attribute__((aligned(16))), tb[CVBS_OUT_W] __attribute__((aligned(16)));
+                const uint32_t *__restrict__ r = blit_row_src(d, src_h, sy_i, ta, tb);
+                for (int x = 0; x < CVBS_OUT_W; x++) dst[x] = r[x];
             } else {
                 int sy = (y * src_h) / 360;
                 if (sy >= src_h) sy = src_h - 1;
@@ -5315,50 +5326,22 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
             for (int x = 0; x < x0; x++) dst[x] = 0xff000000u;
             uint32_t *__restrict__ mid = dst + x0;
             if (use_bilinear) {
-                int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
-                if (sy_i < 0) sy_i = 0; else if (sy_i > (src_h - 1) * 256) sy_i = (src_h - 1) * 256;
-                uint32_t sy_q8 = (uint32_t)sy_i;
-                int sy0 = (int)(sy_q8 >> 8);
-                int sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
-                uint32_t frac = sy_q8 & 0xffu;
-                const uint32_t *__restrict__ s0 = &d->fb[sy0 * CVBS_OUT_W];
-                const uint32_t *__restrict__ s1 = &d->fb[sy1 * CVBS_OUT_W];
-                if (frac == 0u) {
+                const int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
+                uint32_t ta[CVBS_OUT_W] __attribute__((aligned(16))), tb[CVBS_OUT_W] __attribute__((aligned(16)));
+                const uint32_t *__restrict__ s0 = blit_row_src(d, src_h, sy_i, ta, tb);
 #if CVBS_HAS_NEON
-                    for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 16, dx += 12) {
-                        uint32x4x4_t a = vld4q_u32(s0 + sx);
-                        uint32x4x3_t o = {{ a.val[0], a.val[1], a.val[2] }};
-                        vst3q_u32(mid + dx, o);
-                    }
-#else
-                    for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 4, dx += 3) {
-                        mid[dx + 0] = s0[sx + 0];
-                        mid[dx + 1] = s0[sx + 1];
-                        mid[dx + 2] = s0[sx + 2];
-                    }
-#endif
-                } else {
-#if CVBS_HAS_NEON
-                    uint8x8_t v_f  = vdup_n_u8((uint8_t)frac);
-                    uint8x8_t v_ia = vdup_n_u8((uint8_t)(256u - frac));
-                    for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 16, dx += 12) {
-                        uint32x4x4_t a = vld4q_u32(s0 + sx);
-                        uint32x4x4_t b = vld4q_u32(s1 + sx);
-                        uint32x4x3_t o = {{
-                            neon_blend_u32x4(a.val[0], b.val[0], v_ia, v_f),
-                            neon_blend_u32x4(a.val[1], b.val[1], v_ia, v_f),
-                            neon_blend_u32x4(a.val[2], b.val[2], v_ia, v_f)
-                        }};
-                        vst3q_u32(mid + dx, o);
-                    }
-#else
-                    for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 4, dx += 3) {
-                        mid[dx + 0] = blend_argb_q8(s0[sx + 0], s1[sx + 0], frac);
-                        mid[dx + 1] = blend_argb_q8(s0[sx + 1], s1[sx + 1], frac);
-                        mid[dx + 2] = blend_argb_q8(s0[sx + 2], s1[sx + 2], frac);
-                    }
-#endif
+                for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 16, dx += 12) {
+                    uint32x4x4_t a = vld4q_u32(s0 + sx);
+                    uint32x4x3_t o = {{ a.val[0], a.val[1], a.val[2] }};
+                    vst3q_u32(mid + dx, o);
                 }
+#else
+                for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 4, dx += 3) {
+                    mid[dx + 0] = s0[sx + 0];
+                    mid[dx + 1] = s0[sx + 1];
+                    mid[dx + 2] = s0[sx + 2];
+                }
+#endif
             } else {
                 int sy = (y * src_h) / 360;
                 if (sy >= src_h) sy = src_h - 1;

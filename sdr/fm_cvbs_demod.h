@@ -149,6 +149,9 @@ typedef struct {
     /* Streaming rolling-TBC lock state (exported by full-field & slice TBC) */
     double   tbc_L_exact;
     int      blit_yoff_q8;        /* blit: vertical source offset in 1/256 line (interlace: -/+ 1/4 line per field) */
+    int      blit_vsoft;          /* blit: 1 = each output row the mean of the field half a line above and below:
+                                     * a horizontal edge then moves softly between the two fields instead of
+                                     * showing in one and not the other (flickering OSD edges) */
     int      hole_s, hole_e;      /* strip decode: sample range without RF data (hole_e <= hole_s: none) */
     double   tbc_pred_field_lines; /* strip 0, NTSC: field length the caller predicts (262/263) for a field
                                     * whose V-sync a hole hides; 0 = no prediction, the strip fails instead */

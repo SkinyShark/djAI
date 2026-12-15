@@ -2720,6 +2720,30 @@ static int x4_zc_send(void *dev, const uint8_t *src, uint32_t len)
     return 0;
 }
 
+/* The second core combines the four receivers when its image is loaded (cpfuse/, s2_rf_switch.sh): a job of up to
+ * 1024 samples through the mailbox, the combined I/Q (Im << 16 | Re) into one of X4F_BUFS frame buffers above the
+ * ring, sent from there without a copy. The core's data cache stays off here: the mailbox and output are read
+ * straight from RAM. */
+#include "cpfuse/cp_fuse.h"
+#define X4F_N     4096u                       /* samples a frame: 16 KiB */
+#define X4F_BUFS  6u                          /* frames on their way: more than the USB pool has requests */
+#define X4F_JOB   ((volatile struct cpf_job *)(uintptr_t)CPF_MAILBOX)
+
+static int x4f_job(uint32_t pos, uint32_t ring_n, uint32_t stride_w, uint32_t out, uint32_t reset, uint32_t cpt)
+{
+    volatile struct cpf_job *j = X4F_JOB;
+    j->ring = X4_RING_BASE; j->ring_n = ring_n; j->position = pos; j->count = 1024u;
+    j->stride = stride_w; j->reset = reset; j->out = out; j->active = 1u;
+    const uint32_t req = j->request + 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    j->request = req;
+    __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+    const uint32_t t0 = DWT_CYCCNT_REG;
+    while (j->done != req)
+        if (DWT_CYCCNT_REG - t0 > cpt) return -1;     /* a job takes ~50 us; a millisecond means the core is gone */
+    return j->error ? -1 : 0;
+}
+
 static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint32_t n, uint32_t zc_req)
 {
     stop_warm_dma_if_active();
@@ -2733,6 +2757,9 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
      * is the pool buffer exactly and the ring a whole number of frames */
     const uint32_t n_max_copy = ((USB_REQ_BIG_SZ - 512u - 16u) / 8u) & ~3u;
     const uint32_t n_max = (zc_req & 1u) ? 65536u / 8u : n_max_copy;
+    /* a3 bit 3: combined on the second core; refused (n = 0 in the reply) when its image is not running */
+    const int fused = (zc_req & 8u) != 0u;
+    if (fused) { n = X4F_N; zc_req |= 1u; }
     if (n == 0u) n = 3000u;
     if (n > n_max) n = n_max;
     n &= ~3u;                                       /* whole 32-byte lines */
@@ -2740,7 +2767,12 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     wait_g3_rx_active(1500u);
     const uint32_t x4_bw = REG32(X4_SCAN_SLOT0_A) >> 16;
     const uint32_t stride = (x4_bw == 5u) ? 2u : 1u;          /* ring records a record sent */
-    const int zc = (zc_req & 1u) && stride == 1u && (X4_RING_LEN % (n * 8u)) == 0u;
+    const int zc = fused || ((zc_req & 1u) && stride == 1u && (X4_RING_LEN % (n * 8u)) == 0u);
+    if (fused && X4F_JOB->ready != CPF_READY) {
+        struct odji_rsp nh = { ODJI_MAGIC, CMD_IQ_STREAM_X4, 0u, 0u };
+        usb_send_all(dev, (const uint8_t *)&nh, sizeof(nh));
+        return;
+    }
     if (!zc && n > n_max_copy) n = n_max_copy;
     const uint32_t need = n * 8u, frame_bytes = 16u + need;
     const uint32_t rneed = need * stride;                     /* ring bytes a frame */
@@ -2809,7 +2841,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     }
 
     usb_tx_pool_upgrade(dev);
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_X4, n, frames * frame_bytes + 64u };
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_X4, n, frames * (fused ? 16u + n * 4u : frame_bytes) + 64u };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto x4_stop;
     {
         REG32(0xE000EDFCu) |= (1u << 24);           /* DEMCR.TRCENA */
@@ -2824,7 +2856,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
         const int fastbuf = g_x4_fast && frame_bytes <= X4_FAST_LEN;
         uint8_t *const buf = fastbuf ? g_x4_fast : (uint8_t *)(uintptr_t)X4_FRAME_BUF;
         uint32_t rd = (wr - X4_RING_BASE) & ~31u;
-        if (zc) rd -= rd % rneed;                   /* frames on the ring's own grid: none crosses the wrap */
+        if (zc && !fused) rd -= rd % rneed;         /* frames on the ring's own grid: none crosses the wrap */
         uint32_t sent = 0u, lost = 0u, lost_all = 0u, max_back = 0u;
         uint32_t stalls = 0u, run = 0u, spins = 0u, copy_cyc = 0u, usb_cyc = 0u, ok = 1u;
         const uint32_t c_start = DWT_CYCCNT_REG;
@@ -2846,7 +2878,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
              * read by the controller behind rd, so the margin starts at half the ring */
             if (avail > (zc ? X4_RING_LEN / 2u : (X4_RING_LEN * 3u) / 4u)) {
                 uint32_t nrd = (wo + X4_RING_LEN - X4_RING_LEN / 4u) % X4_RING_LEN;
-                if (zc) nrd -= nrd % rneed;
+                if (zc && !fused) nrd -= nrd % rneed;
                 const uint32_t navail = (wo >= nrd) ? (wo - nrd) : (X4_RING_LEN - nrd + wo);
                 lost += (avail - navail) / (8u * stride);
                 rd = nrd;
@@ -2877,7 +2909,26 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
             stalls = 0u;
             run++;
             const uint32_t c0 = DWT_CYCCNT_REG;
-            if (zc) {
+            if (fused) {
+                /* rd is on 32 bytes, so the sample position on 4 */
+                const uint32_t rec_w = 2u * stride, ring_n = X4_RING_LEN / (8u * stride);
+                const uint32_t fb = CPF_OUT + (sent % X4F_BUFS) * (X4F_N * 4u);
+                uint32_t pos = rd / (8u * stride);
+                for (uint32_t k = 0u; k < n; k += 1024u) {
+                    if (x4f_job(pos, ring_n, rec_w, fb + k * 4u, sent == 0u && k == 0u, cpt) < 0) { ok = 0u; break; }
+                    pos += 1024u; if (pos >= ring_n) pos -= ring_n;
+                }
+                if (!ok) break;
+                rd += rneed; if (rd >= X4_RING_LEN) rd -= X4_RING_LEN;
+                uint32_t *zh = g_x4_hdr[sent & 15u];
+                zh[0] = X4_MAGIC; zh[1] = sent; zh[2] = lost; zh[3] = n;
+                lost_all += lost; lost = 0u;
+                const uint32_t z1 = DWT_CYCCNT_REG;
+                copy_cyc += z1 - c0;
+                if (((sent == 0u || zh[2] != 0u) && x4_zc_send(dev, (const uint8_t *)zh, 16u) < 0) ||
+                    x4_zc_send(dev, (const uint8_t *)(uintptr_t)fb, n * 4u) < 0) { ok = 0u; break; }
+                usb_cyc += DWT_CYCCNT_REG - z1;
+            } else if (zc) {
                 uint32_t *zh = g_x4_hdr[sent & 15u];
                 zh[0] = X4_MAGIC; zh[1] = sent; zh[2] = lost; zh[3] = n;
                 lost_all += lost; lost = 0u;
@@ -2927,6 +2978,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
             }
         }
         const uint32_t all_cyc = DWT_CYCCNT_REG - c_start;
+        if (fused) X4F_JOB->active = 0u;
         if (zc) { VTASK_DELAY(2); usb_zc_restore(dev); }
         x4_cache(0);
         REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
@@ -3212,56 +3264,6 @@ static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
     return (int)sent;
 }
 
-/* Read-bandwidth micro-benchmarks (results only, no side effects). */
-static __attribute__((noinline)) uint32_t membench_read(const uint32_t *p, uint32_t len, uint32_t mode)
-{
-    uint32_t acc = 0u;
-    uint32_t n = len >> 5; /* 32 B per iteration */
-    if (n == 0u) return 0u;
-    if (mode == 1u) {
-        __asm__ volatile(
-            "1:\n\t"
-            "ldmia %[p]!, {r3, r4, r5, r6}\n\t"
-            "ldmia %[p]!, {r7, r8, r9, r10}\n\t"
-            "add   %[a], %[a], r3\n\t"
-            "add   %[a], %[a], r7\n\t"
-            "subs  %[n], %[n], #1\n\t"
-            "bne   1b\n\t"
-            : [p] "+r"(p), [a] "+r"(acc), [n] "+r"(n)
-            : : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "cc", "memory");
-    } else if (mode == 2u) {
-        __asm__ volatile(
-            "1:\n\t"
-            "ldr   r3, [%[p]], #16\n\t"
-            "ldr   r7, [%[p]], #16\n\t"
-            "add   %[a], %[a], r3\n\t"
-            "add   %[a], %[a], r7\n\t"
-            "subs  %[n], %[n], #1\n\t"
-            "bne   1b\n\t"
-            : [p] "+r"(p), [a] "+r"(acc), [n] "+r"(n)
-            : : "r3", "r7", "cc", "memory");
-    } else {
-        __asm__ volatile(
-            "1:\n\t"
-            "ldmia %[p]!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t"
-            "add   %[a], %[a], r3\n\t"
-            "add   %[a], %[a], r7\n\t"
-            "subs  %[n], %[n], #1\n\t"
-            "bne   1b\n\t"
-            : [p] "+r"(p), [a] "+r"(acc), [n] "+r"(n)
-            : : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "cc", "memory");
-    }
-    return acc;
-}
-
-static int membench_addr_ok(uint32_t a, uint32_t len)
-{
-    uint32_t e = a + len;
-    if (e < a) return 0;
-    if (a >= 0x61100000u && e <= 0x61200000u) return 1; /* LK-SRAM + hook .bss */
-    if (a >= 0x73000000u && e <= 0x73400000u) return 1; /* SHARERAM (MPU R12) */
-    return 0;
-}
 
 static void send_rsp(void *dev, uint32_t cmd, uint32_t status,
                      const void *payload, uint32_t len)
@@ -3632,24 +3634,6 @@ static void odji_sdr_task(void *arg)
         case CMD_STREAM_STATS: {
             send_rsp(opened, CMD_STREAM_STATS, 0u, g_stream_stats, sizeof(g_stream_stats));
             g_gap_max[0] = 0u; g_gap_max[1] = 0u;
-            break;
-        }
-        case CMD_MEMBENCH: {
-            uint32_t addr = req->a0 & ~31u;
-            uint32_t len  = req->a1 & ~31u;
-            uint32_t res[4] = { 0u, 0u, 0u, req->a2 };
-            if (len == 0u || !membench_addr_ok(addr, len)) {
-                send_rsp(opened, CMD_MEMBENCH, 0xe0000004u, res, sizeof(res));
-                break;
-            }
-            REG32(0xE000EDFCu) |= (1u << 24); /* DEMCR.TRCENA */
-            REG32(0xE0001000u) |= 1u;         /* DWT_CTRL.CYCCNTENA */
-            uint32_t t0 = XTASK_GET_TICK();
-            uint32_t c0 = REG32(0xE0001004u);
-            res[2] = membench_read((const uint32_t *)(uintptr_t)addr, len, req->a2);
-            res[0] = REG32(0xE0001004u) - c0;
-            res[1] = XTASK_GET_TICK() - t0;
-            send_rsp(opened, CMD_MEMBENCH, 0u, res, sizeof(res));
             break;
         }
         case CMD_SET_RX_GAIN: {

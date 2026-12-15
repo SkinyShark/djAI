@@ -21,5 +21,6 @@ void fm_cvbs_x4_reset(fm_cvbs_x4_t *s);
 uint32_t fm_cvbs_x4_to_bb(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int8_t *bb);
 uint32_t fm_cvbs_x4_to_bb_plain(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int8_t *bb);   /* the same without NEON (tests) */
 uint32_t fm_cvbs_x4_front(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int16_t *f_re, int16_t *f_im);
+void fm_cvbs_x4_split(const int8_t *iq, uint32_t n, int16_t *f_re, int16_t *f_im);
 void fm_cvbs_x4_back(int16_t prev[2], int16_t *f_re, int16_t *f_im, uint32_t n, int8_t *bb);
 #endif

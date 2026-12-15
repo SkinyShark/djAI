@@ -364,6 +364,46 @@ cmd_setup() {
     lk_send_cmd "mc 0x61128000 0x51000 $copy_hex" 250000 >/dev/null
     lk_send_cmd "mw $OMC_SLOT 0x00051001" 200000 >/dev/null
 
+    # Four-receiver combining on the radio's second core (set-x4 4): its image into unused CP ITCM, the
+    # mailbox cleared, the CP's idle loop turned into a branch to it. Only on the firmware whose idle
+    # loop is the expected word; skipped with $ODJI_DIR/no_cp_fuse or without the image.
+    CP_BIN="$VENDOR_ODJI/s2_cp_fuse.bin"
+    [ -f "$CP_BIN" ] || CP_BIN="$ODJI_DIR/s2_cp_fuse.bin"
+    if [ -f "$CP_BIN" ] && [ ! -f "$ODJI_DIR/no_cp_fuse" ]; then
+        idle="$(lk_send_cmd "dw 0x70004118 1" 200000)"
+        if printf '%s' "$idle" | grep -qi "e7fdbf30"; then
+            cp_len_hex="$(printf '0x%x' "$(wc -c < "$CP_BIN" | tr -d ' ')")"
+            out="$(DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbdownload "$CP_BIN" 2>&1)"
+            if printf '%s' "$out" | grep -q OKAY && lk_sync_prompt; then
+                lk_send_cmd "mc 0x61128000 0x7006e500 $cp_len_hex" 250000 >/dev/null
+                first="$(od -A n -t x4 -N 4 "$CP_BIN" | tr -d ' ')"
+                if lk_send_cmd "dw 0x7006e500 1" 200000 | grep -qi "$first"; then
+                    off=0
+                    while [ "$off" -lt 56 ]; do
+                        lk_send_cmd "mw $(printf '0x%x' $((0x733bc000 + off))) 0x00000000" 60000 >/dev/null
+                        off=$((off + 4))
+                    done
+                    # park the CP on 0x4118 (b .) first: a single 32-bit store of the branch could be taken half-written
+                    lk_send_cmd "mw 0x70004118 0xe7fde7fe" 60000 >/dev/null
+                    usleep 20000 2>/dev/null || sleep 1
+                    lk_send_cmd "mw 0x70004118 0xb9f2f06a" 60000 >/dev/null
+                    if lk_send_cmd "dw 0x70004118 1" 200000 | grep -qi "b9f2f06a"; then
+                        log_msg "second-core combiner loaded ($cp_len_hex bytes)"
+                    else
+                        log_msg "warning: CP idle branch not confirmed"
+                    fi
+                else
+                    log_msg "warning: CP image readback mismatch, second core left stock"
+                fi
+            else
+                log_msg "warning: CP image download failed: $out"
+                lk_sync_prompt
+            fi
+        else
+            log_msg "CP idle word not the expected one ($idle): second core left stock"
+        fi
+    fi
+
     # Expand L1C calibrated Band 4 in volatile RAM to 5470.5-5969.5 MHz (RX only)
     popup_set "SETUP" "80" "SETTING UP ANALOG RF..." "EXPANDING 5.8 GHZ ANALOG RX BAND"
     pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 250000)"

@@ -31,6 +31,8 @@ arm-none-eabi-nm s2_ap_hook.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 arm-none-eabi-gcc $CFLAGS -DTARGET_G3_1400 -T s2_ap_hook.ld s2_ap_hook.c -o s2_ap_hook_g3.elf
 arm-none-eabi-objcopy -O binary s2_ap_hook_g3.elf s2_ap_hook_g3.bin
 echo "Built s2_ap_hook_g3.bin ($(fsize s2_ap_hook_g3.bin) bytes)"
+sh cpfuse/build_cp.sh
+cp cpfuse/cp_fuse.bin s2_cp_fuse.bin
 
 arm-none-eabi-nm s2_ap_hook_g3.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 

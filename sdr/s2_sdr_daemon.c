@@ -500,6 +500,9 @@ static volatile u32 g_gapfill = 1u;
  * down by half a line at the field rate (measured in a DVR clip: +-0.6..0.75 canvas px frame to frame).
  * The blit shifts field A and B by -/+ g_bob_q8/256 line (set-bob N, 0 = off). */
 static volatile s32 g_bob_q8 = -64;   /* sign measured: -64 = 0.10 px mean shift, +64 = 0.83, 0 = 0.25-0.44 */
+/* blit softening across the two fields (set-vsoft 0/1): OSD edges that sit on a line of one field only no
+ * longer blink at the field rate */
+static volatile s32 g_vsoft = 1;
 static volatile u32 g_fill_byte;      /* 0x100 | raw int8 blank level once a strip has measured it */
 #define FM_FLAG_GAP_FILL 8192u
 #define FM_FLAG_ANT_DIV  32768u   /* hook switches between the two chains of a pair on an envelope fade */
@@ -3264,7 +3267,10 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
 #define X4L_N      7680u                 /* records a frame: 60 KiB, sent straight from the hook's ring (12 a ring) */
 #define X4L_URBS   48u
 #define X4L_BUFLEN (16u + X4L_N * 8u + 64u)  /* a request reads at +16: the records of a frame, a header before them goes to 0 */
-#define X4L_FRAMES 25600u                /* frames a stream: 5 s (the hook waits up to 0.6 s for two radio windows at each start) */
+/* set-x4 4: the four receivers combined on the radio's second core; a frame is X4F_N samples of int16 I/Q
+ * (Im << 16 | Re), the phase steps taken here as with the raw stream */
+#define X4F_N      4096u
+#define X4L_FRAMES 65000u                /* frames a stream: 32.5 s. Each start costs up to 0.6 s while the hook waits for two radio windows, a dropped stretch of picture; more frames would overflow the 32-bit reply length */
 static volatile u32 g_x4_live = 0u;
 static fm_cvbs_x4_t g_x4l;
 static int g_x4l_reset = 1;
@@ -3322,6 +3328,7 @@ typedef struct {
     u32 n, lost, seam;
     int16_t f_re[X4L_N + 8], f_im[X4L_N + 8];
     const int8_t *src;                    /* the frame's records, in the USB request's buffer */
+    u32 fused;                            /* src is combined int16 I/Q (set-x4 4), not four receivers' records */
     struct usbdevfs_urb *urb;             /* that request: the stream thread sends it out again after the front half */
 } x4q_slot_t;
 static x4q_slot_t g_x4q[X4Q_N] __attribute__((aligned(64)));
@@ -3354,7 +3361,8 @@ static void x4_front_main(void)
         x4q_slot_t *q = &g_x4q[m % X4Q_N];
         u64 t0, t1;
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
-        q->n = fm_cvbs_x4_front(&g_x4l, q->src, q->n, q->f_re, q->f_im);
+        if (q->fused) fm_cvbs_x4_split(q->src, q->n, q->f_re, q->f_im);
+        else q->n = fm_cvbs_x4_front(&g_x4l, q->src, q->n, q->f_re, q->f_im);
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
         g_x4l_comb_tk += t1 - t0;
         __atomic_store_n(&g_x4q_mid, m + 1u, __ATOMIC_RELEASE);
@@ -3478,13 +3486,21 @@ static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
     if (g_x4l_reset) { x4q_drain(); fm_cvbs_x4_reset(&g_x4l); g_x4l_reset = 0; }
     g_x4q_seam = 1u;
     u32 x4_carry = 0u;          /* records dropped on a full queue, passed on as lost */
-    const u32 frames = X4L_FRAMES;
-    struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_X4, frames, 15u, X4L_N, 1u };
+    const u32 fused = g_x4_live == 4u;
+    const u32 frames = fused ? X4L_FRAMES * (X4L_N / 1024u) / (X4F_N / 1024u) : X4L_FRAMES;
+    const u32 rec_b = fused ? 4u : 8u, plen = fused ? X4F_N * 4u : X4L_N * 8u;
+    struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_X4, frames > 0xffffu * 16u ? 0xffffu * 16u : frames, 15u,
+                            fused ? X4F_N : X4L_N, fused ? 9u : 1u };
     if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) { stream_fail_log("x4 req", -1); return -1; }
     if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) { stream_fail_log("x4 hdr", -1); return -1; }
     g_stream_hdr_us = now_us();
     g_arr_bnd = 1;
     if (rsp->magic != ODJI_MAGIC || rsp->cmd != CMD_IQ_STREAM_X4) { stream_fail_log("x4 hdrbad", (s64)rsp->cmd); return -1; }
+    if (fused && rsp->status == 0u) {   /* the second core's image is not running */
+        sys_write(1, "[x4] combined stream refused: second-core image not loaded, back to set-x4 2\n", 78);
+        g_x4_live = 2u; g_x4l_reset = 1;
+        return -1;
+    }
     u32 sub = 0u, queued = 0u, seq = 0u, done = 0u, have_h = 0u, got_st = 0u, hold[4] = { 0 };
     u32 st[16];
     int ok = 1;
@@ -3548,8 +3564,8 @@ static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             }
             continue;
         }
-        if (!have_h && alen == X4L_N * 8u && ub[0] != X4L_MAGIC) {   /* sent without its header */
-            hold[0] = X4L_MAGIC; hold[1] = seq; hold[2] = 0u; hold[3] = X4L_N; have_h = 1u;
+        if (!have_h && alen == plen && ub[0] != X4L_MAGIC) {   /* sent without its header */
+            hold[0] = X4L_MAGIC; hold[1] = seq; hold[2] = 0u; hold[3] = plen / rec_b; have_h = 1u;
         }
         if (have_h && ub[0] != X4L_MAGIC) {
             fh = ub - 4;
@@ -3557,7 +3573,7 @@ static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             alen += 16u;
         }
         have_h = 0u;
-        if (alen < 16u || fh[0] != X4L_MAGIC || fh[3] < 64u || fh[3] > X4L_N || alen < 16u + fh[3] * 8u) {
+        if (alen < 16u || fh[0] != X4L_MAGIC || fh[3] < 64u || fh[3] > X4L_N || alen < 16u + fh[3] * rec_b) {
             g_x4l_bad++; ok = 0; break;
         }
         if (fh[1] != seq) g_x4l_bad++;
@@ -3575,6 +3591,7 @@ static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
                 q->src = (const int8_t *)(const void *)(fh + 4);
                 q->urb = u; held = 1;
                 q->n = fh[3];
+                q->fused = fused;
                 q->lost = x4_carry + fh[2];
                 q->seam = g_x4q_seam;
                 x4_carry = 0u; g_x4q_seam = 0u;
@@ -3883,7 +3900,7 @@ static int p2_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
 static int stream_epoch(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3, struct odji_rsp *rsp, u32 tmo)
 {
     if (g_x4_live) {
-        if ((g_x4_live != 2u ? p2_stream_epoch(fd, rsp, tmo) : x4_stream_epoch(fd, rsp, tmo)) == 0) { g_x4l_fail = 0u; return 0; }
+        if ((g_x4_live == 2u || g_x4_live == 4u ? x4_stream_epoch(fd, rsp, tmo) : p2_stream_epoch(fd, rsp, tmo)) == 0) { g_x4l_fail = 0u; return 0; }
         if (++g_x4l_fail >= 3u) {
             g_x4_live = 0u;
             sys_write(1, "[x4] live off: the hook does not serve the four-receiver stream\n", 64);
@@ -4295,6 +4312,7 @@ static void demod_worker_main(void)
                 if (is_last_st) {
                     /* publish the field anyway (old content in the failed bands) so the display
                      * cadence and the DVR/live output stay at the field rate */
+                    g_demod.blit_vsoft = g_vsoft;
                     g_demod.blit_yoff_q8 = is_pal ? ((next_field_l > 312.5) ? -(g_bob_q8 * 3) / 2 : (g_bob_q8 * 3) / 2)
                                           : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
                     render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, g_pipe_dbm, cur_ant,
@@ -4390,6 +4408,7 @@ static void demod_worker_main(void)
                 stream_vsync_abs = (double)win_start + v_rel;
             }
             if (next_slice == 0) next_field_l = g_demod.tbc_field_lines;
+            g_demod.blit_vsoft = g_vsoft;
             g_demod.blit_yoff_q8 = is_pal ? ((next_field_l > 312.5) ? -(g_bob_q8 * 3) / 2 : (g_bob_q8 * 3) / 2)
                                           : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
             render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
@@ -5861,7 +5880,7 @@ int c_main(int argc, char **argv)
                             sys_write(1, db, (size_t)(bq - db));
                             pipe_pending_reset = 1;
                         } else if (starts_with(line, "set-x4 ")) {
-                            const u32 xv = parse_dec(line + 7), xon = xv > 3u ? 1u : xv;   /* 1: two receivers' phases, 2: all four raw, 3: the best one alone */
+                            const u32 xv = parse_dec(line + 7), xon = xv > 4u ? 1u : xv;   /* 1: two receivers' phases, 2: all four raw, 3: the best one alone, 4: combined on the radio */
                             if (xon != g_x4_live) { g_x4_live = xon; g_x4l_reset = 1; g_x4l_fail = 0u; pipe_pending_reset = 1; }
                         } else if (starts_with(line, "set-prereq ")) {
                             g_prereq_on = parse_dec(line + 11) ? 1 : 0;
@@ -5873,6 +5892,8 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-idle-ms ")) {
                             s32 v = parse_dec(line + 12);
                             g_idle_ms = (v < 0) ? 0u : (v > 1000 ? 1000u : (u32)v);
+                        } else if (starts_with(line, "set-vsoft ")) {
+                            g_vsoft = parse_dec(line + 10) ? 1 : 0;
                         } else if (starts_with(line, "set-bob ")) {
                             s32 v = parse_dec(line + 8);
                             g_bob_q8 = (v < -128) ? -128 : (v > 128 ? 128 : v);

@@ -433,6 +433,22 @@ uint32_t fm_cvbs_x4_front(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int16_
     return n;
 }
 
+/* I/Q already combined on the radio (Re in the low half of each word, Im in the high half) into f_re/f_im from
+ * index 1, as fm_cvbs_x4_front leaves them */
+void fm_cvbs_x4_split(const int8_t *iq, uint32_t n, int16_t *f_re, int16_t *f_im)
+{
+    const int16_t *s = (const int16_t *)(const void *)iq;
+    uint32_t j = 0u;
+#if defined(__aarch64__)
+    for (; j + 8u <= n; j += 8u) {
+        const int16x8x2_t v = vld2q_s16(s + 2u * j);
+        vst1q_s16(f_re + 1 + j, v.val[0]);
+        vst1q_s16(f_im + 1 + j, v.val[1]);
+    }
+#endif
+    for (; j < n; j++) { f_re[1 + j] = s[2u * j]; f_im[1 + j] = s[2u * j + 1u]; }
+}
+
 void fm_cvbs_x4_back(int16_t prev[2], int16_t *f_re, int16_t *f_im, uint32_t n, int8_t *bb)
 {
     f_re[0] = prev[0]; f_im[0] = prev[1];
