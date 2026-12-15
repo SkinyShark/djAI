@@ -5585,6 +5585,10 @@ static inline uint32x4_t neon_blend_u32x4(uint32x4_t a32, uint32x4_t b32, uint8x
 }
 #endif
 
+/* output rows at the top that stay black: the interlace shift (blit_yoff_q8) would let the first picture
+ * line show in one field and not the other, a flickering line at the top edge */
+#define CVBS_TOP_BLANK 3
+
 static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
 {
     (void)slice_id;
@@ -5598,6 +5602,10 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
     if (c->aspect_16_9) {
         for (int y = y0; y < y1; y++) {
             uint32_t *__restrict__ dst = &c->dst_argb[y * c->dst_stride_px];
+            if (y < CVBS_TOP_BLANK) {   /* the field shift moves the top edge by a line: keep it black */
+                for (int x = 0; x < CVBS_OUT_W; x++) dst[x] = 0xff000000u;
+                continue;
+            }
             if (use_bilinear) {
                 int sy_i = (y * (src_h - 1) * 256) / 359 + c->yoff_q8;   /* + interlace field offset */
                 if (sy_i < 0) sy_i = 0; else if (sy_i > (src_h - 1) * 256) sy_i = (src_h - 1) * 256;
@@ -5642,6 +5650,10 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
         const int x0     = (CVBS_OUT_W - draw_w) / 2; /* 80 */
         for (int y = y0; y < y1; y++) {
             uint32_t *__restrict__ dst = &c->dst_argb[y * c->dst_stride_px];
+            if (y < CVBS_TOP_BLANK) {   /* the field shift moves the top edge by a line: keep it black */
+                for (int x = 0; x < CVBS_OUT_W; x++) dst[x] = 0xff000000u;
+                continue;
+            }
             for (int x = 0; x < x0; x++) dst[x] = 0xff000000u;
             uint32_t *__restrict__ mid = dst + x0;
             if (use_bilinear) {
