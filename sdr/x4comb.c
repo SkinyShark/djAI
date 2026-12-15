@@ -433,20 +433,32 @@ uint32_t fm_cvbs_x4_front(fm_cvbs_x4_t *s, const int8_t *rec, uint32_t n, int16_
     return n;
 }
 
-/* I/Q already combined on the radio (Re in the low half of each word, Im in the high half) into f_re/f_im from
- * index 1, as fm_cvbs_x4_front leaves them */
-void fm_cvbs_x4_split(const int8_t *iq, uint32_t n, int16_t *f_re, int16_t *f_im)
+/* I/Q already combined on the radio (Re in the low half of each word, Im in the high half), low-passed with the same
+ * 7 taps as the combined receivers here, into f_re/f_im from index 1, as fm_cvbs_x4_front leaves them */
+uint32_t fm_cvbs_x4_split(fm_cvbs_x4_t *s, const int8_t *iq, uint32_t n, int16_t *f_re, int16_t *f_im)
 {
-    const int16_t *s = (const int16_t *)(const void *)iq;
-    uint32_t j = 0u;
+    if (!s || !iq || n < 64u || n > X4_MAXN) return 0u;
+    const int16_t *v = (const int16_t *)(const void *)iq;
+    const int N = (int)n;
+    int j = 0;
 #if defined(__aarch64__)
-    for (; j + 8u <= n; j += 8u) {
-        const int16x8x2_t v = vld2q_s16(s + 2u * j);
-        vst1q_s16(f_re + 1 + j, v.val[0]);
-        vst1q_s16(f_im + 1 + j, v.val[1]);
+    for (; j + 8 <= N; j += 8) {
+        const int16x8x2_t w = vld2q_s16(v + 2 * j);
+        vst1q_s16(s->y_re + 6 + j, w.val[0]);
+        vst1q_s16(s->y_im + 6 + j, w.val[1]);
     }
 #endif
-    for (; j < n; j++) { f_re[1 + j] = s[2u * j]; f_im[1 + j] = s[2u * j + 1u]; }
+    for (; j < N; j++) { s->y_re[6 + j] = v[2 * j]; s->y_im[6 + j] = v[2 * j + 1]; }
+#if defined(__aarch64__)
+    x4_lp_neon(s, 0, N);
+    x4_lp_c(s, N & ~7, N);
+#else
+    x4_lp_c(s, 0, N);
+#endif
+    for (j = 0; j < N; j++) { f_re[1 + j] = s->f_re[j]; f_im[1 + j] = s->f_im[j]; }
+    for (int t = 0; t < 6; t++) { s->y_re[t] = s->y_re[N + t]; s->y_im[t] = s->y_im[N + t]; }
+    s->primed++;
+    return n;
 }
 
 void fm_cvbs_x4_back(int16_t prev[2], int16_t *f_re, int16_t *f_im, uint32_t n, int8_t *bb)

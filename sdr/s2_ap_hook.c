@@ -2720,28 +2720,93 @@ static int x4_zc_send(void *dev, const uint8_t *src, uint32_t len)
     return 0;
 }
 
-/* The second core combines the four receivers when its image is loaded (cpfuse/, s2_rf_switch.sh): a job of up to
- * 1024 samples through the mailbox, the combined I/Q (Im << 16 | Re) into one of X4F_BUFS frame buffers above the
- * ring, sent from there without a copy. The core's data cache stays off here: the mailbox and output are read
- * straight from RAM. */
+/* SPDX-License-Identifier: AGPL-3.0-or-later (this block: the job pipeline around the second core, see cpfuse/NOTICE)
+ * The second core combines the four receivers when its image is loaded (cpfuse/, s2_rf_switch.sh). The hook hands
+ * chunk i to it and, while it combines that into one output slot, takes the phase of chunk i-1 from the other; the
+ * last chunk of a frame is drained before the frame is sent. The phase bytes (127 = pi) go out as the frame, the
+ * same contract as the radio-side discriminator. Mailbox and slots are cached here (x4_cache): invalidated before
+ * reading, the job cleaned before the core looks. */
 #include "cpfuse/cp_fuse.h"
-#define X4F_N     4096u                       /* samples a frame: 16 KiB */
-#define X4F_BUFS  6u                          /* frames on their way: more than the USB pool has requests */
+#define X4F_N     8192u                       /* phase bytes a frame */
 #define X4F_JOB   ((volatile struct cpf_job *)(uintptr_t)CPF_MAILBOX)
+static struct { uint8_t *fm; uint32_t count, slot, request, next_slot, previous, reset; } g_cpf;
 
-static int x4f_job(uint32_t pos, uint32_t ring_n, uint32_t stride_w, uint32_t out, uint32_t reset, uint32_t cpt)
+static inline void cpf_inv(uint32_t a, uint32_t n) { dcache_invalidate_range(a & ~31u, n + (a & 31u)); }
+static inline void cpf_clean(uint32_t a, uint32_t n)
+{
+    for (uint32_t p = a & ~31u; p < a + n; p += 32u) REG32(SCB_DCCMVAC) = p;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* phase step from prev to cur (Im << 16 | Re each): atan2 of cross and dot, both scaled until the larger one fills
+ * 31 bits, their top 6 bits indexing the 64 x 64 table */
+static void cpf_phase(const uint32_t *iq, uint8_t *fm, uint32_t n, uint32_t *previous)
+{
+    uint32_t prev = *previous;
+    const int8_t *tab = g_atan2_6x6;
+    while (n--) {
+        const uint32_t cur = *iq++;
+        int32_t y, x;
+        uint32_t s;
+        __asm__("smusdx %0, %1, %2" : "=r"(y) : "r"(prev), "r"(cur));
+        __asm__("smuad %0, %1, %2" : "=r"(x) : "r"(prev), "r"(cur));
+        const uint32_t m = (uint32_t)(y ^ (y >> 31)) | (uint32_t)(x ^ (x >> 31));
+        __asm__("clz %0, %1" : "=r"(s) : "r"(m));
+        s -= 1u;
+        *fm++ = (uint8_t)tab[(((uint32_t)x << s) >> 26) | ((((uint32_t)y << s) >> 26) << 6)];
+        prev = cur;
+    }
+    *previous = prev;
+}
+
+static int cpf_wait(uint32_t request, uint32_t cpt)
 {
     volatile struct cpf_job *j = X4F_JOB;
-    j->ring = X4_RING_BASE; j->ring_n = ring_n; j->position = pos; j->count = 1024u;
-    j->stride = stride_w; j->reset = reset; j->out = out; j->active = 1u;
-    const uint32_t req = j->request + 1u;
-    __asm__ volatile("dsb sy" ::: "memory");
-    j->request = req;
-    __asm__ volatile("dsb sy\n\tsev" ::: "memory");
     const uint32_t t0 = DWT_CYCCNT_REG;
-    while (j->done != req)
-        if (DWT_CYCCNT_REG - t0 > cpt) return -1;     /* a job takes ~50 us; a millisecond means the core is gone */
-    return j->error ? -1 : 0;
+    for (;;) {
+        cpf_inv(CPF_MAILBOX, sizeof(struct cpf_job));
+        if (j->done == request) return 0;
+        if (DWT_CYCCNT_REG - t0 > cpt * 100u) return -1;     /* 100 ms */
+    }
+}
+
+static void cpf_phase_pending(void)
+{
+    const uint32_t out = CPF_OUT + g_cpf.slot * (1024u * 4u);
+    cpf_inv(out, g_cpf.count * 4u);
+    cpf_phase((const uint32_t *)(uintptr_t)out, g_cpf.fm, g_cpf.count, &g_cpf.previous);
+    g_cpf.count = 0u;
+}
+
+/* hand count samples at *pos to the second core, then take the phase of the chunk before while it works */
+static int cpf_push(uint32_t ring_n, uint32_t *pos, uint32_t count, uint32_t stride_w, uint8_t *fm, uint32_t cpt)
+{
+    volatile struct cpf_job *j = X4F_JOB;
+    cpf_inv(CPF_MAILBOX, sizeof(struct cpf_job));
+    if (j->ready != CPF_READY || cpf_wait(j->request, cpt) < 0) return -1;
+    if (g_cpf.count && j->error) return -1;
+    const uint32_t slot = g_cpf.next_slot;
+    j->ring = X4_RING_BASE; j->ring_n = ring_n; j->position = *pos; j->count = count;
+    j->stride = stride_w; j->reset = g_cpf.reset; j->out = CPF_OUT + slot * (1024u * 4u); j->active = 1u;
+    const uint32_t request = j->request + 1u;
+    j->request = request;
+    cpf_clean(CPF_MAILBOX, sizeof(struct cpf_job));
+    __asm__ volatile("sev" ::: "memory");
+    g_cpf.reset = 0u;
+    g_cpf.next_slot = slot ^ 1u;
+    if (g_cpf.count) cpf_phase_pending();
+    g_cpf.fm = fm; g_cpf.count = count; g_cpf.slot = slot; g_cpf.request = request;
+    uint32_t next = *pos + count;
+    *pos = next >= ring_n ? next - ring_n : next;
+    return 0;
+}
+
+static int cpf_drain(uint32_t cpt)
+{
+    if (!g_cpf.count) return 0;
+    if (cpf_wait(g_cpf.request, cpt) < 0 || X4F_JOB->error) return -1;
+    cpf_phase_pending();
+    return 0;
 }
 
 static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint32_t n, uint32_t zc_req)
@@ -2759,7 +2824,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     const uint32_t n_max = (zc_req & 1u) ? 65536u / 8u : n_max_copy;
     /* a3 bit 3: combined on the second core; refused (n = 0 in the reply) when its image is not running */
     const int fused = (zc_req & 8u) != 0u;
-    if (fused) { n = X4F_N; zc_req |= 1u; }
+    if (fused) { n = X4F_N; zc_req &= ~1u; }
     if (n == 0u) n = 3000u;
     if (n > n_max) n = n_max;
     n &= ~3u;                                       /* whole 32-byte lines */
@@ -2767,7 +2832,8 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     wait_g3_rx_active(1500u);
     const uint32_t x4_bw = REG32(X4_SCAN_SLOT0_A) >> 16;
     const uint32_t stride = (x4_bw == 5u) ? 2u : 1u;          /* ring records a record sent */
-    const int zc = fused || ((zc_req & 1u) && stride == 1u && (X4_RING_LEN % (n * 8u)) == 0u);
+    const int zc = !fused && (zc_req & 1u) && stride == 1u && (X4_RING_LEN % (n * 8u)) == 0u;
+    if (fused) { g_cpf.count = 0u; g_cpf.next_slot = 0u; g_cpf.previous = 0u; g_cpf.reset = 1u; }
     if (fused && X4F_JOB->ready != CPF_READY) {
         struct odji_rsp nh = { ODJI_MAGIC, CMD_IQ_STREAM_X4, 0u, 0u };
         usb_send_all(dev, (const uint8_t *)&nh, sizeof(nh));
@@ -2841,7 +2907,7 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
     }
 
     usb_tx_pool_upgrade(dev);
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_X4, n, frames * (fused ? 16u + n * 4u : frame_bytes) + 64u };
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_X4, n, frames * (fused ? 16u + n : frame_bytes) + 64u };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto x4_stop;
     {
         REG32(0xE000EDFCu) |= (1u << 24);           /* DEMCR.TRCENA */
@@ -2853,8 +2919,8 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
         cpt = DWT_CYCCNT_REG - cpt;
         if (cpt < 100000u || cpt > 2000000u) cpt = 600000u;
         const int cached = zc ? 0 : x4_cache(1);    /* without the copy the core never reads the ring */
-        const int fastbuf = g_x4_fast && frame_bytes <= X4_FAST_LEN;
-        uint8_t *const buf = fastbuf ? g_x4_fast : (uint8_t *)(uintptr_t)X4_FRAME_BUF;
+        const int fastbuf = g_x4_fast && (fused ? 16u + n : frame_bytes) <= X4_FAST_LEN;
+        uint8_t *const buf = fastbuf ? g_x4_fast : (uint8_t *)(uintptr_t)(fused ? CPF_OUT + 0x2000u : X4_FRAME_BUF);
         uint32_t rd = (wr - X4_RING_BASE) & ~31u;
         if (zc && !fused) rd -= rd % rneed;         /* frames on the ring's own grid: none crosses the wrap */
         uint32_t sent = 0u, lost = 0u, lost_all = 0u, max_back = 0u;
@@ -2912,22 +2978,23 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
             if (fused) {
                 /* rd is on 32 bytes, so the sample position on 4 */
                 const uint32_t rec_w = 2u * stride, ring_n = X4_RING_LEN / (8u * stride);
-                const uint32_t fb = CPF_OUT + (sent % X4F_BUFS) * (X4F_N * 4u);
                 uint32_t pos = rd / (8u * stride);
-                for (uint32_t k = 0u; k < n; k += 1024u) {
-                    if (x4f_job(pos, ring_n, rec_w, fb + k * 4u, sent == 0u && k == 0u, cpt) < 0) { ok = 0u; break; }
-                    pos += 1024u; if (pos >= ring_n) pos -= ring_n;
-                }
-                if (!ok) break;
+                for (uint32_t k = 0u; k < n; k += 1024u)
+                    if (cpf_push(ring_n, &pos, 1024u, rec_w, buf + 16u + k, cpt) < 0) { ok = 0u; break; }
+                if (!ok || cpf_drain(cpt) < 0) { ok = 0u; break; }
                 rd += rneed; if (rd >= X4_RING_LEN) rd -= X4_RING_LEN;
-                uint32_t *zh = g_x4_hdr[sent & 15u];
-                zh[0] = X4_MAGIC; zh[1] = sent; zh[2] = lost; zh[3] = n;
+                uint32_t *fh = (uint32_t *)(void *)buf;
+                fh[0] = X4_MAGIC; fh[1] = sent; fh[2] = lost; fh[3] = n;
                 lost_all += lost; lost = 0u;
-                const uint32_t z1 = DWT_CYCCNT_REG;
-                copy_cyc += z1 - c0;
-                if (((sent == 0u || zh[2] != 0u) && x4_zc_send(dev, (const uint8_t *)zh, 16u) < 0) ||
-                    x4_zc_send(dev, (const uint8_t *)(uintptr_t)fb, n * 4u) < 0) { ok = 0u; break; }
-                usb_cyc += DWT_CYCCNT_REG - z1;
+                if (!fastbuf) {
+                    for (uint32_t a = (uint32_t)(uintptr_t)buf; a < (uint32_t)(uintptr_t)buf + 16u + n; a += 32u)
+                        REG32(SCB_DCCMVAC) = a;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                const uint32_t c1 = DWT_CYCCNT_REG;
+                copy_cyc += c1 - c0;
+                if (usb_send_all(dev, buf, 16u + n) < 0) { ok = 0u; break; }
+                usb_cyc += DWT_CYCCNT_REG - c1;
             } else if (zc) {
                 uint32_t *zh = g_x4_hdr[sent & 15u];
                 zh[0] = X4_MAGIC; zh[1] = sent; zh[2] = lost; zh[3] = n;
@@ -2979,6 +3046,12 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
         }
         const uint32_t all_cyc = DWT_CYCCNT_REG - c_start;
         if (fused) X4F_JOB->active = 0u;
+        uint32_t cp_min = 0u, cp_max = 0u;
+        if (fused) {
+            volatile uint32_t *dg = (volatile uint32_t *)(uintptr_t)CPF_DIAG;
+            cp_min = dg[CPF_D_CYCLES_MIN]; cp_max = dg[CPF_D_CYCLES_MAX];
+            dg[CPF_D_CYCLES_MIN] = 0u; dg[CPF_D_CYCLES_MAX] = 0u;
+        }
         if (zc) { VTASK_DELAY(2); usb_zc_restore(dev); }
         x4_cache(0);
         REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
@@ -2996,9 +3069,9 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
         if (ok) {
             const uint32_t pn = pw_n ? pw_n : 1u;
             uint32_t st[16] = { 0x53544158u /* "XATS" */, sent, lost_all, all_cyc, copy_cyc, usb_cyc, max_back,
-                                (uint32_t)cached | ((uint32_t)fastbuf << 1) | ((uint32_t)zc << 2),
+                                (uint32_t)cached | ((uint32_t)fastbuf << 1) | ((uint32_t)zc << 2) | (cpt << 8),
                                 pw0 / pn, pw1 / pn, pw2 / pn, pw3 / pn,
-                                REG32(X4_RX_TICKS0) - tk0_a, x4_cal,
+                                fused ? cp_min : REG32(X4_RX_TICKS0) - tk0_a, fused ? cp_max : x4_cal,
                                 x4_lim_seen, ctl | (x4_bw << 24) | (x4_swapped << 28) | (x4_held << 29) };
             usb_send_all(dev, (const uint8_t *)st, sizeof(st));
         }
@@ -3019,228 +3092,6 @@ x4_stop:
 }
 #endif
 
-/* Zero-copy continuous raw 16-bit I/Q DMA streamer (CMD_IQ_STREAM_RAW) */
-
-static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
-                              uint32_t bw_code, uint32_t tap_sel)
-{
-    stop_warm_dma_if_active();
-    uint32_t base = get_live_dump_base();
-    if (total_out_bytes == 0u) total_out_bytes = 0x00090000u; /* 576 KiB clean Mode A snapshot default */
-    ant_mask &= 0x0fu;                                        /* RXDFE0..RXDFE3 only */
-    if (ant_mask == 0u)        ant_mask        = 0x04u;       /* ANT2 single-ant default */
-    uint32_t tap = (tap_sel == 2u) ? 0u : 1u;
-
-    const uint32_t n_chains     = popcount4(ant_mask);
-    const uint32_t sample_bytes = n_chains * 4u;              /* 4/8/12/16 B per clean output sample set */
-    const uint32_t align_bytes  = (n_chains == 3u) ? 192u : 64u;
-    total_out_bytes = (total_out_bytes / sample_bytes) * sample_bytes;
-    if (total_out_bytes == 0u) {
-        struct odji_rsp err_hdr = { ODJI_MAGIC, CMD_IQ_STREAM_RAW, 0xe0000004u, 0u };
-        usb_send_all(dev, (const uint8_t *)&err_hdr, sizeof(err_hdr));
-        return;
-    }
-
-#ifdef TARGET_G3_1400
-    if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
-    wait_g3_rx_active(1500u);
-#else
-    if (bw_code >= 1u && bw_code <= 6u) (void)set_bw_code(bw_code);
-#endif
-
-    const uint32_t ring_base = IQ_DUMP_DST;
-    uint32_t ring_len = (IQ_DUMP_MAX < 0x00180000u) ? IQ_DUMP_MAX : 0x00180000u;
-    if (n_chains == 3u) ring_len = (ring_len / 192u) * 192u;
-
-    /* Hardware-verified 64-bit DMA beat format:
-     *  - 1-ant (0x04 or 0x08): 8 B/sample = [ACTIVE_IQ, 0x00000000] -> 2x compaction to 4 B/sample
-     *  - 2-ant (0x0c):        16 B/sample = [A2[k], A3[k-1], A2[k], A3[k]] -> 2x compaction to [A2[k], A3[k]]
-     */
-    const int compact_1ant = (n_chains == 1u) ? 1 : 0;
-    const int compact_2ant = (ant_mask == 0x0cu) ? 1 : 0;
-    const uint32_t hw_stride = compact_2ant ? 16u : (compact_1ant ? 8u : sample_bytes);
-    const uint32_t dma_bytes_needed = (compact_1ant || compact_2ant) ? (total_out_bytes * 2u) : total_out_bytes;
-
-    uint32_t old_wr = REG32(base + 0x5cu);
-
-    /* Arm the DMA capture engine (stock sequence). */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    VTASK_DELAY(2);
-    REG32(base + 0x38u) = 0u;
-    REG32(base + 0x20u) = 0x55aau;
-    REG32(base + 0x24u) = (tap ? 0x00103100u : 0x00123100u);
-    REG32(base + 0x28u) = ring_len;
-    REG32(base + 0x2cu) = ring_base;
-    (void)REG32(base + 0x5cu);
-    REG32(base + 0x5cu) = 0u;
-    REG32(base + 0x30u) = 1u;
-    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
-    REG32(base + 0x30u) = 0u;
-
-    const uint32_t expected_ctl = 1u | (tap << 8) | (ant_mask << 16);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
-
-    /* Wait for DMA write pointer to ACTUALLY move inside the ring (ignore stale old_wr). */
-    uint32_t start_wr = 0u;
-    int dma_started = 0;
-    for (uint32_t w = 0u; w < 200u; w++) {
-        uint32_t cur = REG32(base + 0x5cu);
-        uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
-        if (cur >= ring_base && cur < ring_base + ring_len && (cur != old_wr || dsf > 0u)) {
-            start_wr = cur;
-            dma_started = 1;
-            break;
-        }
-        VTASK_DELAY(1);
-    }
-    if (!dma_started) {
-        struct odji_rsp err_hdr = { ODJI_MAGIC, CMD_IQ_STREAM_RAW, 0xe0000005u, 0u };
-        usb_send_all(dev, (const uint8_t *)&err_hdr, sizeof(err_hdr));
-        goto stop_raw;
-    }
-
-    uint32_t t0 = XTASK_GET_TICK();
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_RAW, t0, total_out_bytes };
-    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto stop_raw;
-
-    /* ---- Mode A: drop-free snapshot (capture-then-drain) when dma_bytes_needed fits the ring ---- */
-    const uint32_t snap_limit = ring_len - 32768u;           /* 32 KiB headroom before wrap */
-    if (dma_bytes_needed <= snap_limit) {
-        uint32_t prev_off = start_wr - ring_base;
-        uint32_t filled   = 0u;
-        uint32_t stalls   = 0u;
-        while (filled < dma_bytes_needed) {
-            if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != expected_ctl)
-                REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;      /* re-assert if a bg task clobbered it */
-            uint32_t wr = REG32(base + 0x5cu);
-            if (wr < ring_base || wr >= ring_base + ring_len) {
-                VTASK_DELAY(1);
-                if (++stalls > 500u) break;
-                continue;
-            }
-            uint32_t cur_off = wr - ring_base;
-            uint32_t delta = (cur_off >= prev_off) ? (cur_off - prev_off)
-                                                   : (ring_len - prev_off + cur_off);
-            prev_off = cur_off;
-            if (delta == 0u) { VTASK_DELAY(1); if (++stalls > 500u) break; continue; }
-            stalls = 0u;
-            filled += delta;
-        }
-        /* Stop DMA BEFORE draining so USB reads completely frozen memory. */
-        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-        REG32(base + 0x38u) = 1u;
-        __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-        VTASK_DELAY(1);
-
-        /* Drain the exact newest contiguous dma_bytes_needed ending at end_off. */
-        uint32_t end_wr  = REG32(base + 0x5cu);
-        uint32_t end_off = (end_wr >= ring_base && end_wr < ring_base + ring_len)
-                               ? (end_wr - ring_base) : prev_off;
-        end_off = (end_off / hw_stride) * hw_stride;
-        uint32_t rd_off = (end_off + ring_len - dma_bytes_needed) % ring_len;
-        dcache_invalidate_ring(ring_base, ring_len, rd_off, dma_bytes_needed);
-        uint32_t out_sent = 0u;
-
-        while (out_sent < total_out_bytes) {
-            uint32_t rem   = total_out_bytes - out_sent;
-            uint32_t chunk = rem < sizeof(g_stream_buf) ? rem : (uint32_t)sizeof(g_stream_buf);
-            if (compact_1ant) {
-                chunk &= ~3u;
-                uint32_t nwords = chunk >> 2;
-                uint32_t *dst = (uint32_t *)g_stream_buf;
-                for (uint32_t k = 0u; k < nwords; k++) {
-                    dst[k] = *(const volatile uint32_t *)(uintptr_t)(ring_base + rd_off);
-                    rd_off += 8u;
-                    if (rd_off >= ring_len) rd_off -= ring_len;
-                }
-                if (usb_send_all(dev, g_stream_buf, chunk) < 0) break;
-            } else if (compact_2ant) {
-                chunk &= ~7u;
-                uint32_t npairs = chunk >> 3;
-                uint32_t *dst = (uint32_t *)g_stream_buf;
-                for (uint32_t k = 0u; k < npairs; k++) {
-                    const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)(ring_base + rd_off);
-                    dst[2u * k]      = src[2]; /* A2[k] */
-                    dst[2u * k + 1u] = src[3]; /* A3[k] */
-                    rd_off += 16u;
-                    if (rd_off >= ring_len) rd_off -= ring_len;
-                }
-                if (usb_send_all(dev, g_stream_buf, chunk) < 0) break;
-            } else {
-                uint32_t contig = ring_len - rd_off;
-                if (chunk > contig) chunk = contig;
-                dcache_invalidate_range(ring_base + rd_off, chunk);
-                if (usb_send_all(dev, (const uint8_t *)(uintptr_t)(ring_base + rd_off), chunk) < 0) break;
-                rd_off += chunk;
-                if (rd_off >= ring_len) rd_off = 0u;
-            }
-            out_sent += chunk;
-        }
-        goto stop_raw;
-    }
-
-    /* ---- Mode B: continuous zero-copy ring-follower for captures larger than the ring ---- */
-    {
-        uint32_t rd_off = ((start_wr - ring_base) / align_bytes) * align_bytes;
-        uint32_t out_sent = 0u, stalls = 0u;
-        uint32_t prev_wr_off = rd_off;
-        const uint32_t hi_water   = (ring_len * 3u) / 4u;
-        const uint32_t resync_lag = ((ring_len / 4u) / align_bytes) * align_bytes;
-        while (out_sent < total_out_bytes) {
-            if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != expected_ctl)
-                REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
-            uint32_t wr = REG32(base + 0x5cu);
-            if (wr < ring_base || wr >= ring_base + ring_len) {
-                VTASK_DELAY(1);
-                if (++stalls > 500u) break;
-                continue;
-            }
-            uint32_t wr_off = ((wr - ring_base) / align_bytes) * align_bytes;
-            uint32_t avail  = (wr_off >= rd_off) ? (wr_off - rd_off) : (ring_len - rd_off + wr_off);
-            if (avail > hi_water) {                          /* overrun: skip ahead cleanly */
-                rd_off = (wr_off + ring_len - resync_lag) % ring_len;
-                rd_off = (rd_off / align_bytes) * align_bytes;
-                avail  = resync_lag;
-            }
-            uint32_t rem  = total_out_bytes - out_sent;
-            uint32_t need = rem < 65536u ? rem : 65536u;     /* 64 KiB bursts matching USB3 URB size */
-            if (avail < need) {
-                if (wr_off == prev_wr_off) {                 /* genuine stall */
-                    VTASK_DELAY(1);
-                    if (++stalls > 500u) break;
-                } else {                                     /* DMA actively filling */
-                    prev_wr_off = wr_off; stalls = 0u;
-                    if (avail < (need / 2u)) VTASK_DELAY(1);
-                }
-                continue;
-            }
-            prev_wr_off = wr_off; stalls = 0u;
-            uint32_t contig = ring_len - rd_off;
-            uint32_t chunk  = need < contig ? need : contig;
-            chunk = (chunk / hw_stride) * hw_stride;
-            if (chunk == 0u) { rd_off = 0u; continue; }
-            dcache_invalidate_range(ring_base + rd_off, chunk);
-            if (usb_send_all(dev, (const uint8_t *)(uintptr_t)(ring_base + rd_off), chunk) < 0) break;
-            rd_off += chunk;
-            if (rd_off >= ring_len) rd_off = 0u;
-            out_sent += chunk;
-        }
-    }
-
-stop_raw:
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-}
 
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
 {
@@ -3609,10 +3460,6 @@ static void odji_sdr_task(void *arg)
         }
         case CMD_IQ_STREAM_I8: {
             run_iq_stream_i8(opened, req->a0, req->a1, req->a2, req->a3);
-            break;
-        }
-        case CMD_IQ_STREAM_RAW: {
-            run_iq_stream_raw(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
 #ifdef TARGET_G3_1400

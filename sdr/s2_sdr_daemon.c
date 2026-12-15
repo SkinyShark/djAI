@@ -3267,9 +3267,9 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
 #define X4L_N      7680u                 /* records a frame: 60 KiB, sent straight from the hook's ring (12 a ring) */
 #define X4L_URBS   48u
 #define X4L_BUFLEN (16u + X4L_N * 8u + 64u)  /* a request reads at +16: the records of a frame, a header before them goes to 0 */
-/* set-x4 4: the four receivers combined on the radio's second core; a frame is X4F_N samples of int16 I/Q
- * (Im << 16 | Re), the phase steps taken here as with the raw stream */
-#define X4F_N      4096u
+/* set-x4 4: the four receivers combined on the radio's second core and the phase taken by the hook; a frame is
+ * X4F_N phase bytes (127 = pi), straight to the decoder */
+#define X4F_N      8192u
 #define X4L_FRAMES 65000u                /* frames a stream: 32.5 s. Each start costs up to 0.6 s while the hook waits for two radio windows, a dropped stretch of picture; more frames would overflow the 32-bit reply length */
 static volatile u32 g_x4_live = 0u;
 static fm_cvbs_x4_t g_x4l;
@@ -3361,7 +3361,11 @@ static void x4_front_main(void)
         x4q_slot_t *q = &g_x4q[m % X4Q_N];
         u64 t0, t1;
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
-        if (q->fused) fm_cvbs_x4_split(q->src, q->n, q->f_re, q->f_im);
+        if (q->fused) {   /* the phase bytes, out of the request's buffer (sent out again after this) */
+            const u64 *s8 = (const u64 *)(const void *)q->src;
+            u64 *d8 = (u64 *)(void *)q->f_re;
+            for (u32 k = 0u; k < q->n / 8u; k++) d8[k] = s8[k];
+        }
         else q->n = fm_cvbs_x4_front(&g_x4l, q->src, q->n, q->f_re, q->f_im);
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
         g_x4l_comb_tk += t1 - t0;
@@ -3397,10 +3401,10 @@ static void x4_back_main(void)
         if (q->lost) x4l_fill(q->lost);
         u64 t0, t1;
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
-        fm_cvbs_x4_back(prev, q->f_re, q->f_im, q->n, (int8_t *)g_x4l_bb);
+        if (!q->fused) fm_cvbs_x4_back(prev, q->f_re, q->f_im, q->n, (int8_t *)g_x4l_bb);
         __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
         g_x4l_back_tk += t1 - t0;
-        bb_ring_push((const u8 *)g_x4l_bb, q->n);
+        bb_ring_push(q->fused ? (const u8 *)q->f_re : (const u8 *)g_x4l_bb, q->n);
         __atomic_store_n(&g_x4q_tail, t + 1u, __ATOMIC_RELEASE);
     }
 }
@@ -3488,7 +3492,7 @@ static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
     u32 x4_carry = 0u;          /* records dropped on a full queue, passed on as lost */
     const u32 fused = g_x4_live == 4u;
     const u32 frames = fused ? X4L_FRAMES * (X4L_N / 1024u) / (X4F_N / 1024u) : X4L_FRAMES;
-    const u32 rec_b = fused ? 4u : 8u, plen = fused ? X4F_N * 4u : X4L_N * 8u;
+    const u32 rec_b = fused ? 1u : 8u, plen = fused ? X4F_N : X4L_N * 8u;
     struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_X4, frames > 0xffffu * 16u ? 0xffffu * 16u : frames, 15u,
                             fused ? X4F_N : X4L_N, fused ? 9u : 1u };
     if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) { stream_fail_log("x4 req", -1); return -1; }
@@ -3573,7 +3577,7 @@ static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             alen += 16u;
         }
         have_h = 0u;
-        if (alen < 16u || fh[0] != X4L_MAGIC || fh[3] < 64u || fh[3] > X4L_N || alen < 16u + fh[3] * rec_b) {
+        if (alen < 16u || fh[0] != X4L_MAGIC || fh[3] < 64u || fh[3] > (fused ? X4F_N : X4L_N) || alen < 16u + fh[3] * rec_b) {
             g_x4l_bad++; ok = 0; break;
         }
         if (fh[1] != seq) g_x4l_bad++;
