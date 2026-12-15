@@ -3134,6 +3134,17 @@ static void dec_nice_update(int locked)
  * skip that one decision (settle) instead of stepping twice. */
 static u32 g_agc_settle;
 static volatile u32 g_hdr_pk;   /* mean |IQ| of the last stream header */
+
+/* Stall watch: the radio's receive stream can stop for good while the hook still answers
+ * (seen right at an in-stream gain change: pk 917 -> 0, out=0, no radio reset). A retune does
+ * not bring it back, only switching the radio to digital and back to analog does. The stream
+ * thread notes when a header last carried samples; the main loop switches the radio again when
+ * none came for STALL_S, at growing intervals so a broken radio is not reloaded every minute. */
+static volatile u64 g_rx_alive_us;     /* last stream header with samples in it (pk > 0) */
+static u32 g_stall_tries;              /* re-setups in a row that did not last */
+static u64 g_stall_fix_us;             /* when the last one ran */
+#define STALL_S 5u
+static const u32 STALL_RETRY_S[] = { 0u, 30u, 60u, 120u };
 static void agc_on_header(u32 cur_pk_iq)
 {
     if (g_rf_gain_mode != 0) return;
@@ -3194,6 +3205,8 @@ static int stream_read_one(int fd, u32 cmd, struct odji_rsp *rsp, u32 tmo, const
     if (rsp->magic != ODJI_MAGIC || rsp->cmd != cmd || rsp->len == 0u) { stream_fail_log("hdrbad", (s64)rsp->cmd); return -1; }
     __atomic_store_n(&g_bb_pk_iq,    (rsp->status >> 16) & 0xffffu, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bb_overruns, rsp->status & 0x3fu,           __ATOMIC_RELAXED);
+    if ((rsp->status >> 16) & 0xffffu)          /* the radio delivers samples (noise counts too) */
+        __atomic_store_n(&g_rx_alive_us, g_stream_hdr_us, __ATOMIC_RELAXED);
     if (rsp->status & 0x3fu) {
         g_bb_ovr_total += rsp->status & 0x3fu;  /* single writer (stream thread) */
         g_bb_ovr_streams += 1u;
@@ -5271,6 +5284,48 @@ int c_main(int argc, char **argv)
          * directly into our 1 MiB lock-free circular ring (g_bb_ring) with ZERO blocking FIFO!
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
         if (cur_mode == 1 && fd >= 0) {
+            {   /* stall watch, see g_rx_alive_us */
+                static u64 s_pass_us, s_arm_us;
+                u64 tn = now_us();
+                if (tn - s_pass_us > 1000000ULL) s_arm_us = tn;   /* (re)started: give it time */
+                s_pass_us = tn;
+                u64 alive = __atomic_load_n(&g_rx_alive_us, __ATOMIC_RELAXED);
+                u64 since = alive > s_arm_us ? alive : s_arm_us;
+                if (g_stall_tries && tn - g_stall_fix_us > 120000000ULL) g_stall_tries = 0u;
+                u32 nr = sizeof(STALL_RETRY_S) / sizeof(STALL_RETRY_S[0]);
+                u32 wait_s = STALL_RETRY_S[g_stall_tries < nr ? g_stall_tries : nr - 1u];
+                if (alive && tn - since > (u64)STALL_S * 1000000ULL
+                        && (!g_stall_fix_us || tn - g_stall_fix_us >= (u64)wait_s * 1000000ULL)) {
+                    char m[128], *mp = m;
+                    mp = buf_str(mp, "[watch] analog stream stalled ");
+                    mp = buf_u64(mp, (tn - since) / 1000000ULL);
+                    mp = buf_str(mp, " s: switching the radio to digital and back, try ");
+                    mp = buf_u64(mp, g_stall_tries + 1u); mp = buf_str(mp, "\n");
+                    out_str(m);
+                    g_stall_tries++;
+                    g_stall_fix_us = tn;
+                    pipe_drain();
+                    g_demod_inited = 0;
+                    g_rf_gain_idx = GAIN_STOCK;
+                    g_agc_hi_streak = 0u;
+                    g_agc_low_streak = 0u;
+                    revert_to_stock_digital(&fd);
+                    last_tuned_nf = 0u;
+                    if (ensure_analog_rf_ex(&fd, 1) == 0) {
+                        u32 nf = analog_tune_fresh(fd, cur_freq, &rsp);
+                        last_tuned_nf = nf;
+                        pipe_pending_reset = 1;
+                        g_ant_probe_idx = 0u;
+                        g_ant_probe_rem = (cur_ant == 0u) ? 4u : 0u;
+                        mset(g_psd_peak, 0, sizeof(g_psd_peak));
+                        out_str("[watch] analog radio set up and tuned again\n");
+                    } else {
+                        out_str("[watch] re-setup failed: the radio-lost path takes over\n");
+                    }
+                    s_pass_us = 0u;          /* re-armed: the stream gets STALL_S again */
+                    continue;
+                }
+            }
             if (g_radio_tries && now_us() - g_radio_back_us > 90000000ULL) {
                 out_str("[radio] analog has lasted 90 s since the switch-back: picture is back\n");
                 g_radio_tries = 0u;
