@@ -1,0 +1,13 @@
+sdr/althook: alternative Sparrow2 AP hook for four-antenna reception (all four receivers combined
+on the radio's second core, FM bytes in 32 KiB blocks), with its second-core image.
+Copyright (C) 2026 the DJIGoggles3Analog contributors
+Licensed under the GNU Affero General Public License, version 3 or later (COPYING).
+Parts derived from OpenDJI (MIT, Copyright (c) 2026 LAP87 and contributors) and other MIT and
+AGPL-3.0-or-later sources keep their notices in the files.
+Modified for this project: built with arm-none-eabi-gcc (build_alt.sh, profile header for
+G3 firmware 01.00.1600), the second core writes its output to 0x733ba000 (the AP reads it
+cached there; 0x611f0000 cost ~52 cycles a sample), the CP output region on the AP is
+write-back, CP and AP keep job sums for the bench (diag words 20-23).
+
+The daemon (s2_sdr_daemon.c, alt_* functions) and the loader (s2_rf_switch.sh) use these files
+and the same terms apply to them. Enabled by the file ODJI_DIR/alt_hook.

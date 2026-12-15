@@ -33,6 +33,8 @@ arm-none-eabi-objcopy -O binary s2_ap_hook_g3.elf s2_ap_hook_g3.bin
 echo "Built s2_ap_hook_g3.bin ($(fsize s2_ap_hook_g3.bin) bytes)"
 sh cpfuse/build_cp.sh
 cp cpfuse/cp_fuse.bin s2_cp_fuse.bin
+sh althook/build_alt.sh
+cp althook/s2_ap_hook_alt.bin althook/s2_cp_alt.bin .
 
 arm-none-eabi-nm s2_ap_hook_g3.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 

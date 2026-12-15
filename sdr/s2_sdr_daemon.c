@@ -714,10 +714,48 @@ static int prereq_submit(int fd, const struct odji_req *req)
 
 static int prereq_flush(int fd, u32 tmo);
 
+/* The alternative hook (sdr/althook, loaded instead of ours when ODJI_DIR/alt_hook exists): four receivers
+ * combined on the radio's second core, FM bytes in 32 KiB blocks. Its command numbers from 12 on are not ours,
+ * so those are not sent to it; it needs its L1C layout (CMD 15, 60 bytes) before it tunes or streams. */
+static int g_alt_hook = -1, g_alt_cfg_fd = -1, g_alt_pending = 0;
+static u32 g_alt_tuned = 1u;   /* counts tunes: the setup after a tune runs again */
+static void alt_drain(int fd);
+static int alt_hook_on(void)
+{
+    if (g_alt_hook < 0) {
+        s64 f = sys_open(ODJI_DIR "/alt_hook", O_RDONLY, 0);
+        g_alt_hook = f >= 0;
+        if (f >= 0) sys_close((int)f);
+    }
+    return g_alt_hook;
+}
+static int alt_set_cfg(int fd)
+{
+    u32 m[6 + 15] = { ODJI_MAGIC, 15u, 0u, 0u, 0u, 0u,
+                      0x46434b52u, 2u, 0x71202780u, 0x71203634u, 0x71248f7cu,
+                      0x71286ab0u, 0x71286ab8u, 0x71286abcu, 0x71286ac4u, 0x71286ac8u,
+                      0x00040a00u, 0x08560001u, 0x00000005u, 0x00040a00u, 0x00050856u };
+    struct odji_rsp r;
+    u32 ok = 0u;
+    if (bulk_xfer(fd, EP_OUT, m, sizeof(m), 2000) != (s64)sizeof(m)) return -1;
+    if (bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) != 0 || r.magic != ODJI_MAGIC || r.cmd != 15u) return -1;
+    if (r.len == 4u) bulk_read_exact(fd, (u8 *)&ok, 4u, 1000);
+    return r.status == 0u ? 0 : -1;
+}
+
 static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
                   struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+    if (alt_hook_on()) {
+        if (cmd >= 12u) return -1;
+        if (g_alt_pending) alt_drain(fd);
+        if (cmd == 9u || cmd == 10u) g_alt_tuned++;
+        if (g_alt_cfg_fd != fd) {
+            if (alt_set_cfg(fd) != 0) return -1;
+            g_alt_cfg_fd = fd;
+        }
+    }
     if (g_prereq_stream && prereq_flush(fd, tmo < 3000u ? 3000u : tmo) != 0) return -1;
     /* Any retune / bandwidth change may move L1C to the other RXDFE pair: re-detect before streaming */
     if (cmd == CMD_TUNE_5G || cmd == CMD_RESTORE_DIGITAL || (cmd == CMD_SET_BW && a0 != 5u))
@@ -3901,8 +3939,194 @@ static int p2_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
     return 0;
 }
 
+#define ALT_BLK      32768u
+#define ALT_BLKS     64u
+#define ALT_MAGIC    0x31424b52u
+static u8  g_alt_blk[ALT_BLK] __attribute__((aligned(64)));
+static u8  g_alt_all[ALT_BLKS * ALT_BLK] __attribute__((aligned(64)));
+static u64 g_alt_next, g_alt_lost, g_alt_samp, g_alt_log_us;
+static int g_alt_have;
+static u32 g_alt_refused;
+
+/* one request of the alternative hook: ALT_BLKS blocks of FM bytes, each with a 32-byte header carrying the
+ * absolute index of its first sample; a gap between blocks is lost signal and filled as such */
+/* one setup command to the alternative hook, its answer read and logged */
+static u32 alt_cmd(int fd, u32 cmd, u32 a0)
+{
+    struct odji_req req = { ODJI_MAGIC, cmd, a0, 0u, 0u, 0u };
+    struct odji_rsp r = { 0u, 0u, 0xffffffffu, 0u };
+    u8 pay[64];
+    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
+        bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) == 0 && r.len && r.len <= sizeof(pay))
+        bulk_read_exact(fd, pay, r.len, 1000);
+    char b[80], *bp = b;
+    bp = buf_str(bp, "[alt] cmd "); bp = buf_u64(bp, cmd); bp = buf_str(bp, " status 0x");
+    bp = buf_hex16(bp, r.status >> 16); bp = buf_hex16(bp, r.status & 0xffffu); *bp++ = '\n';
+    sys_write(1, b, (size_t)(bp - b));
+    return r.status;
+}
+
+/* the second core's counters and memory map (as the hook's own receiver reads them), to the log */
+static void alt_cp_status(int fd)
+{
+    {   /* the hook's own profile: cpt blocks samples overruns stalls backlog tot_lo tot_hi inv demod clean usb blkmax cache */
+        struct odji_req req = { ODJI_MAGIC, 21u, 0u, 0u, 0u, 0u };
+        struct odji_rsp r;
+        u32 w[14];
+        if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
+            bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) == 0 && r.len == 56u &&
+            bulk_read_exact(fd, (u8 *)w, 56u, 1000) == 0) {
+            char b[260], *bp = b;
+            bp = buf_str(bp, "[altprof]");
+            for (u32 k = 0u; k < 14u; k++) { *bp++ = ' '; bp = buf_u64(bp, w[k]); }
+            *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+        }
+    }
+    static const u32 at[5] = { 0x611ff000u, 0x611ff040u, 0x611ff100u, 0xe000ed78u, 0xe000ef90u }, nw[5] = { 14u, 24u, 36u, 4u, 4u };
+    for (u32 i = 0u; i < 5u; i++) {
+        struct odji_req req = { ODJI_MAGIC, 2u, at[i], nw[i], 0u, 0u };
+        struct odji_rsp r;
+        u32 w[40];
+        if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req) ||
+            bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) != 0 || r.len != nw[i] * 4u ||
+            bulk_read_exact(fd, (u8 *)w, r.len, 1000) != 0) { out_str("[alt] cp-status read failed\n"); return; }
+        for (u32 j = 0u; j < nw[i]; j += 4u) {
+            char b[120], *bp = b;
+            bp = buf_str(bp, "[altcp] "); bp = buf_hex16(bp, (at[i] + j * 4u) & 0xffffu);
+            for (u32 k = j; k < j + 4u && k < nw[i]; k++) { *bp++ = ' '; bp = buf_hex16(bp, w[k] >> 16); bp = buf_hex16(bp, w[k] & 0xffffu); }
+            *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+        }
+    }
+}
+
+/* the radio main core's MPU regions (RNR selected by a write, RBAR/RASR read), while no stream runs */
+static void alt_ap_mpu(int fd)
+{
+    for (u32 r = 0u; r < 16u; r++) {
+        u32 m[6 + 2] = { ODJI_MAGIC, 8u, 1u, 0u, 0u, 0u, 0xe000ed98u, r };
+        struct odji_rsp rs;
+        if (bulk_xfer(fd, EP_OUT, m, sizeof(m), 2000) != (s64)sizeof(m) ||
+            bulk_read_exact(fd, (u8 *)&rs, sizeof(rs), 3000) != 0) return;
+        if (rs.len) { u8 t[64]; if (rs.len <= 64u) bulk_read_exact(fd, t, rs.len, 1000); }
+        struct odji_req req = { ODJI_MAGIC, 2u, 0xe000ed9cu, 2u, 0u, 0u };
+        u32 w[2] = {0};
+        if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req) ||
+            bulk_read_exact(fd, (u8 *)&rs, sizeof(rs), 3000) != 0 || rs.len != 8u ||
+            bulk_read_exact(fd, (u8 *)w, 8u, 1000) != 0) return;
+        char b[80], *bp = b;
+        bp = buf_str(bp, "[altap] region "); bp = buf_u64(bp, r); *bp++ = ' ';
+        bp = buf_hex16(bp, w[0] >> 16); bp = buf_hex16(bp, w[0] & 0xffffu); *bp++ = ' ';
+        bp = buf_hex16(bp, w[1] >> 16); bp = buf_hex16(bp, w[1] & 0xffffu); *bp++ = '\n';
+        sys_write(1, b, (size_t)(bp - b));
+    }
+    u32 m[6 + 2] = { ODJI_MAGIC, 8u, 1u, 0u, 0u, 0u, 0xe000ed98u, 12u };
+    struct odji_rsp rs;
+    if (bulk_xfer(fd, EP_OUT, m, sizeof(m), 2000) == (s64)sizeof(m)) bulk_read_exact(fd, (u8 *)&rs, sizeof(rs), 3000);
+}
+
+static int alt_send_req(int fd)
+{
+    struct odji_req req = { ODJI_MAGIC, 18u, 3u, 5u, ALT_BLKS * ALT_BLK, 1u | (1u << 13) | (1u << 20) };
+    return bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) ? 0 : -1;
+}
+
+/* a command for the hook while a stream request is queued: read that response away first */
+static void alt_drain(int fd)
+{
+    struct odji_rsp r;
+    g_alt_pending = 0;
+    if (bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) != 0) return;
+    for (u32 left = r.len; left; ) {
+        u32 n = left < ALT_BLK ? left : ALT_BLK;
+        if (bulk_read_exact(fd, g_alt_blk, n, 3000) != 0) return;
+        left -= n;
+    }
+}
+
+static int alt_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
+{
+    if (g_alt_cfg_fd != fd) {
+        g_alt_pending = 0;
+        if (alt_set_cfg(fd) != 0) { stream_fail_log("alt cfg", -1); return -1; }
+        g_alt_cfg_fd = fd;
+    }
+    {   /* after each tune, as the hook's own receiver does: tune held, slow DC cal, search held, 32 KiB USB TX */
+        static u32 s_nf_setup;
+        if (s_nf_setup != g_alt_tuned) {
+            s_nf_setup = g_alt_tuned;
+            alt_cmd(fd, 20u, 1u);
+            alt_cmd(fd, 23u, 1u);
+            alt_cmd(fd, 22u, 1u);
+            alt_cmd(fd, 26u, 32768u);
+        }
+    }
+    {
+        static u32 s_ep;
+        if (++s_ep == 30u) { if (g_alt_pending) alt_drain(fd); alt_cp_status(fd); alt_ap_mpu(fd); }
+    }
+    /* the next request is sent while this one still delivers (as the hook expects), so the stream never stops */
+    if (!g_alt_pending && alt_send_req(fd) != 0) { stream_fail_log("alt req", -1); return -1; }
+    g_alt_pending = 0;
+    const u64 t_req = now_us();
+    if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0 || rsp->magic != ODJI_MAGIC || rsp->cmd != 18u) {
+        stream_fail_log("alt hdr", -1); g_alt_cfg_fd = -1; return -1;
+    }
+    g_stream_hdr_us = now_us();
+    if (rsp->status != 0u || rsp->len != ALT_BLKS * ALT_BLK) {
+        if (rsp->len && rsp->len <= sizeof(g_alt_blk)) bulk_read_exact(fd, g_alt_blk, rsp->len, tmo);
+        if (rsp->status != g_alt_refused) {
+            char b[80], *bp = b;
+            bp = buf_str(bp, "[alt] stream refused, status 0x"); bp = buf_hex16(bp, rsp->status >> 16);
+            bp = buf_hex16(bp, rsp->status & 0xffffu); *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+        }
+        g_alt_refused = rsp->status;
+        return -1;
+    }
+    g_alt_refused = 0u;
+    /* the next request queued now; the whole window read in one pipelined transfer, so USB never waits on us */
+    if (alt_send_req(fd) != 0) { stream_fail_log("alt prefetch", -1); return -1; }
+    g_alt_pending = 1;
+    if (bulk_read_exact(fd, g_alt_all, ALT_BLKS * ALT_BLK, tmo) != 0) { stream_fail_log("alt data", -1); g_alt_pending = 0; g_alt_cfg_fd = -1; return -1; }
+    for (u32 k = 0u; k < ALT_BLKS; k++) {
+        u8 *blk = g_alt_all + k * ALT_BLK;
+        const u32 *h = (const u32 *)(const void *)blk;
+        const u32 ns = h[6];
+        if (h[0] != ALT_MAGIC || ns > ALT_BLK - 32u) { stream_fail_log("alt blk", (s64)h[0]); return -1; }
+        if (!ns) continue;                              /* an empty block carries no position */
+        const u64 abs = (u64)h[2] | ((u64)h[3] << 32);
+        if (!g_alt_have || abs < g_alt_next) {          /* a new stream: the decoder starts over here */
+            __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        } else if (abs > g_alt_next) {
+            const u64 gap = abs - g_alt_next;
+            g_alt_lost += gap;
+            x4l_fill(gap > 2000000u ? 2000000u : (u32)gap);
+        }
+        if (ns) bb_ring_push(blk + 32, ns);
+        g_alt_next = abs + ns; g_alt_have = 1; g_alt_samp += ns;
+    }
+    rsp->status = 0u;
+    g_last_in_us = now_us();
+    const u64 now = now_us();
+    if (now - g_alt_log_us >= 4000000ULL) {
+        char b[220], *bp = b;
+        bp = buf_str(bp, "[alt] samples="); bp = buf_u64(bp, g_alt_samp);
+        bp = buf_str(bp, " hdr_ms="); bp = buf_u64(bp, (g_stream_hdr_us - t_req) / 1000ULL);
+        bp = buf_str(bp, " epoch_ms="); bp = buf_u64(bp, (now - t_req) / 1000ULL);
+        bp = buf_str(bp, " abs="); bp = buf_u64(bp, g_alt_next);
+        bp = buf_str(bp, " lost_pm="); bp = buf_u64(bp, (g_alt_samp + g_alt_lost) ? g_alt_lost * 1000ULL / (g_alt_samp + g_alt_lost) : 0ULL);
+        *bp++ = '\n';
+        sys_write(1, b, (size_t)(bp - b));
+        g_alt_log_us = now; g_alt_samp = g_alt_lost = 0ULL;
+    }
+    return 0;
+}
+
 static int stream_epoch(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3, struct odji_rsp *rsp, u32 tmo)
 {
+    if (alt_hook_on()) return alt_stream_epoch(fd, rsp, tmo);
     if (g_x4_live) {
         if ((g_x4_live == 2u || g_x4_live == 4u ? x4_stream_epoch(fd, rsp, tmo) : p2_stream_epoch(fd, rsp, tmo)) == 0) { g_x4l_fail = 0u; return 0; }
         if (++g_x4l_fail >= 3u) {
@@ -6065,6 +6289,7 @@ int c_main(int argc, char **argv)
             } else {
                 asel = g_auto_ant_idx & 3u;
             }
+            if (alt_hook_on()) { is_probe = 0; asel = 0u; }   /* the alternative hook always combines all four */
             int cur_vmode = g_video_mode;
             {
                 /* 20 MHz needs the full 15.36 MSPS colour path (not FAST B/W) */

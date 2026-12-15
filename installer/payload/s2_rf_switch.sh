@@ -252,6 +252,11 @@ cmd_setup() {
             HOOK_BIN="$VENDOR_ODJI/s2_ap_hook_g3.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$ODJI_DIR/s2_ap_hook_g3.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="/data/local/tmp/s2_ap_hook.bin"
+            # $ODJI_DIR/alt_hook: the alternative hook (sdr/althook) and its second-core image instead
+            if [ -f "$ODJI_DIR/alt_hook" ] && [ -f "$ODJI_DIR/s2_ap_hook_alt.bin" ]; then
+                HOOK_BIN="$ODJI_DIR/s2_ap_hook_alt.bin"
+                ALT_HOOK=1
+            fi
             OMC_CHECK_ADDR="0x894"
             OMC_SLOT="0x898"
             EXPECTED_OMC="0000a625"
@@ -369,6 +374,8 @@ cmd_setup() {
     # loop is the expected word; skipped with $ODJI_DIR/no_cp_fuse or without the image.
     CP_BIN="$VENDOR_ODJI/s2_cp_fuse.bin"
     [ -f "$CP_BIN" ] || CP_BIN="$ODJI_DIR/s2_cp_fuse.bin"
+    CP_MBOX=0x733bc000
+    if [ "${ALT_HOOK:-0}" = 1 ]; then CP_BIN="$ODJI_DIR/s2_cp_alt.bin"; CP_MBOX=0x611ff000; fi
     if [ -f "$CP_BIN" ] && [ ! -f "$ODJI_DIR/no_cp_fuse" ]; then
         idle="$(lk_send_cmd "dw 0x70004118 1" 200000)"
         if printf '%s' "$idle" | grep -qi "e7fdbf30"; then
@@ -380,7 +387,7 @@ cmd_setup() {
                 if lk_send_cmd "dw 0x7006e500 1" 200000 | grep -qi "$first"; then
                     off=0
                     while [ "$off" -lt 56 ]; do
-                        lk_send_cmd "mw $(printf '0x%x' $((0x733bc000 + off))) 0x00000000" 60000 >/dev/null
+                        lk_send_cmd "mw $(printf '0x%x' $((CP_MBOX + off))) 0x00000000" 60000 >/dev/null
                         off=$((off + 4))
                     done
                     # park the CP on 0x4118 (b .) first: a single 32-bit store of the branch could be taken half-written

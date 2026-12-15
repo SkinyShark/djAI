@@ -49,3 +49,5 @@ build-out/
 sdr/cpfuse/cp_fuse.elf
 sdr/cpfuse/cp_fuse.bin
 sdr/s2_cp_fuse.bin
+sdr/s2_ap_hook_alt.bin
+sdr/s2_cp_alt.bin
