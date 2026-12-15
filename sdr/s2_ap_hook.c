@@ -2992,9 +2992,9 @@ static void run_iq_stream_x4(void *dev, uint32_t frames, uint32_t ant_mask, uint
                     __asm__ volatile("dsb sy" ::: "memory");
                 }
                 const uint32_t c1 = DWT_CYCCNT_REG;
-                copy_cyc += c1 - c0;
+                copy_cyc += (c1 - c0) >> 6;
                 if (usb_send_all(dev, buf, 16u + n) < 0) { ok = 0u; break; }
-                usb_cyc += DWT_CYCCNT_REG - c1;
+                usb_cyc += (DWT_CYCCNT_REG - c1) >> 6;
             } else if (zc) {
                 uint32_t *zh = g_x4_hdr[sent & 15u];
                 zh[0] = X4_MAGIC; zh[1] = sent; zh[2] = lost; zh[3] = n;
