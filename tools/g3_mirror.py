@@ -93,6 +93,8 @@ def setup_adb_forward(adb_bin: str, serial: str | None, local_port: int,
     except Exception as exc:
         return False, f"adb failed: {exc}"
 
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout).strip() or "adb devices failed"
     devs = [
         ln.split()[0]
         for ln in r.stdout.splitlines()[1:]
@@ -101,6 +103,10 @@ def setup_adb_forward(adb_bin: str, serial: str | None, local_port: int,
     if not devs:
         return False, "no ADB device detected (plug in Goggles 3 USB-C & run AnalG3N)"
 
+    if serial and serial not in devs:
+        return False, "selected ADB device is not online"
+    if not serial and len(devs) > 1:
+        return False, "multiple ADB devices online; unplug the others or pass --serial"
     target_serial = serial or devs[0]
     try:
         rf = subprocess.run(
@@ -659,6 +665,16 @@ class MirrorClient:
         self._thread.join(timeout=2.5)
 
     def _run(self) -> None:
+        # Keep setup and cleanup on the worker: stop() may time out while
+        # adb is still starting, or setup may never have succeeded at all.
+        self._forwarded = False
+        try:
+            self._receive_loop()
+        finally:
+            if self._forwarded:
+                remove_adb_forward(self.adb_bin, self.serial, self.port)
+
+    def _receive_loop(self) -> None:
         while not self._stop.is_set():
             self._reconnect.clear()
             if self.use_adb and self.adb_bin:
@@ -668,6 +684,9 @@ class MirrorClient:
                     self._stop.wait(1.2)
                     continue
                 self.serial = info
+                self._forwarded = True
+                if self._stop.is_set():
+                    break
 
             self.stats.set_status(False, f"Connecting to {self.host}:{self.port}...")
             sock = None
@@ -1033,8 +1052,6 @@ class MirrorController:
                 self.httpd.server_close()
             except Exception:
                 pass
-        if not self.args.no_adb and self.adb_bin and self.client:
-            remove_adb_forward(self.adb_bin, self.client.serial, self.args.port)
 
 
 def run_interactive(args: argparse.Namespace, ffmpeg_bin: str | None,
@@ -1288,7 +1305,7 @@ def main() -> int:
     ap.add_argument("--web-port", type=int, default=8765, help="Local web dashboard port (default 8765)")
     ap.add_argument("--web", action="store_true", help="Open live dashboard in browser instead of ffplay")
     ap.add_argument("--no-web", action="store_true", help="Disable local web dashboard / OBS MJPEG server")
-    ap.add_argument("--serial", default=None, help="ADB device serial (optional)")
+    ap.add_argument("--serial", default=None, help="ADB device serial (required with multiple online devices)")
     ap.add_argument("--no-adb", action="store_true", help="Skip adb forward (connect directly)")
     ap.add_argument("--headless", action="store_true", help="Record MP4 without opening a viewer window")
     ap.add_argument("--duration", type=float, default=0.0,
