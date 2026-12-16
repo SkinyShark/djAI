@@ -774,6 +774,7 @@ static void alt_level(u8 *p, u32 n)
 /* The second alternative hook (sdr/tghook, loaded instead of ours when ODJI_DIR/tg_hook exists): the 8-bit I/Q of
  * all four receivers over USB, combined here (tghook/mrc4.c, tghook/iqlp.c) as its own receiver does. Its command 15
  * is its stream (ours is the antenna probe), so 15-17 are never sent to it; a command stops a running stream first. */
+#include "tghook/tg_view.h"
 static int g_tg_hook = -1, g_tg_run = 0;
 static void tg_stop(int fd);
 static void tg_gain_idle(int fd, int db);
@@ -1570,7 +1571,8 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     }
 
     if (cvbs_ok) {
-        fm_cvbs_blit_band_640x360_aspect(&g_demod, dst, (int)CANVAS_W, g_aspect_16_9, (int)dy0, (int)dy1);
+        if (g_tg_hook > 0) tgv_blit(dst, (int)CANVAS_W, g_aspect_16_9, (int)dy0, (int)dy1);
+        else fm_cvbs_blit_band_640x360_aspect(&g_demod, dst, (int)CANVAS_W, g_aspect_16_9, (int)dy0, (int)dy1);
     } else {
         /* Authentic real-time FM-demodulated analog static (respecting 4:3 vs 16:9) */
         u32 x0 = g_aspect_16_9 ? 0u : 80u;
@@ -1695,7 +1697,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
      *   bit 3: locked field-complete marker (only when cvbs_ok so Genlock never hunts on snow!)
      *   bit 4: left 4:3 pillarbox hosts live Antenna HUD
      *   bit 5: right 4:3 pillarbox hosts live Antenna HUD */
-    int std_ntsc = cvbs_ok ? ((g_demod.detected_std == CVBS_STD_NTSC) ? 1 : 0)
+    int std_ntsc = g_tg_hook > 0 ? !tgv_pal() : cvbs_ok ? ((g_demod.detected_std == CVBS_STD_NTSC) ? 1 : 0)
                            : (g_locked_ntsc ? 1 : 0);
     u32 sflags = (g_aspect_16_9 ? 0u : 1u) |
                  (is_strip ? 2u : 0u) |
@@ -4208,12 +4210,15 @@ static u32 g_tg_carry;
 static u8 g_tg_stack[65536u] __attribute__((aligned(16)));
 static int g_tg_clean_on;
 static struct iqp_stats g_tg_st;
-static volatile u64 g_tg_busy_tk, g_tg_t_mrc, g_tg_t_lp, g_tg_t_push;
-static u8 g_tg_ph[IQLP_MAX + 16], g_tg_s8[IQLP_MAX + 16];
+static volatile u64 g_tg_busy_tk, g_tg_t_mrc, g_tg_t_lp;
+#define TG_BLKS 64u
+struct tg_blk { u32 n, lost; int gain, fresh; u8 ph[IQLP_MAX + 16]; };
+static struct tg_blk g_tg_blk[TG_BLKS];
+static volatile u32 g_tg_bwr, g_tg_brd;
+static u32 g_tg_blost, g_tg_bdrop; static int g_tg_bfresh;
 static u8 g_tg_lut[IQP_LUT_SIZE];
 static mrc4_t g_tg_m;
 static iqlp_t g_tg_lp;
-static u8 g_tg_prev; static int g_tg_prev_ok;
 static u64 g_tg_samp, g_tg_lost, g_tg_ringlost, g_tg_paused, g_tg_log_us;
 static u32 g_tg_frames, g_tg_pk_max, g_tg_gain;
 static int g_tg_fd_cur = -1;
@@ -4334,29 +4339,62 @@ static void tg_clean(const struct iqp_frame_hdr *h, const u8 *src)
 {
     if (h->lost) {
         g_tg_lost += h->lost;
-        x4l_fill(h->lost > 2000000u ? 2000000u : h->lost);
+        g_tg_blost += h->lost;
         iqlp_reset(&g_tg_lp);                       /* no history across a gap */
-        g_tg_prev_ok = 0;
     }
     const int n = (int)h->n;
     if (n <= 0 || n > IQLP_MAX) return;
     if ((h->fmt & IQP_FMT_MASK) != IQP_FMT_IQ8X4) return;
+    if (h->peak > g_tg_pk_max) g_tg_pk_max = h->peak;
+    if (h->shift >= IQP_GAIN_LEAST) g_tg_gain = h->shift;
+    g_tg_samp += (u64)n;
+    const u32 wr = g_tg_bwr;
+    if (wr - __atomic_load_n(&g_tg_brd, __ATOMIC_ACQUIRE) >= TG_BLKS) {     /* the decoder is behind: a gap for it */
+        g_tg_blost += (u32)n; g_tg_bdrop += (u32)n;
+        iqlp_reset(&g_tg_lp);
+        return;
+    }
+    struct tg_blk *b = &g_tg_blk[wr % TG_BLKS];
     g_tg_m.dc = 3;                                  /* 20 MHz: the bias of the dump's >> 4 and the averaging */
     const u64 ta = cntvct_now();
     mrc4_iq(&g_tg_m, (const int8_t *)(const void *)src, n, iqlp_i(&g_tg_lp), iqlp_q(&g_tg_lp));
     const u64 tb = cntvct_now();
-    iqlp_phase(&g_tg_lp, n, g_tg_lut, g_tg_ph);
-    const u64 tc = cntvct_now();
-    g_tg_t_mrc += tb - ta; g_tg_t_lp += tc - tb;
-    u8 p = g_tg_prev_ok ? g_tg_prev : g_tg_ph[0];
-    for (int k = 0; k < n; k++) { const u8 c = g_tg_ph[k]; g_tg_s8[k] = (u8)(c - p); p = c; }
-    g_tg_prev = p; g_tg_prev_ok = 1;
-    const u64 td = cntvct_now();
-    bb_ring_push(g_tg_s8, (u32)n);
-    g_tg_t_push += cntvct_now() - td;
-    g_tg_samp += (u64)n;
-    if (h->peak > g_tg_pk_max) g_tg_pk_max = h->peak;
-    if (h->shift >= IQP_GAIN_LEAST) g_tg_gain = h->shift;
+    iqlp_phase(&g_tg_lp, n, g_tg_lut, b->ph);
+    g_tg_t_mrc += tb - ta; g_tg_t_lp += cntvct_now() - tb;
+    b->n = (u32)n; b->lost = g_tg_blost; b->fresh = g_tg_bfresh;
+    b->gain = (int)g_tg_gain - IQP_GAIN_LEAST;
+    g_tg_blost = 0u; g_tg_bfresh = 0;
+    __atomic_store_n(&g_tg_bwr, wr + 1u, __ATOMIC_RELEASE);
+    futex_wake(&g_tg_bwr, 1u);
+}
+
+/* ---- the view's decoder (tghook/tg_view.c): a thread of its own, as the view's main thread ---- */
+static u64 g_tg_fields, g_tg_clear, g_tg_dec_tk;
+
+static s32 compute_rssi_dbm(u32 pk_iq);
+static void tg_field(int clear)
+{
+    g_tg_fields++; g_tg_clear += (u64)clear;
+    const u32 band = __atomic_load_n(&g_bb_band, __ATOMIC_RELAXED);
+    const u32 pk = g_tg_pk_max;
+    render_live_video_band(__atomic_load_n(&g_bb_freq, __ATOMIC_RELAXED), BAND_NAMES[band < 11u ? band : 0u],
+                           __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED), compute_rssi_dbm(pk > 2047u ? 2047u : pk),
+                           0u, clear ? 100u : 0u, ++g_shm_seq_counter, 1, NULL, 0u, 0, 1);
+}
+
+static void tg_view_main(void)
+{
+    set_thread_nice(0, -20);
+    for (;;) {
+        const u32 wr = __atomic_load_n(&g_tg_bwr, __ATOMIC_ACQUIRE), rd = g_tg_brd;
+        if (wr == rd) { futex_wait(&g_tg_bwr, wr); continue; }
+        struct tg_blk *b = &g_tg_blk[rd % TG_BLKS];
+        if (b->fresh) tgv_reset();
+        const u64 t0 = cntvct_now();
+        tgv_block(b->ph, (int)b->n, b->lost, b->gain, tg_field);
+        g_tg_dec_tk += cntvct_now() - t0;
+        __atomic_store_n(&g_tg_brd, rd + 1u, __ATOMIC_RELEASE);
+    }
 }
 
 static void tg_clean_main(void)
@@ -4369,8 +4407,8 @@ static void tg_clean_main(void)
         const u32 rs = __atomic_load_n(&g_tg_reset, __ATOMIC_ACQUIRE);
         if (rs != reset_seen) {                         /* a new stream: the decoder starts over here */
             reset_seen = rs;
-            mrc4_reset(&g_tg_m); iqlp_reset(&g_tg_lp); g_tg_prev_ok = 0;
-            __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            mrc4_reset(&g_tg_m); iqlp_reset(&g_tg_lp);
+            g_tg_bfresh = 1; g_tg_blost = 0u;
         }
         const u8 *f = g_tg_ring[rd % TG_RING];
         const u64 t0 = cntvct_now();
@@ -4439,8 +4477,11 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             bp = buf_str(bp, " ref="); bp = buf_u64(bp, (u64)g_tg_m.ref);
             bp = buf_str(bp, " clean_ms_per_s="); bp = buf_u64(bp, g_tg_busy_tk * 1000ULL / cntfrq_hz() / 4ULL); g_tg_busy_tk = 0ULL;
             bp = buf_str(bp, " mrc/lp/push_ms="); bp = buf_u64(bp, g_tg_t_mrc * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/';
-            bp = buf_u64(bp, g_tg_t_lp * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/'; bp = buf_u64(bp, g_tg_t_push * 1000ULL / cntfrq_hz() / 4ULL);
-            g_tg_t_mrc = g_tg_t_lp = g_tg_t_push = 0ULL;
+            bp = buf_u64(bp, g_tg_t_lp * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/'; bp = buf_u64(bp, g_tg_dec_tk * 1000ULL / cntfrq_hz() / 4ULL);
+            bp = buf_str(bp, " fields="); bp = buf_u64(bp, g_tg_fields); bp = buf_str(bp, " clear="); bp = buf_u64(bp, g_tg_clear);
+            bp = buf_str(bp, " decdrop="); bp = buf_u64(bp, g_tg_bdrop);
+            bp = buf_str(bp, tgv_pal() ? " PAL" : " NTSC"); bp = buf_str(bp, tgv_locked() ? " hlock" : " nolock"); bp = buf_str(bp, tgv_color() ? " color" : " bw");
+            g_tg_t_mrc = g_tg_t_lp = g_tg_dec_tk = 0ULL; g_tg_fields = g_tg_clear = 0ULL; g_tg_bdrop = 0u;
             bp = buf_str(bp, " | req: samples="); bp = buf_u64(bp, g_tg_st.samples);
             bp = buf_str(bp, " ticks="); bp = buf_u64(bp, g_tg_st.ticks);
             bp = buf_str(bp, " pack_kc="); bp = buf_u64(bp, g_tg_st.pack_cycles_lo / 1000u);
@@ -4654,6 +4695,7 @@ static s32 compute_rssi_dbm(u32 pk_iq)
 static void demod_worker_main(void)
 {
     g_dec_tid[0] = (s32)sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (tg_hook_on()) tg_view_main();      /* four antennas: the view's decoder, never ours */
     u32    seen_epoch        = 0xffffffffu;
     u32    seen_reset_epoch  = 0u;
     u32    last_vmode        = 0xffffffffu;
