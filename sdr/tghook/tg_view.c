@@ -17,6 +17,7 @@ static fm_cvbs_demod_t D;
 static int g_good, g_bad, g_at;
 static unsigned g_jumps, g_steps;
 static uint32_t g_hsync0;
+unsigned tgv_odd_fields, tgv_lost_events, tgv_odd_after_lost; static int g_lost_recent;
 
 void tgv_reset(void)
 {
@@ -32,6 +33,7 @@ void tgv_reset(void)
 
 static void field_end(void (*field)(int))
 {
+    { const int l = D.lines_last_field, pal = D.out_h == 288; if (pal ? (l != 312 && l != 313) : (l != 262 && l != 263)) { tgv_odd_fields++; if (g_lost_recent) tgv_odd_after_lost++; } g_lost_recent = 0; }
     const unsigned lines = D.hsync_count - g_hsync0;
     const int clear = lines > 200 && g_jumps * 100ull < g_steps * (unsigned long long)NOISE_CLEAR;
     g_jumps = g_steps = 0;
@@ -50,6 +52,7 @@ int tgv_block(uint8_t *ph, int n, uint32_t lost, int gain, void (*field)(int cle
     if (g_bad >= FORGET_AFTER) for (int a = 0; a < 4; a++) offset_forget(a);
     g_jumps += noise_steps(ph, n); g_steps += (unsigned)n;
     int fields = 0;
+    if (lost) { tgv_lost_events++; g_lost_recent = 1; }
     if (lost && fm_cvbs_skip(&D, lost) > 0) { field_end(field); fields++; }
     for (unsigned left = (unsigned)n, k; left; left -= k, ph += k) {
         k = left < PIECE ? left : PIECE;

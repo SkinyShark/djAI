@@ -4389,6 +4389,28 @@ static void tg_field(int clear)
                            0u, clear ? 100u : 0u, ++g_shm_seq_counter, 1, NULL, 0u, 0, 1);
 }
 
+/* DIAG (analog.cmd dump-ph): 2 s of the phases as the decoder gets them -> ODJI_DIR/ph.bin, and where samples were
+ * missing (offset, count) -> ph_lost.bin */
+#define TG_PH_CAP (31u << 20)
+static u8 g_tg_phd[TG_PH_CAP];
+static u32 g_tg_phl[2048][2];
+static volatile u32 g_tg_ph_req;
+static u32 g_tg_ph_n, g_tg_ph_ln;
+static void tg_ph_take(const struct tg_blk *b)
+{
+    if (!__atomic_load_n(&g_tg_ph_req, __ATOMIC_ACQUIRE)) return;
+    if (b->lost && g_tg_ph_ln < 2048u) { g_tg_phl[g_tg_ph_ln][0] = g_tg_ph_n; g_tg_phl[g_tg_ph_ln++][1] = b->lost; }
+    u32 k = b->n; if (k > TG_PH_CAP - g_tg_ph_n) k = TG_PH_CAP - g_tg_ph_n;
+    for (u32 i = 0u; i < k; i++) g_tg_phd[g_tg_ph_n + i] = b->ph[i];
+    g_tg_ph_n += k;
+    if (g_tg_ph_n >= TG_PH_CAP) {
+        write_file_atomic(ODJI_DIR "/ph.tmp", ODJI_DIR "/ph.bin", g_tg_phd, g_tg_ph_n);
+        write_file_atomic(ODJI_DIR "/phl.tmp", ODJI_DIR "/ph_lost.bin", g_tg_phl, g_tg_ph_ln * 8u);
+        g_tg_ph_n = g_tg_ph_ln = 0u;
+        __atomic_store_n(&g_tg_ph_req, 0u, __ATOMIC_RELEASE);
+    }
+}
+
 static void tg_view_main(void)
 {
     set_thread_nice(0, -20);
@@ -4397,6 +4419,7 @@ static void tg_view_main(void)
         if (wr == rd) { futex_wait(&g_tg_bwr, wr); continue; }
         struct tg_blk *b = &g_tg_blk[rd % TG_BLKS];
         if (b->fresh) tgv_reset();
+        tg_ph_take(b);
         const u64 t0 = cntvct_now();
         tgv_block(b->ph, (int)b->n, b->lost, b->gain, tg_field);
         g_tg_dec_tk += cntvct_now() - t0;
@@ -4439,6 +4462,8 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
     if (!g_tg_run) {
         static int built;
         if (!built) { iqp_build_phase_lut(g_tg_lut); built = 1; }
+        static int rt;
+        if (!rt) { rt = 1; set_stream_rt_prio(10); }   /* as the view's reader: late by a few ms, the hook's 3 ms ring overruns */
         if (!g_tg_clean_on) g_tg_clean_on = spawn_worker_thread(tg_clean_main, g_tg_stack + sizeof(g_tg_stack), CLONE_THREAD_FLAGS) > 0;
         __atomic_store_n(&g_tg_reset, g_tg_reset + 1u, __ATOMIC_RELEASE);   /* only this thread writes it */
         g_tg_head = g_tg_pos = g_tg_len = g_tg_have = g_tg_queued = g_tg_out_busy = 0u;
@@ -4500,6 +4525,7 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             bp = buf_str(bp, " win_ms="); bp = buf_u64(bp, (now - g_tg_log_us) / 1000ULL);
             bp = buf_str(bp, " outside_ms="); bp = buf_u64(bp, g_tg_out_us / 1000ULL); bp = buf_str(bp, " max_ms="); bp = buf_u64(bp, g_tg_out_max / 1000ULL);
             bp = buf_str(bp, " ppoll_ms="); bp = buf_u64(bp, g_tg_wait_us / 1000ULL); g_tg_wait_us = 0ULL;
+            { extern unsigned tgv_odd_fields, tgv_lost_events, tgv_odd_after_lost; bp = buf_str(bp, " oddfields="); bp = buf_u64(bp, tgv_odd_fields); bp = buf_str(bp, " lostev="); bp = buf_u64(bp, tgv_lost_events); bp = buf_str(bp, " odd_after_lost="); bp = buf_u64(bp, tgv_odd_after_lost); tgv_odd_fields = tgv_lost_events = tgv_odd_after_lost = 0u; }
             bp = buf_str(bp, " reqs="); bp = buf_u64(bp, g_tg_reqs); bp = buf_str(bp, " restarted="); bp = buf_u64(bp, g_tg_fresh_n); g_tg_reqs = g_tg_fresh_n = 0u;
             g_tg_out_us = g_tg_out_max = 0ULL;
             bp = buf_str(bp, " | req: samples="); bp = buf_u64(bp, g_tg_st.samples);
@@ -6378,6 +6404,8 @@ int c_main(int argc, char **argv)
                             __atomic_store_n(&g_ant_hud, h, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-standard ")) {
                             g_std_override = parse_dec(line + 13);
+                        } else if (starts_with(line, "dump-ph")) {
+                            __atomic_store_n(&g_tg_ph_req, 1u, __ATOMIC_RELEASE);
                         } else if (starts_with(line, "dump-fm")) {
                             /* DIAG: last ~3 NTSC fields of raw 15.36 MSPS FM-S8 (incl. blanking/VBI) -> fmdump.s8 */
                             static u8 s_fm_dump[786432];
