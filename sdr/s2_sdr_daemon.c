@@ -1655,7 +1655,11 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
             p = buf_str(p, ant_chain_name(ant_sel - 1u));
         }
         p = buf_str(p, g_aspect_16_9 ? " 16:9 " : " 4:3 ");
-        if (cvbs_ok) {
+        if (cvbs_ok && g_tg_hook > 0) {
+            p = buf_str(p, tgv_pal() ? "PAL 20M " : "NTSC 20M ");
+            p = buf_str(p, "4ANT ");
+            if (g_live_fps > 0u) { p = buf_u64(p, g_live_fps); p = buf_str(p, "FPS"); }
+        } else if (cvbs_ok) {
             p = buf_str(p, g_demod.detected_std == CVBS_STD_PAL ? "PAL " : "NTSC ");
             p = buf_str(p, g_bw20_on ? "20M " : "10M ");
             if (g_demod.video_mode == CVBS_VMODE_FAST_BW) {
