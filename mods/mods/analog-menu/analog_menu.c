@@ -784,7 +784,8 @@ void am_settings_defaults(am_settings_t *s)
     s->deinterlace = 0;        /* BOB (FAST) */
     s->scan_bands = 1;         /* COMMON 48 */
     s->aspect = 0;             /* 4:3 */
-    s->oled_hz_mode = 2;       /* 100HZ GENLOCK (default on G3; hidden on N3) */
+    s->oled_hz_mode = 1;       /* 100HZ LOW-LAT (default on G3; hidden on N3). GENLOCK switches the panel's
+                                * timing every few seconds; with the analog picture that showed as bars */
     s->antenna = 0;            /* AUTO 4CH */
     s->gain = 0;               /* AUTO */
     s->startup = 0;            /* ALWAYS DIGITAL */

@@ -4395,7 +4395,7 @@ static void tg_field(int clear)
 /* view.c scaler(): its own thread and core; then the daemon's canvas, HUD and recorder */
 static void tg_scale_main(void)
 {
-    set_thread_nice(0, -20);
+    set_thread_nice(0, -10);
     (void)set_thread_affinity(0, 1ULL << 3);
     for (;;) {
         const u32 seq = __atomic_load_n(&g_tg_fseq, __ATOMIC_ACQUIRE);
@@ -4434,7 +4434,10 @@ static void tg_ph_take(const struct tg_blk *b)
 
 static void tg_view_main(void)
 {
-    set_thread_nice(0, -20);
+    /* not real-time (the decoder threads' default): the display's threads (sdr-view, nice -10) then wait on this core and
+     * take 20 ms to put a picture on the panel, over its scan: torn pictures. Their nice. */
+    { int param = 0; (void)sc6(SYS_sched_setscheduler, 0u, 0u, (u64)&param, 0, 0, 0); }
+    set_thread_nice(0, -10);
     (void)spawn_worker_thread(tg_scale_main, g_tg_scale_stack + sizeof(g_tg_scale_stack), CLONE_THREAD_FLAGS);
     for (;;) {
         const u32 wr = __atomic_load_n(&g_tg_bwr, __ATOMIC_ACQUIRE), rd = g_tg_brd;
@@ -4452,7 +4455,7 @@ static void tg_view_main(void)
 static void tg_clean_main(void)
 {
     u32 reset_seen = 0u;
-    set_thread_nice(0, -20);            /* not SCHED_FIFO as its own (that starved the goggles here): CFS, at the decoder's nice */
+    set_thread_nice(0, -10);            /* not SCHED_FIFO as its own (that starved the goggles here): CFS, at the display's nice */
     (void)set_thread_affinity(0, 1ULL << 2);     /* not beside the reader on cpu0 (USB and its interrupts): the decoder helpers' core, idle here */
     for (;;) {
         const u32 wr = __atomic_load_n(&g_tg_wr, __ATOMIC_ACQUIRE), rd = g_tg_rd;
@@ -4537,6 +4540,9 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             bp = buf_str(bp, " peak="); bp = buf_u64(bp, g_tg_pk_max);
             bp = buf_str(bp, " gain_db="); if (g_tg_gain >= IQP_GAIN_ZERO) bp = buf_u64(bp, g_tg_gain - IQP_GAIN_ZERO); else { *bp++ = 45; bp = buf_u64(bp, IQP_GAIN_ZERO - g_tg_gain); }
             bp = buf_str(bp, " ref="); bp = buf_u64(bp, (u64)g_tg_m.ref);
+            /* each antenna's power (smoothed mean of i^2+q^2 over the combiner's samples), so a dead or unplugged one shows */
+            bp = buf_str(bp, " ant_pow=");
+            for (int a = 0; a < 4; a++) { if (a) *bp++ = '/'; bp = buf_u64(bp, g_tg_m.p[a] > 0.0f ? (u64)g_tg_m.p[a] : 0ULL); }
             bp = buf_str(bp, " clean_ms_per_s="); bp = buf_u64(bp, g_tg_busy_tk * 1000ULL / cntfrq_hz() / 4ULL); g_tg_busy_tk = 0ULL;
             bp = buf_str(bp, " mrc/lp/push_ms="); bp = buf_u64(bp, g_tg_t_mrc * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/';
             bp = buf_u64(bp, g_tg_t_lp * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/'; bp = buf_u64(bp, g_tg_dec_tk * 1000ULL / cntfrq_hz() / 4ULL);

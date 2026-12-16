@@ -615,7 +615,7 @@ static int dh_device_supports_100hz(const char *device_prop)
 /* Parse /data/local/tmp/odji/oled-hz.mode ("mode=2" or "2" or keyword). */
 static int dh_parse_oled_mode(const char *text)
 {
-    if (!text || !text[0]) return DH_OLED_100HZ_GENLOCK;
+    if (!text || !text[0]) return DH_OLED_100HZ_FIXED;
     const char *p = strstr(text, "mode=");
     if (p) p += 5;
     else p = text;
@@ -749,7 +749,7 @@ static dh_timing_get_fn g_timing_get;
 static dh_timing_set_fn g_timing_set_sync;
 static dh_wait_vsync_fn g_wait_vsync;
 static volatile int     g_oled_100hz_cap = -1; /* -1 unprobed, 0 unsupported (N3), 1 G3 */
-static volatile int     g_oled_mode      = DH_OLED_100HZ_GENLOCK;
+static volatile int     g_oled_mode      = DH_OLED_100HZ_FIXED;
 static volatile int     g_analog_active  = 0;
 static volatile int     g_analog_is_ntsc = 1; /* start NTSC-safe (fixed 100 Hz 0x78d until locked PAL arrives) */
 static volatile int     g_analog_std_locked = 0;
