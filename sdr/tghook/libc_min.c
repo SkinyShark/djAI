@@ -27,3 +27,7 @@ static double quad(double x, int c)
 }
 double sin(double x) { return quad(x, 0); }
 double cos(double x) { return quad(x, 1); }
+/* for picture.c's tables */
+double floor(double x) { double r; __asm__("frintm %d0, %d1" : "=w"(r) : "w"(x)); return r; }
+long lround(double x) { long r; __asm__("fcvtas %0, %d1" : "=r"(r) : "w"(x)); return r; }
+double fmax(double a, double b) { return a > b ? a : b; }

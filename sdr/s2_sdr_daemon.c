@@ -1561,7 +1561,8 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
 
     /* Always render live video into slot 0 so rolling quarter-field strips [0..90), [90..180),
      * [180..270), [270..360) coexist seamlessly in disjoint raster memory regions (zero tear!). */
-    const u32 slot = 0u;
+    /* four antennas: whole pictures, each into the slot the display is not reading (sdr-view reads in place) */
+    const u32 slot = g_tg_hook > 0 ? (g_shm_slot ^ 1u) : 0u;
     u32 *dst = shm_acquire_slot_buf(slot);
     u32 dy0 = 0u, dy1 = CANVAS_H;
     if (is_strip) {
@@ -4379,14 +4380,34 @@ static void tg_clean(const struct iqp_frame_hdr *h, const u8 *src)
 static u64 g_tg_fields, g_tg_clear, g_tg_dec_tk;
 
 static s32 compute_rssi_dbm(u32 pk_iq);
+static volatile u32 g_tg_fseq;
+static int g_tg_fclear;
+static u8 g_tg_scale_stack[65536u] __attribute__((aligned(16)));
+
 static void tg_field(int clear)
 {
     g_tg_fields++; g_tg_clear += (u64)clear;
-    const u32 band = __atomic_load_n(&g_bb_band, __ATOMIC_RELAXED);
-    const u32 pk = g_tg_pk_max;
-    render_live_video_band(__atomic_load_n(&g_bb_freq, __ATOMIC_RELAXED), BAND_NAMES[band < 11u ? band : 0u],
-                           __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED), compute_rssi_dbm(pk > 2047u ? 2047u : pk),
-                           0u, clear ? 100u : 0u, ++g_shm_seq_counter, 1, NULL, 0u, 0, 1);
+    g_tg_fclear = clear;
+    __atomic_store_n(&g_tg_fseq, g_tg_fseq + 1u, __ATOMIC_RELEASE);
+    futex_wake(&g_tg_fseq, 1u);
+}
+
+/* view.c scaler(): its own thread and core; then the daemon's canvas, HUD and recorder */
+static void tg_scale_main(void)
+{
+    set_thread_nice(0, -20);
+    (void)set_thread_affinity(0, 1ULL << 3);
+    for (;;) {
+        const u32 seq = __atomic_load_n(&g_tg_fseq, __ATOMIC_ACQUIRE);
+        if (!tgv_waiting()) { futex_wait(&g_tg_fseq, seq); continue; }
+        while (tgv_waiting() > 1u) tgv_scale();         /* behind: only the newest is shown */
+        tgv_scale();
+        const u32 band = __atomic_load_n(&g_bb_band, __ATOMIC_RELAXED);
+        const u32 pk = g_tg_pk_max;
+        render_live_video_band(__atomic_load_n(&g_bb_freq, __ATOMIC_RELAXED), BAND_NAMES[band < 11u ? band : 0u],
+                               __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED), compute_rssi_dbm(pk > 2047u ? 2047u : pk),
+                               0u, g_tg_fclear ? 100u : 0u, ++g_shm_seq_counter, 1, NULL, 0u, 0, 1);
+    }
 }
 
 /* DIAG (analog.cmd dump-ph): 2 s of the phases as the decoder gets them -> ODJI_DIR/ph.bin, and where samples were
@@ -4414,6 +4435,7 @@ static void tg_ph_take(const struct tg_blk *b)
 static void tg_view_main(void)
 {
     set_thread_nice(0, -20);
+    (void)spawn_worker_thread(tg_scale_main, g_tg_scale_stack + sizeof(g_tg_scale_stack), CLONE_THREAD_FLAGS);
     for (;;) {
         const u32 wr = __atomic_load_n(&g_tg_bwr, __ATOMIC_ACQUIRE), rd = g_tg_brd;
         if (wr == rd) { futex_wait(&g_tg_bwr, wr); continue; }
