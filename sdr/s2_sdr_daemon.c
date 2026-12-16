@@ -4222,6 +4222,7 @@ static iqlp_t g_tg_lp;
 static u64 g_tg_samp, g_tg_lost, g_tg_ringlost, g_tg_paused, g_tg_log_us;
 static u32 g_tg_frames, g_tg_pk_max, g_tg_gain;
 static int g_tg_fd_cur = -1;
+static u64 g_tg_wait_us;
 
 static int tg_submit(struct usbdevfs_urb *u, u32 ep, void *data, u32 len)
 {
@@ -4250,7 +4251,9 @@ static struct usbdevfs_urb *tg_reap(u32 ms)
         }
         struct pollfd pfd = { g_tg_fd_cur, POLLOUT, 0 };
         struct timespec ts = { (s64)(ms / 1000u), (s64)((ms % 1000u) * 1000000u) };
+        const u64 tw = now_us();
         s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+        g_tg_wait_us += now_us() - tw;
         if (pr == -4) continue;
         if (pr <= 0 || (pfd.revents & ~POLLOUT)) return NULL;
     }
@@ -4401,6 +4404,7 @@ static void tg_clean_main(void)
 {
     u32 reset_seen = 0u;
     set_thread_nice(0, -20);            /* not SCHED_FIFO as its own (that starved the goggles here): CFS, at the decoder's nice */
+    (void)set_thread_affinity(0, 1ULL << 2);     /* not beside the reader on cpu0 (USB and its interrupts): the decoder helpers' core, idle here */
     for (;;) {
         const u32 wr = __atomic_load_n(&g_tg_wr, __ATOMIC_ACQUIRE), rd = g_tg_rd;
         if (wr == rd) { futex_wait(&g_tg_wr, wr); continue; }
@@ -4418,9 +4422,15 @@ static void tg_clean_main(void)
     }
 }
 
+static u64 g_tg_exit_us, g_tg_out_us, g_tg_out_max, g_tg_win_us;
+static u32 g_tg_reqs, g_tg_fresh_n;
 static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
 {
     (void)tmo;
+    {
+        const u64 t = now_us();
+        if (g_tg_exit_us) { const u64 d = t - g_tg_exit_us; g_tg_out_us += d; if (d > g_tg_out_max) g_tg_out_max = d; }
+    }
     g_tg_fd_cur = fd;
     if (!g_tg_run) {
         static int built;
@@ -4442,6 +4452,7 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
     const u32 f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
     const u32 bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : n) + (u32)sizeof(struct iqp_frame_hdr);
     if (bytes > TG_URB_LEN) goto broke;
+    g_tg_reqs++; if (!IQP_STATUS_RESUMED(r.status)) g_tg_fresh_n++;
     if (tg_ask(&g_tg_more) < 0) goto broke;
     for (u32 i = 0u; i < g_tg_q.a0; i++) {
         const u32 wr = g_tg_wr;
@@ -4482,6 +4493,11 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             bp = buf_str(bp, " decdrop="); bp = buf_u64(bp, g_tg_bdrop);
             bp = buf_str(bp, tgv_pal() ? " PAL" : " NTSC"); bp = buf_str(bp, tgv_locked() ? " hlock" : " nolock"); bp = buf_str(bp, tgv_color() ? " color" : " bw");
             g_tg_t_mrc = g_tg_t_lp = g_tg_dec_tk = 0ULL; g_tg_fields = g_tg_clear = 0ULL; g_tg_bdrop = 0u;
+            bp = buf_str(bp, " win_ms="); bp = buf_u64(bp, (now - g_tg_log_us) / 1000ULL);
+            bp = buf_str(bp, " outside_ms="); bp = buf_u64(bp, g_tg_out_us / 1000ULL); bp = buf_str(bp, " max_ms="); bp = buf_u64(bp, g_tg_out_max / 1000ULL);
+            bp = buf_str(bp, " ppoll_ms="); bp = buf_u64(bp, g_tg_wait_us / 1000ULL); g_tg_wait_us = 0ULL;
+            bp = buf_str(bp, " reqs="); bp = buf_u64(bp, g_tg_reqs); bp = buf_str(bp, " restarted="); bp = buf_u64(bp, g_tg_fresh_n); g_tg_reqs = g_tg_fresh_n = 0u;
+            g_tg_out_us = g_tg_out_max = 0ULL;
             bp = buf_str(bp, " | req: samples="); bp = buf_u64(bp, g_tg_st.samples);
             bp = buf_str(bp, " ticks="); bp = buf_u64(bp, g_tg_st.ticks);
             bp = buf_str(bp, " pack_kc="); bp = buf_u64(bp, g_tg_st.pack_cycles_lo / 1000u);
@@ -4494,6 +4510,7 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             g_tg_log_us = now; g_tg_samp = g_tg_lost = g_tg_ringlost = g_tg_paused = 0ULL; g_tg_frames = 0u; g_tg_pk_max = 0u;
         }
     }
+    g_tg_exit_us = now_us();
     return 0;
 broke:
     stream_fail_log("tg stream", -1);
