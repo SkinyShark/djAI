@@ -257,6 +257,12 @@ cmd_setup() {
                 HOOK_BIN="$ODJI_DIR/s2_ap_hook_alt.bin"
                 ALT_HOOK=1
             fi
+            # $ODJI_DIR/tg_hook: the second alternative hook (sdr/tghook), I/Q of all four receivers to the goggles
+            if [ -f "$ODJI_DIR/tg_hook" ] && [ -f "$ODJI_DIR/s2_ap_hook_tg.bin" ]; then
+                HOOK_BIN="$ODJI_DIR/s2_ap_hook_tg.bin"
+                ALT_HOOK=0
+                TG_HOOK=1
+            fi
             OMC_CHECK_ADDR="0x894"
             OMC_SLOT="0x898"
             EXPECTED_OMC="0000a625"
@@ -376,6 +382,7 @@ cmd_setup() {
     [ -f "$CP_BIN" ] || CP_BIN="$ODJI_DIR/s2_cp_fuse.bin"
     CP_MBOX=0x733bc000
     if [ "${ALT_HOOK:-0}" = 1 ]; then CP_BIN="$ODJI_DIR/s2_cp_alt.bin"; CP_MBOX=0x611ff000; fi
+    if [ "${TG_HOOK:-0}" = 1 ]; then CP_BIN=/nonexistent; fi     # it combines on the goggles, not on the second core
     if [ -f "$CP_BIN" ] && [ ! -f "$ODJI_DIR/no_cp_fuse" ]; then
         idle="$(lk_send_cmd "dw 0x70004118 1" 200000)"
         if printf '%s' "$idle" | grep -qi "e7fdbf30"; then
@@ -414,7 +421,10 @@ cmd_setup() {
     # Expand L1C calibrated Band 4 in volatile RAM to 5470.5-5969.5 MHz (RX only)
     popup_set "SETUP" "80" "SETTING UP ANALOG RF..." "EXPANDING 5.8 GHZ ANALOG RX BAND"
     pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 250000)"
-    if printf '%s' "$pre_l1c" | grep -qi "0a8009eb"; then
+    # not with tg_hook: that hook tunes, holds the search and sets the gain itself, on the stock search code
+    if [ "${TG_HOOK:-0}" = 1 ]; then
+        log_msg "tg hook: L1C left stock"
+    elif printf '%s' "$pre_l1c" | grep -qi "0a8009eb"; then
         if [ "$prod" = "e3t_zv902" ]; then
             lk_send_cmd "mw 0x71047078 0x00000000" 60000 >/dev/null
             lk_send_cmd "mw 0x71047084 0x0adf08ec" 60000 >/dev/null
@@ -476,7 +486,8 @@ cmd_setup() {
     log_msg "hooked AP enumerated 2ca3:1020 at $node"
 
     popup_set "SETUP" "92" "SETTING UP ANALOG RF..." "STARTING 5.8 GHZ RF FRONT-END"
-    setprop dji.sdrs_agent_service 1 2>/dev/null || true
+    # tg_hook: the stock radio service stays off while that hook runs (it writes the radio's calibration back)
+    [ "${TG_HOOK:-0}" = 1 ] || setprop dji.sdrs_agent_service 1 2>/dev/null || true
     sleep 3
 
     popup_set "SETUP" "96" "SETTING UP ANALOG RF..." "VERIFYING ANALOG RX LINK"

@@ -35,6 +35,8 @@ sh cpfuse/build_cp.sh
 cp cpfuse/cp_fuse.bin s2_cp_fuse.bin
 sh althook/build_alt.sh
 cp althook/s2_ap_hook_alt.bin althook/s2_cp_alt.bin .
+sh tghook/build_tg.sh
+cp tghook/s2_ap_hook_tg.bin .
 
 arm-none-eabi-nm s2_ap_hook_g3.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 
@@ -46,7 +48,7 @@ if [ -n "$AARCH64_CC" ]; then
         echo "Built s2_usb3_ctl ($(fsize s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -DFMCVBS_PROF -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c x4comb.c
+        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -DFMCVBS_PROF -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c x4comb.c tghook/mrc4.c tghook/iqlp.c tghook/libc_min.c
         echo "Built s2_sdr_daemon ($(fsize s2_sdr_daemon) bytes)"
     fi
     if [ -f fm_cvbs_demod.c ]; then
