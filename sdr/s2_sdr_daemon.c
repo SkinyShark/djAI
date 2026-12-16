@@ -4187,6 +4187,8 @@ static int alt_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
 }
 
 /* ---- tg hook receiver: the reader of its packed stream (as its radio.c), the combining (as its view.c clean()) ---- */
+static inline u64 cntvct_now(void);
+static inline u64 cntfrq_hz(void);
 #include "tghook/iq_pack.h"
 #include "tghook/mrc4.h"
 #include "tghook/iqlp.h"
@@ -4206,6 +4208,7 @@ static u32 g_tg_carry;
 static u8 g_tg_stack[65536u] __attribute__((aligned(16)));
 static int g_tg_clean_on;
 static struct iqp_stats g_tg_st;
+static volatile u64 g_tg_busy_tk, g_tg_t_mrc, g_tg_t_lp, g_tg_t_push;
 static u8 g_tg_ph[IQLP_MAX + 16], g_tg_s8[IQLP_MAX + 16];
 static u8 g_tg_lut[IQP_LUT_SIZE];
 static mrc4_t g_tg_m;
@@ -4339,12 +4342,18 @@ static void tg_clean(const struct iqp_frame_hdr *h, const u8 *src)
     if (n <= 0 || n > IQLP_MAX) return;
     if ((h->fmt & IQP_FMT_MASK) != IQP_FMT_IQ8X4) return;
     g_tg_m.dc = 3;                                  /* 20 MHz: the bias of the dump's >> 4 and the averaging */
+    const u64 ta = cntvct_now();
     mrc4_iq(&g_tg_m, (const int8_t *)(const void *)src, n, iqlp_i(&g_tg_lp), iqlp_q(&g_tg_lp));
+    const u64 tb = cntvct_now();
     iqlp_phase(&g_tg_lp, n, g_tg_lut, g_tg_ph);
+    const u64 tc = cntvct_now();
+    g_tg_t_mrc += tb - ta; g_tg_t_lp += tc - tb;
     u8 p = g_tg_prev_ok ? g_tg_prev : g_tg_ph[0];
     for (int k = 0; k < n; k++) { const u8 c = g_tg_ph[k]; g_tg_s8[k] = (u8)(c - p); p = c; }
     g_tg_prev = p; g_tg_prev_ok = 1;
+    const u64 td = cntvct_now();
     bb_ring_push(g_tg_s8, (u32)n);
+    g_tg_t_push += cntvct_now() - td;
     g_tg_samp += (u64)n;
     if (h->peak > g_tg_pk_max) g_tg_pk_max = h->peak;
     if (h->shift >= IQP_GAIN_LEAST) g_tg_gain = h->shift;
@@ -4353,6 +4362,7 @@ static void tg_clean(const struct iqp_frame_hdr *h, const u8 *src)
 static void tg_clean_main(void)
 {
     u32 reset_seen = 0u;
+    set_thread_nice(0, -20);            /* not SCHED_FIFO as its own (that starved the goggles here): CFS, at the decoder's nice */
     for (;;) {
         const u32 wr = __atomic_load_n(&g_tg_wr, __ATOMIC_ACQUIRE), rd = g_tg_rd;
         if (wr == rd) { futex_wait(&g_tg_wr, wr); continue; }
@@ -4363,7 +4373,9 @@ static void tg_clean_main(void)
             __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         }
         const u8 *f = g_tg_ring[rd % TG_RING];
+        const u64 t0 = cntvct_now();
         tg_clean((const struct iqp_frame_hdr *)(const void *)f, f + sizeof(struct iqp_frame_hdr));
+        g_tg_busy_tk += cntvct_now() - t0;
         __atomic_store_n(&g_tg_rd, rd + 1u, __ATOMIC_RELEASE);
     }
 }
@@ -4425,6 +4437,10 @@ static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
             bp = buf_str(bp, " peak="); bp = buf_u64(bp, g_tg_pk_max);
             bp = buf_str(bp, " gain_db="); if (g_tg_gain >= IQP_GAIN_ZERO) bp = buf_u64(bp, g_tg_gain - IQP_GAIN_ZERO); else { *bp++ = 45; bp = buf_u64(bp, IQP_GAIN_ZERO - g_tg_gain); }
             bp = buf_str(bp, " ref="); bp = buf_u64(bp, (u64)g_tg_m.ref);
+            bp = buf_str(bp, " clean_ms_per_s="); bp = buf_u64(bp, g_tg_busy_tk * 1000ULL / cntfrq_hz() / 4ULL); g_tg_busy_tk = 0ULL;
+            bp = buf_str(bp, " mrc/lp/push_ms="); bp = buf_u64(bp, g_tg_t_mrc * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/';
+            bp = buf_u64(bp, g_tg_t_lp * 1000ULL / cntfrq_hz() / 4ULL); *bp++ = '/'; bp = buf_u64(bp, g_tg_t_push * 1000ULL / cntfrq_hz() / 4ULL);
+            g_tg_t_mrc = g_tg_t_lp = g_tg_t_push = 0ULL;
             bp = buf_str(bp, " | req: samples="); bp = buf_u64(bp, g_tg_st.samples);
             bp = buf_str(bp, " ticks="); bp = buf_u64(bp, g_tg_st.ticks);
             bp = buf_str(bp, " pack_kc="); bp = buf_u64(bp, g_tg_st.pack_cycles_lo / 1000u);
