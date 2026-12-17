@@ -103,6 +103,8 @@ typedef struct {
     /* Predicted-origin coast (strip path): when the top strip's measured vertical sync is
      * unreliable, draw the band on the caller's predicted origin instead of dropping it. */
     int        vcoast_trust;       /* consecutive clean top-strip vertical-sync reads */
+    int        hole_since_vs;      /* a stream hole came after the last measured V-sync: the hook may have
+                                    * filled it short, so the predicted origin is not to be trusted */
     int        vcoast_run;         /* consecutive fields drawn on the prediction */
     cvbs_std_t detected_std;
 
@@ -147,6 +149,9 @@ typedef struct {
     /* Streaming rolling-TBC lock state (exported by full-field & slice TBC) */
     double   tbc_L_exact;
     int      blit_yoff_q8;        /* blit: vertical source offset in 1/256 line (interlace: -/+ 1/4 line per field) */
+    int      blit_vsoft;          /* blit: 1 = each output row the mean of the field half a line above and below:
+                                     * a horizontal edge then moves softly between the two fields instead of
+                                     * showing in one and not the other (flickering OSD edges) */
     int      hole_s, hole_e;      /* strip decode: sample range without RF data (hole_e <= hole_s: none) */
     double   tbc_pred_field_lines; /* strip 0, NTSC: field length the caller predicts (262/263) for a field
                                     * whose V-sync a hole hides; 0 = no prediction, the strip fails instead */
@@ -171,6 +176,26 @@ typedef struct {
     int      pq_lc;           /* chroma blend with the rows above and below 0..128 */
     int      pq_fc;           /* chroma fade towards grey 0..128 */
     int      pq_force[3];     /* CVBS_PQ_FIXED: ly, lc, fc */
+
+    /* Colour hold (tbc_render_segment_band): a band whose burst drowns in noise shortly after a band
+     * with colour keeps the colour of the previous picture on its rows instead of turning grey */
+    int      clr_hold;        /* bands left that may still keep the colour */
+    float    clr_sat;         /* smoothed chroma saturation 0..1 (< 0: none yet) */
+    float    clr_acc;         /* smoothed burst gain correction */
+    uint32_t clr_hist;        /* colour result of the last bands, newest in bit 0 */
+
+    /* Carrier re-centring of the int8 baseband (see fm_cvbs_set_recentre) */
+    int      rc_off;          /* 1 = disabled: the input is decoded as it comes */
+    int      rc_centre;       /* taken off every sample, codes on the 254-code circle (0 = input untouched) */
+    int      rc_valid;        /* rc_tip / rc_offset_* hold an estimate */
+    int      rc_tip;          /* sync-tip code of the input as received */
+    int      rc_offset_codes; /* carrier minus tuned frequency, codes (sync tip against CVBS_RC_SYNC_NOM) */
+    int      rc_offset_khz;   /* the same in kHz */
+    uint32_t rc_switches;     /* centre changes so far */
+    uint32_t rc_zone;         /* sampled values next to the fold since the last decision */
+    uint32_t rc_seen;         /* sampled values since the last decision */
+    uint32_t rc_hist_n;
+    uint32_t rc_hist[254];    /* sparse histogram of the re-centred input since the last decision */
 } fm_cvbs_demod_t;
 
 typedef enum {
@@ -207,6 +232,9 @@ void fm_cvbs_div_combine_i8(fm_cvbs_div_t *s, const int8_t *a, const int8_t *b,
                             int8_t *out, uint32_t count);
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
+/* Carrier re-centring of the int8 FM baseband (on by default). The input stays untouched while
+ * nothing folds over at +/-pi; once it does, the signal centre is taken off every sample. */
+void fm_cvbs_set_recentre(fm_cvbs_demod_t *d, int enable);
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
 void fm_cvbs_set_parfor(fm_cvbs_demod_t *d, fm_cvbs_parfor_fn parfor);

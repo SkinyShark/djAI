@@ -1,0 +1,7 @@
+sdr/cpfuse: four-receiver combining on the Sparrow2's second core
+Copyright (C) 2026 the DJIGoggles3Analog contributors
+Licensed under the GNU Affero General Public License, version 3 or later (COPYING).
+Modified for this project: memory map moved above the DMA ring, output address per job,
+second-core MPU map, build without libc.
+
+The hook (s2_ap_hook.c) and the daemon use these files and the same terms apply to them.

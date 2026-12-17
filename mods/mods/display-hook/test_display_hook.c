@@ -282,7 +282,7 @@ int main(void)
         assert(dh_parse_oled_mode("mode=2\n") == DH_OLED_100HZ_GENLOCK);
         assert(dh_parse_oled_mode("60\n") == DH_OLED_60HZ_ECO);
         assert(dh_parse_oled_mode("genlock\n") == DH_OLED_100HZ_GENLOCK);
-        assert(dh_parse_oled_mode("") == DH_OLED_100HZ_GENLOCK);
+        assert(dh_parse_oled_mode("") == DH_OLED_100HZ_FIXED);
 
         /* Timing matrix: PAL & NTSC x Eco / Fixed 100 / Genlock */
         uint32_t tm = 0;

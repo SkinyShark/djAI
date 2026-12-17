@@ -106,7 +106,7 @@ static const dm_field_t DM_FIELDS[] = {
     DM_F("scan_bands",      scan_all,   0, 1, 0),
     DM_F("auto_rec",        auto_rec,   0, 1, 0),
     DM_F("clip_view",       clip_grid,  0, 1, 0),
-    DM_F("oled_hz_mode",    oled,       0, 2, 2),
+    DM_F("oled_hz_mode",    oled,       0, 2, 1),   /* fixed 100 Hz: the synced mode retimes the panel every few seconds, bars in the analog picture */
     DM_F("odji_menu_beeps", beep_menu,  0, 1, 1),
     DM_F("dji_menu_beeps",  beep_dji,   0, 1, 1),
     DM_F("dji_warnings",    warn_dji,   0, 1, 1),

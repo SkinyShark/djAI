@@ -32,6 +32,7 @@ typedef unsigned long      size_t;
 #define NULL ((void *)0)
 
 #include "fm_cvbs_demod.h"
+#include "x4comb.h"
 #include "dvr_mjpeg.h"
 #include "dvr_mjdec.h"
 #include "dvr_thumb.h"
@@ -499,6 +500,9 @@ static volatile u32 g_gapfill = 1u;
  * down by half a line at the field rate (measured in a DVR clip: +-0.6..0.75 canvas px frame to frame).
  * The blit shifts field A and B by -/+ g_bob_q8/256 line (set-bob N, 0 = off). */
 static volatile s32 g_bob_q8 = -64;   /* sign measured: -64 = 0.10 px mean shift, +64 = 0.83, 0 = 0.25-0.44 */
+/* blit softening across the two fields (set-vsoft 0/1): OSD edges that sit on a line of one field only no
+ * longer blink at the field rate */
+static volatile s32 g_vsoft = 1;
 static volatile u32 g_fill_byte;      /* 0x100 | raw int8 blank level once a strip has measured it */
 #define FM_FLAG_GAP_FILL 8192u
 #define FM_FLAG_ANT_DIV  32768u   /* hook switches between the two chains of a pair on an envelope fade */
@@ -710,10 +714,104 @@ static int prereq_submit(int fd, const struct odji_req *req)
 
 static int prereq_flush(int fd, u32 tmo);
 
+/* The alternative hook (sdr/althook, loaded instead of ours when ODJI_DIR/alt_hook exists): four receivers
+ * combined on the radio's second core, FM bytes in 32 KiB blocks. Its command numbers from 12 on are not ours,
+ * so those are not sent to it; it needs its L1C layout (CMD 15, 60 bytes) before it tunes or streams. */
+static int g_alt_hook = -1, g_alt_cfg_fd = -1, g_alt_pending = 0;
+static u32 g_alt_tuned = 1u;   /* counts tunes: the setup after a tune runs again */
+static void alt_drain(int fd);
+static int alt_hook_on(void)
+{
+    if (g_alt_hook < 0) {
+        s64 f = sys_open(ODJI_DIR "/alt_hook", O_RDONLY, 0);
+        g_alt_hook = f >= 0;
+        if (f >= 0) sys_close((int)f);
+    }
+    return g_alt_hook;
+}
+static int alt_set_cfg(int fd)
+{
+    u32 m[6 + 15] = { ODJI_MAGIC, 15u, 0u, 0u, 0u, 0u,
+                      0x46434b52u, 2u, 0x71202780u, 0x71203634u, 0x71248f7cu,
+                      0x71286ab0u, 0x71286ab8u, 0x71286abcu, 0x71286ac4u, 0x71286ac8u,
+                      0x00040a00u, 0x08560001u, 0x00000005u, 0x00040a00u, 0x00050856u };
+    struct odji_rsp r;
+    u32 ok = 0u;
+    if (bulk_xfer(fd, EP_OUT, m, sizeof(m), 2000) != (s64)sizeof(m)) return -1;
+    if (bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) != 0 || r.magic != ODJI_MAGIC || r.cmd != 15u) return -1;
+    if (r.len == 4u) bulk_read_exact(fd, (u8 *)&ok, 4u, 1000);
+    return r.status == 0u ? 0 : -1;
+}
+
+
+/* Their FM bytes sit at a carrier-dependent DC; our decoder wants the sync tip at the
+ * level our own hook delivers (-82). Measure the tip per block (median over lines of the
+ * lowest 16-sample mean, one block per window) and shift the bytes there on the decoder
+ * side, so the USB thread stays as fast as before. */
+static s32 g_alt_off16 = 0;            /* offset * 16 */
+static s32 g_alt_off = 0;              /* applied by bb_ring_copy_out (decoder side) */
+static s32 g_alt_tip_log = 0;
+static void alt_level(u8 *p, u32 n)
+{
+    s8 *x = (s8 *)(void *)p;
+    s32 mins[40]; u32 nm = 0u;
+    for (u32 l = 0u; l + 983u <= n && nm < 40u; l += 983u) {
+        s32 acc = 0, mn = 0x7fffffff;
+        for (u32 i = 0u; i < 16u; i++) acc += x[l + i];
+        for (u32 i = 16u; i < 983u; i++) { acc += x[l + i] - x[l + i - 16u]; if (acc < mn) mn = acc; }
+        mins[nm++] = mn;
+    }
+    if (nm >= 5u) {
+        for (u32 a = 1u; a < nm; a++) { s32 v = mins[a]; u32 b = a; while (b && mins[b - 1u] > v) { mins[b] = mins[b - 1u]; b--; } mins[b] = v; }
+        s32 tip16 = mins[nm / 2u];                     /* sync tip * 16 */
+        g_alt_tip_log = tip16 / 16;
+        s32 want = -82 * 16 - tip16;
+        g_alt_off16 += (want - g_alt_off16) / 8;
+    }
+    __atomic_store_n(&g_alt_off, (g_alt_off16 >= 0 ? g_alt_off16 + 8 : g_alt_off16 - 8) / 16, __ATOMIC_RELAXED);
+}
+
+/* The second alternative hook (sdr/tghook, loaded instead of ours when ODJI_DIR/tg_hook exists): the 8-bit I/Q of
+ * all four receivers over USB. Everything after the USB read is ours: the four receivers combined by x4comb.c,
+ * the FM baseband into the ring, our decoder and canvas. Its command 15 is its stream (ours is the antenna probe),
+ * so 15-17 are never sent to it; a command stops a running stream first. */
+static int g_tg_hook = -1, g_tg_run = 0;
+static void tg_stop(int fd);
+static void tg_gain_idle(int fd, int db);
+static int tg_hook_on(void)
+{
+    if (g_tg_hook < 0) {
+        s64 f = sys_open(ODJI_DIR "/tg_hook", O_RDONLY, 0);
+        g_tg_hook = f >= 0;
+        if (f >= 0) sys_close((int)f);
+    }
+    return g_tg_hook;
+}
+
 static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
                   struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+    if (alt_hook_on()) {
+        if (cmd >= 12u && cmd != CMD_RESTORE_DIGITAL) return -1;
+        if (g_alt_pending) alt_drain(fd);
+        if (cmd == 9u || cmd == 10u) g_alt_tuned++;
+        if (g_alt_cfg_fd != fd) {
+            if (alt_set_cfg(fd) != 0) return -1;
+            g_alt_cfg_fd = fd;
+        }
+    }
+    if (tg_hook_on()) {
+        if (cmd >= 15u && cmd <= 17u) return -1;
+        if (g_tg_run) {
+            char b[64], *bp = b;
+            bp = buf_str(bp, "[tg] stream stopped for cmd "); bp = buf_u64(bp, cmd); *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+            tg_stop(fd);
+        }
+        if (cmd == CMD_TUNE_5G) tg_gain_idle(fd, 20);
+        if (cmd == CMD_R32) { cmd = 4u; req.cmd = 4u; req.a1 = (a1 ? a1 : 1u) * 4u; }   /* its READ_MEM: bytes */    /* tuning opens a window with it (GAIN_FAST_START) */
+    }
     if (g_prereq_stream && prereq_flush(fd, tmo < 3000u ? 3000u : tmo) != 0) return -1;
     /* Any retune / bandwidth change may move L1C to the other RXDFE pair: re-detect before streaming */
     if (cmd == CMD_TUNE_5G || cmd == CMD_RESTORE_DIGITAL || (cmd == CMD_SET_BW && a0 != 5u))
@@ -1558,7 +1656,8 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         p = buf_str(p, g_aspect_16_9 ? " 16:9 " : " 4:3 ");
         if (cvbs_ok) {
             p = buf_str(p, g_demod.detected_std == CVBS_STD_PAL ? "PAL " : "NTSC ");
-            p = buf_str(p, g_bw20_on ? "20M " : "10M ");
+            p = buf_str(p, (g_bw20_on || g_tg_hook > 0) ? "20M " : "10M ");
+            if (g_tg_hook > 0) p = buf_str(p, "4ANT ");
             if (g_demod.video_mode == CVBS_VMODE_FAST_BW) {
                 p = buf_str(p, "FAST ");
             } else if (g_demod.video_mode == CVBS_VMODE_QUALITY) {
@@ -2649,6 +2748,12 @@ static u8             g_slice_buf[FM_FIELD_PAL_B] __attribute__((aligned(64)));
 static u8             g_probe_buf[FM_FIELD_PAL_B] __attribute__((aligned(64)));
 static volatile u64   g_bb_wr             = 0ULL;
 static volatile u64   g_bb_epoch_start_wr = 0ULL;
+/* Where the last stream began in the ring. When the next request reaches the hook too late, the hook
+ * restarts at the live DMA edge and the samples in between are gone, unmarked: the field after such a
+ * seam can sit on the wrong rows. Strips of a field that a seam crosses keep the old picture, and the
+ * next field measures its V-sync (set-seam 0/1). */
+static volatile u64   g_bb_seam_wr = 0ULL;
+static volatile int   g_seam_guard = 1;
 static volatile u64   g_bb_wake_target    = ~0ULL;
 static volatile u64   g_bb_wake_ts_us     = 0ULL;
 static volatile u64   g_bb_last_write_us  = 0ULL; /* unconditional: time of the most recent ring write (latency cap ref) */
@@ -2870,6 +2975,11 @@ static void bb_ring_copy_out(u64 start_pos, u8 *dst, u32 len)
             for (; k + 8u <= rem; k += 8u) *(u64 *)(d1 + k) = *(const u64 *)(s1 + k);
         }
         for (; k < rem; k++) d1[k] = s1[k];
+    }
+    const s32 ao = __atomic_load_n(&g_alt_off, __ATOMIC_RELAXED);
+    if (ao) {
+        s8 *d = (s8 *)(void *)dst;
+        for (u32 i = 0u; i < len; i++) { s32 v = d[i] + ao; d[i] = (s8)(v > 127 ? 127 : v < -128 ? -128 : v); }
     }
 }
 
@@ -3244,6 +3354,7 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
 {
     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
     req.a2 = (a2 & 0xffu) | (0x80000000u | ((0x80u | (u32)g_gain_r25[g_rf_gain_idx]) << 16));
+    __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     if (g_prereq_stream && stream_req_same(&g_prereq, &req)) {
         g_prereq_stream = 0;              /* already on its way: just read it */
     } else {
@@ -3252,6 +3363,1116 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
         if (wr != (s64)sizeof(req)) { stream_fail_log("req", wr); return -1; }
     }
     return stream_read_one(fd, cmd, rsp, tmo, &req);
+}
+
+
+/* ---- Four receivers live (set-x4 0/1) ----
+ * The hook's framed four-receiver stream (CMD_IQ_STREAM_X4): frames of {magic, seq, records lost before
+ * this frame, records} with 8-byte records [I0 Q0 .. I3 Q3] at the sample rate. Each frame is combined
+ * here (maximal ratio, x4comb.c) into the same int8 baseband the single-receiver stream carries and goes
+ * into the ring; records the hook lost become a fill-marker run of the same length, so the decoder keeps
+ * its line and field timing across them as across the receiver's pauses. Needs a hook that serves the
+ * command: after 3 failed streams in a row the daemon goes back to the single-receiver stream. */
+#ifndef CMD_IQ_STREAM_X4
+#define CMD_IQ_STREAM_X4 19u
+#endif
+#define X4L_MAGIC  0x31463458u
+#define X4L_N      7680u                 /* records a frame: 60 KiB, sent straight from the hook's ring (12 a ring) */
+#define X4L_URBS   48u
+#define X4L_BUFLEN (16u + X4L_N * 8u + 64u)  /* a request reads at +16: the records of a frame, a header before them goes to 0 */
+/* set-x4 4: the four receivers combined on the radio's second core and the phase taken by the hook; a frame is
+ * X4F_N phase bytes (127 = pi), straight to the decoder */
+#define X4F_N      8192u
+#define X4L_FRAMES 65000u                /* frames a stream: 32.5 s. Each start costs up to 0.6 s while the hook waits for two radio windows, a dropped stretch of picture; more frames would overflow the 32-bit reply length */
+static volatile u32 g_x4_live = 0u;
+static fm_cvbs_x4_t g_x4l;
+static int g_x4l_reset = 1;
+static u32 g_x4l_fail;
+static u8 g_x4l_buf[X4L_URBS][X4L_BUFLEN] __attribute__((aligned(64)));
+static struct usbdevfs_urb g_x4l_urbs[X4L_URBS];
+static s8 g_x4l_bb[X4L_N] __attribute__((aligned(64)));
+static u8 g_x4l_mark[2048] __attribute__((aligned(64)));
+static u64 g_x4l_frames, g_x4l_recs, g_x4l_lost, g_x4l_bad, g_x4l_comb_tk, g_x4l_log_us;
+static u64 g_x4l_back_tk;
+static u32 g_x4q_drop, g_x4q_max;
+
+static void x4l_fill(u32 n)
+{
+    u8 *const m = g_x4l_mark;
+    if (n < 256u) {      /* too short to be taken for a hole: the blank level */
+        for (u32 i = 0u; i < n; i++) m[i] = (u8)(g_fill_byte & 0xffu);
+        bb_ring_push(m, n);
+        return;
+    }
+    for (u32 i = 0u; i < sizeof(g_x4l_mark); i++) m[i] = (i & 1u) ? 0x80u : 0x7fu;
+    while (n > 0u) {
+        const u32 k = n > sizeof(g_x4l_mark) ? (u32)sizeof(g_x4l_mark) : n;
+        bb_ring_push(m, k);
+        n -= k;
+    }
+}
+
+static void x4l_log(void)
+{
+    const u64 now = now_us();
+    if (now - g_x4l_log_us < 4000000ULL) return;
+    g_x4l_log_us = now;
+    u64 frq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    char b[200], *bp = b;
+    bp = buf_str(bp, "[x4] frames="); bp = buf_u64(bp, g_x4l_frames);
+    bp = buf_str(bp, " lost_pm="); bp = buf_u64(bp, (g_x4l_recs + g_x4l_lost) ? g_x4l_lost * 1000ULL / (g_x4l_recs + g_x4l_lost) : 0ULL);
+    bp = buf_str(bp, " bad="); bp = buf_u64(bp, g_x4l_bad);
+    bp = buf_str(bp, " front_ns="); bp = buf_u64(bp, (g_x4l_recs && frq) ? g_x4l_comb_tk * 1000000000ULL / frq / g_x4l_recs : 0ULL);
+    bp = buf_str(bp, " back_ns="); bp = buf_u64(bp, (g_x4l_recs && frq) ? g_x4l_back_tk * 1000000000ULL / frq / g_x4l_recs : 0ULL);
+    bp = buf_str(bp, " q_max="); bp = buf_u64(bp, g_x4q_max);
+    bp = buf_str(bp, " q_drop="); bp = buf_u64(bp, g_x4q_drop);
+    bp = buf_str(bp, " ref="); bp = buf_u64(bp, (u64)(u32)(g_x4l.ref < 0 ? 9 : g_x4l.ref));
+    bp = buf_str(bp, " p0..3=");
+    for (int r = 0; r < 4; r++) { bp = buf_u64(bp, (u64)(u32)g_x4l.p[r]); *bp++ = r < 3 ? '/' : '\n'; }
+    sys_write(1, b, (size_t)(bp - b));
+    g_x4l_frames = g_x4l_recs = g_x4l_lost = g_x4l_bad = g_x4l_comb_tk = g_x4l_back_tk = 0ULL;
+    g_x4q_max = 0u; g_x4q_drop = 0u;
+}
+
+/* Two cores: the stream thread reaps the frames and runs the front half (weights, combining, low-pass)
+ * into a queue; the back thread takes the phase steps on another core and writes the ring. */
+#define X4Q_N 96u                         /* 48 ms of frames */
+typedef struct {
+    u32 n, lost, seam;
+    int16_t f_re[X4L_N + 8], f_im[X4L_N + 8];
+    const int8_t *src;                    /* the frame's records, in the USB request's buffer */
+    u32 fused;                            /* src is combined int16 I/Q (set-x4 4), not four receivers' records */
+    struct usbdevfs_urb *urb;             /* that request: the stream thread sends it out again after the front half */
+} x4q_slot_t;
+static x4q_slot_t g_x4q[X4Q_N] __attribute__((aligned(64)));
+static volatile u32 g_x4q_head, g_x4q_tail;   /* written by the stream thread / the back thread only */
+static volatile u32 g_x4q_wait;              /* the back thread sleeps on g_x4q_head */
+static u32 g_x4q_seam;
+static u8 g_x4b_stack[65536u] __attribute__((aligned(16)));
+static volatile u32 g_x4b_cpu = 3u;          /* set-x4-cpu N */
+static volatile u32 g_x4q_mid;               /* slots up to here have their front half done (front thread only) */
+static volatile u32 g_x4q_fwait;             /* the front thread sleeps on g_x4q_head */
+static u8 g_x4f_stack[65536u] __attribute__((aligned(16)));
+
+static void x4_front_main(void)
+{
+    {
+        (void)set_thread_affinity(0, 1ULL << 2);
+        int param = 11;
+        (void)sc6(SYS_sched_setscheduler, 0u, 1u, (u64)&param, 0, 0, 0);
+    }
+    for (;;) {
+        u32 m = g_x4q_mid;
+        u32 h = __atomic_load_n(&g_x4q_head, __ATOMIC_ACQUIRE);
+        if (m == h) {
+            __atomic_store_n(&g_x4q_fwait, 1u, __ATOMIC_SEQ_CST);
+            h = __atomic_load_n(&g_x4q_head, __ATOMIC_ACQUIRE);
+            if (m == h) futex_wait(&g_x4q_head, h);
+            __atomic_store_n(&g_x4q_fwait, 0u, __ATOMIC_RELAXED);
+            continue;
+        }
+        x4q_slot_t *q = &g_x4q[m % X4Q_N];
+        u64 t0, t1;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+        if (q->fused) {   /* the phase bytes, out of the request's buffer (sent out again after this) */
+            const u64 *s8 = (const u64 *)(const void *)q->src;
+            u64 *d8 = (u64 *)(void *)q->f_re;
+            for (u32 k = 0u; k < q->n / 8u; k++) d8[k] = s8[k];
+        }
+        else q->n = fm_cvbs_x4_front(&g_x4l, q->src, q->n, q->f_re, q->f_im);
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
+        g_x4l_comb_tk += t1 - t0;
+        __atomic_store_n(&g_x4q_mid, m + 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_x4q_wait, __ATOMIC_SEQ_CST)) futex_wake(&g_x4q_mid, 1u);
+    }
+}
+
+static void x4_back_main(void)
+{
+    {   /* its own core, above the decoder threads (FIFO 10): it has to keep up with the stream */
+        u64 mask = 1ULL << g_x4b_cpu;
+        (void)set_thread_affinity(0, mask);
+        int param = 11;
+        (void)sc6(SYS_sched_setscheduler, 0u, 1u, (u64)&param, 0, 0, 0);
+    }
+    int16_t prev[2] = { 0, 0 };
+    for (;;) {
+        u32 t = g_x4q_tail;
+        u32 h = __atomic_load_n(&g_x4q_mid, __ATOMIC_ACQUIRE);
+        if (t == h) {
+            __atomic_store_n(&g_x4q_wait, 1u, __ATOMIC_SEQ_CST);
+            h = __atomic_load_n(&g_x4q_mid, __ATOMIC_ACQUIRE);
+            if (t == h) futex_wait(&g_x4q_mid, h);
+            __atomic_store_n(&g_x4q_wait, 0u, __ATOMIC_RELAXED);
+            continue;
+        }
+        x4q_slot_t *q = &g_x4q[t % X4Q_N];
+        if (q->seam) {
+            __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            prev[0] = 0; prev[1] = 0;
+        }
+        if (q->lost) x4l_fill(q->lost);
+        u64 t0, t1;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+        if (!q->fused) fm_cvbs_x4_back(prev, q->f_re, q->f_im, q->n, (int8_t *)g_x4l_bb);
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
+        g_x4l_back_tk += t1 - t0;
+        bb_ring_push(q->fused ? (const u8 *)q->f_re : (const u8 *)g_x4l_bb, q->n);
+        __atomic_store_n(&g_x4q_tail, t + 1u, __ATOMIC_RELEASE);
+    }
+}
+
+/* the stream thread: wait until the back thread has written everything queued (before the
+ * single-receiver stream writes the ring again) */
+static void x4q_drain(void)
+{
+    for (u32 i = 0u; i < 20000u && __atomic_load_n(&g_x4q_tail, __ATOMIC_ACQUIRE) != g_x4q_head; i++) {
+        struct timespec ts = { 0, 100000 };
+        sc6(SYS_nanosleep, (u64)&ts, 0u, 0u, 0u, 0u, 0u);
+    }
+}
+
+/* "x4-bench m": the hook's USB send rate. 60 MiB from radio memory, m 0 through the driver's copying write,
+ * 1 without the copy in 24 KiB requests, 2 without the copy in 64 KiB requests; read with the x4 URB queue */
+static void x4_bench(int fd, u32 mode)
+{
+    const u32 total = 24576u * 2560u;
+    struct odji_req req = { ODJI_MAGIC, CMD_BENCH_TX, total, 0u, mode ? 1u : 0u, mode == 2u ? 65536u : 24576u };
+    struct odji_rsp hr;
+    u64 t0 = 0, t1 = 0;
+    u32 got = 0u, sub = 0u, queued = 0u, urbs = 0u, shortp = 0u;
+    int ok = (!g_prereq_stream || prereq_flush(fd, 3000u) == 0) &&
+             bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
+             bulk_read_exact(fd, (u8 *)&hr, sizeof(hr), 3000) == 0 && hr.magic == ODJI_MAGIC && hr.cmd == CMD_BENCH_TX;
+    const u32 nurb = (total + X4L_BUFLEN - 1u) / X4L_BUFLEN;
+    if (ok) t0 = now_us();
+    for (u32 i = 0u; ok && i < X4L_URBS && sub < nurb; i++) {
+        mset(&g_x4l_urbs[i], 0, sizeof(g_x4l_urbs[i]));
+        g_x4l_urbs[i].type = USBDEVFS_URB_TYPE_BULK; g_x4l_urbs[i].endpoint = EP_IN;
+        g_x4l_urbs[i].buffer = g_x4l_buf[i]; g_x4l_urbs[i].buffer_length = (s32)X4L_BUFLEN;
+        if (sys_ioctl(fd, USBDEVFS_SUBMITURB, &g_x4l_urbs[i]) < 0) { ok = 0; break; }
+        sub++; queued++;
+    }
+    while (ok && queued > 0u && got < total) {
+        struct usbdevfs_urb *u = NULL;
+        s64 rr = sys_ioctl(fd, USBDEVFS_REAPURBNDELAY, &u);
+        if (rr == -11) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            struct timespec ts = { 3, 0 };
+            s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+            if (pr == -4) continue;
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP))) { ok = 0; break; }
+            continue;
+        }
+        if (rr < 0 || !u) { ok = 0; break; }
+        if (prereq_is_urb(u)) continue;
+        queued--;
+        if (u->status < 0) { ok = 0; break; }
+        got += (u32)u->actual_length; urbs++;
+        if ((u32)u->actual_length != X4L_BUFLEN) shortp++;
+        if (got < total) {
+            u->status = 0; u->actual_length = 0; u->buffer_length = (s32)X4L_BUFLEN;
+            if (sys_ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
+            sub++; queued++;
+        }
+    }
+    t1 = now_us();
+    if (queued > 0u) {
+        for (u32 i = 0u; i < X4L_URBS; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_x4l_urbs[i]);
+        while (queued > 0u) {
+            struct usbdevfs_urb *u = NULL;
+            if (sys_ioctl(fd, USBDEVFS_REAPURB, &u) < 0) break;
+            if (prereq_is_urb(u)) continue;
+            queued--;
+        }
+    }
+    char b[200], *bp = b;
+    bp = buf_str(bp, "[x4bench] mode="); bp = buf_u64(bp, mode);
+    bp = buf_str(bp, " bytes="); bp = buf_u64(bp, got);
+    bp = buf_str(bp, " us="); bp = buf_u64(bp, t1 - t0);
+    bp = buf_str(bp, " kB/s="); bp = buf_u64(bp, (t1 > t0) ? (u64)got * 1000u / (t1 - t0) : 0u);
+    bp = buf_str(bp, " urbs="); bp = buf_u64(bp, urbs);
+    bp = buf_str(bp, " short="); bp = buf_u64(bp, shortp);
+    bp = buf_str(bp, ok && got >= total ? " ok\n" : " FAILED\n");
+    sys_write(1, b, (size_t)(bp - b));
+}
+
+static int x4_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
+{
+    if (g_prereq_stream && prereq_flush(fd, tmo) != 0) return -1;
+    if (g_x4l_reset) { x4q_drain(); fm_cvbs_x4_reset(&g_x4l); g_x4l_reset = 0; }
+    g_x4q_seam = 1u;
+    u32 x4_carry = 0u;          /* records dropped on a full queue, passed on as lost */
+    const u32 fused = g_x4_live == 4u;
+    const u32 frames = fused ? X4L_FRAMES * (X4L_N / 1024u) / (X4F_N / 1024u) : X4L_FRAMES;
+    const u32 rec_b = fused ? 1u : 8u, plen = fused ? X4F_N : X4L_N * 8u;
+    struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_X4, frames > 0xffffu * 16u ? 0xffffu * 16u : frames, 15u,
+                            fused ? X4F_N : X4L_N, fused ? 9u : 1u };
+    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) { stream_fail_log("x4 req", -1); return -1; }
+    if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) { stream_fail_log("x4 hdr", -1); return -1; }
+    g_stream_hdr_us = now_us();
+    g_arr_bnd = 1;
+    if (rsp->magic != ODJI_MAGIC || rsp->cmd != CMD_IQ_STREAM_X4) { stream_fail_log("x4 hdrbad", (s64)rsp->cmd); return -1; }
+    if (fused && rsp->status == 0u) {   /* the second core's image is not running */
+        sys_write(1, "[x4] combined stream refused: second-core image not loaded, back to set-x4 2\n", 78);
+        g_x4_live = 2u; g_x4l_reset = 1;
+        return -1;
+    }
+    u32 sub = 0u, queued = 0u, seq = 0u, done = 0u, have_h = 0u, got_st = 0u, hold[4] = { 0 };
+    u32 st[16];
+    int ok = 1;
+    u32 rs = g_x4q_head;        /* slots from here on hold a request to send out again once the front half is done */
+    for (u32 i = 0u; i < X4L_URBS && sub < frames; i++) {
+        mset(&g_x4l_urbs[i], 0, sizeof(g_x4l_urbs[i]));
+        g_x4l_urbs[i].type          = USBDEVFS_URB_TYPE_BULK;
+        g_x4l_urbs[i].endpoint      = EP_IN;
+        g_x4l_urbs[i].buffer        = g_x4l_buf[i] + 16;
+        g_x4l_urbs[i].buffer_length = (s32)(X4L_BUFLEN - 16u);
+        if (sys_ioctl(fd, USBDEVFS_SUBMITURB, &g_x4l_urbs[i]) < 0) { ok = 0; break; }
+        sub++; queued++;
+    }
+    while (ok && (queued > 0u || rs != g_x4q_head) && !got_st) {
+        {
+            const u32 m = __atomic_load_n(&g_x4q_mid, __ATOMIC_ACQUIRE);
+            for (; rs != m; rs++) {
+                x4q_slot_t *q = &g_x4q[rs % X4Q_N];
+                struct usbdevfs_urb *ru = q->urb;
+                q->urb = NULL;
+                if (!ru || done >= frames) continue;
+                ru->status = 0; ru->actual_length = 0; ru->buffer_length = (s32)(X4L_BUFLEN - 16u);
+                if (sys_ioctl(fd, USBDEVFS_SUBMITURB, ru) < 0) { ok = 0; break; }
+                sub++; queued++;
+            }
+            if (!ok) break;
+        }
+        struct usbdevfs_urb *u = NULL;
+        s64 rr = sys_ioctl(fd, USBDEVFS_REAPURBNDELAY, &u);
+        if (rr == -11) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            struct timespec ts = { (s64)(tmo / 1000u), (s64)((tmo % 1000u) * 1000000u) };
+            if (rs != g_x4q_head) { ts.tv_sec = 0; ts.tv_nsec = 300000; }   /* requests held: look again soon */
+            if (queued == 0u) { sc6(SYS_nanosleep, (u64)&ts, 0u, 0u, 0u, 0u, 0u); continue; }
+            s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+            if (pr == -4) continue;
+            if (pr == 0 && rs != g_x4q_head) continue;
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP))) { ok = 0; break; }
+            continue;
+        }
+        if (rr < 0 || !u) { ok = 0; break; }
+        if (prereq_is_urb(u)) continue;
+        queued--;
+        if (u->status < 0) { ok = 0; break; }
+        u32 alen = (u32)u->actual_length;
+        int held = 0;
+        u32 *ub = (u32 *)u->buffer, *fh = ub;
+        /* Without the copy a frame comes as its header (16 bytes), its records (24 KiB) and a zero-length packet;
+         * the stream's stats (64 bytes) close it. A copied frame comes whole. */
+        if (alen == 64u && ub[0] == 0x53544158u) {
+            for (int k = 0; k < 16; k++) st[k] = ub[k];
+            got_st = 1u;
+            continue;
+        }
+        if (alen == 0u || (alen == 16u && ub[0] == X4L_MAGIC)) {
+            if (alen) { for (int k = 0; k < 4; k++) hold[k] = ub[k]; have_h = 1u; }
+            if (done < frames) {
+                u->status = 0; u->actual_length = 0; u->buffer_length = (s32)(X4L_BUFLEN - 16u);
+                if (sys_ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
+                sub++; queued++;
+            }
+            continue;
+        }
+        if (!have_h && alen == plen && ub[0] != X4L_MAGIC) {   /* sent without its header */
+            hold[0] = X4L_MAGIC; hold[1] = seq; hold[2] = 0u; hold[3] = plen / rec_b; have_h = 1u;
+        }
+        if (have_h && ub[0] != X4L_MAGIC) {
+            fh = ub - 4;
+            for (int k = 0; k < 4; k++) fh[k] = hold[k];
+            alen += 16u;
+        }
+        have_h = 0u;
+        if (alen < 16u || fh[0] != X4L_MAGIC || fh[3] < 64u || fh[3] > (fused ? X4F_N : X4L_N) || alen < 16u + fh[3] * rec_b) {
+            g_x4l_bad++; ok = 0; break;
+        }
+        if (fh[1] != seq) g_x4l_bad++;
+        seq = fh[1] + 1u;
+        g_x4l_lost += fh[2];
+        {
+            const u32 h = g_x4q_head, fill = h - __atomic_load_n(&g_x4q_tail, __ATOMIC_ACQUIRE);
+            if (fill > g_x4q_max) g_x4q_max = fill;
+            if (fill >= X4Q_N) {
+                x4_carry += fh[2] + fh[3];       /* the back thread is behind: this frame is lost */
+                g_x4q_drop++;
+                g_x4l_lost += fh[3];
+            } else {
+                x4q_slot_t *q = &g_x4q[h % X4Q_N];
+                q->src = (const int8_t *)(const void *)(fh + 4);
+                q->urb = u; held = 1;
+                q->n = fh[3];
+                q->fused = fused;
+                q->lost = x4_carry + fh[2];
+                q->seam = g_x4q_seam;
+                x4_carry = 0u; g_x4q_seam = 0u;
+                __atomic_store_n(&g_x4q_head, h + 1u, __ATOMIC_RELEASE);
+                if (__atomic_load_n(&g_x4q_fwait, __ATOMIC_SEQ_CST)) futex_wake(&g_x4q_head, 1u);
+                g_x4l_recs += q->n;
+            }
+        }
+        g_x4l_frames++;
+        done++;
+        if (!held && done < frames) {
+            u->status = 0; u->actual_length = 0; u->buffer_length = (s32)(X4L_BUFLEN - 16u);
+            if (sys_ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
+            sub++; queued++;
+        }
+    }
+    if (queued > 0u) {
+        for (u32 i = 0u; i < X4L_URBS; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_x4l_urbs[i]);
+        while (queued > 0u) {
+            struct usbdevfs_urb *u = NULL;
+            if (sys_ioctl(fd, USBDEVFS_REAPURB, &u) < 0) break;
+            if (prereq_is_urb(u)) continue;
+            queued--;
+        }
+    }
+    for (u32 i = 0u; i < 20000u && __atomic_load_n(&g_x4q_mid, __ATOMIC_ACQUIRE) != g_x4q_head; i++) {
+        struct timespec ts = { 0, 100000 };
+        sc6(SYS_nanosleep, (u64)&ts, 0u, 0u, 0u, 0u, 0u);
+    }
+    for (; rs != g_x4q_head; rs++) g_x4q[rs % X4Q_N].urb = NULL;
+    if (!ok) { stream_fail_log("x4 data", (s64)sub); return -1; }
+    if (!got_st && bulk_read_exact(fd, (u8 *)st, sizeof(st), tmo) != 0) { stream_fail_log("x4 stats", -1); return -1; }
+    {   /* the hook's view of the receivers in this stream (read only there) */
+        char b[220], *bp = b;
+        bp = buf_str(bp, "[x4hw] pw0..3=");
+        for (int r = 0; r < 4; r++) { bp = buf_u64(bp, (u64)st[8 + r]); *bp++ = r < 3 ? '/' : ' '; }
+        bp = buf_str(bp, "ticks0/2="); bp = buf_u64(bp, (u64)st[12]); *bp++ = '/'; bp = buf_u64(bp, (u64)st[13]);
+        bp = buf_str(bp, " limit=0x"); bp = buf_hex16(bp, st[14] >> 16); bp = buf_hex16(bp, st[14] & 0xffffu);
+        bp = buf_str(bp, " ctl=0x"); bp = buf_hex16(bp, st[15] >> 16); bp = buf_hex16(bp, st[15] & 0xffffu);
+        bp = buf_str(bp, " sent="); bp = buf_u64(bp, (u64)st[1]);
+        bp = buf_str(bp, " lost="); bp = buf_u64(bp, (u64)st[2]);
+        bp = buf_str(bp, " cyc all/copy/usb="); bp = buf_u64(bp, (u64)st[3]); *bp++ = '/';
+        bp = buf_u64(bp, (u64)st[4]); *bp++ = '/'; bp = buf_u64(bp, (u64)st[5]);
+        bp = buf_str(bp, " back="); bp = buf_u64(bp, (u64)st[6]);
+        bp = buf_str(bp, " buf="); bp = buf_u64(bp, (u64)st[7]);
+        *bp++ = '\n';
+        sys_write(1, b, (size_t)(bp - b));
+    }
+    rsp->status = 0u;
+    g_last_in_us = now_us();
+    x4l_log();
+    return 0;
+}
+
+/* the stream of one epoch: four receivers when set, else the radio-side single-receiver FM stream */
+/* ---- Two receivers' phases (set-x4 1) ----
+ * The hook sends the best receiver and its mate as one phase byte each a sample, [a b], a pair at a time (see p2_run in
+ * the hook). Here the two are weighed by their phase noise, b turned onto a by their mean difference, and summed; the
+ * sum's phase is the picture's. A change of pair is joined so that the phase goes on as it did. The phase steps from
+ * sample to sample are the FM bytes the decoder takes (256 a turn here, 254 there: the same within 1 %). */
+#define P2_MAGIC  0x31463250u
+#define P2_N      8176u
+#define P2_FRAMES 9400u                     /* 5 s */
+#define P2_SUM_K  0.25f
+#define P2_LEVEL  40.0f
+static u8 g_p2_lut[8192];
+static float g_p2_cos[256], g_p2_sin[256];
+static int g_p2_init;
+static struct { int have, lo, hi; float cr, ci, va, vb; } g_p2c;
+static struct { int ant; u8 turn, last, step; } g_p2j;
+static u8 g_p2_ph[P2_N + 16];
+static u8 g_p2_bb[P2_N + 16];
+static u8 g_p2_prev;
+static int g_p2_prev_ok;
+static u32 g_p2_frames, g_p2_recs, g_p2_lost, g_p2_bad, g_p2_pairs, g_p2_single, g_p2_last_pair;
+static u64 g_p2_tk;
+
+static u32 p2_angle16(s32 y, s32 x)
+{
+    const u32 ax = (u32)(x < 0 ? -x : x), ay = (u32)(y < 0 ? -y : y);
+    const u32 mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax;
+    u32 a = 0u;
+    if (mx != 0u) {
+        const s32 q = (s32)((mn << 15) / mx), q2 = (q * q) >> 15;
+        s32 pp = 683;
+        pp = -2790 + ((pp * q2) >> 15);
+        pp = 5903 + ((pp * q2) >> 15);
+        pp = -10823 + ((pp * q2) >> 15);
+        pp = 32764 + ((pp * q2) >> 15);
+        a = ((u32)((pp * q) >> 15) * 10430u + 16384u) >> 15;
+    }
+    if (ay > ax) a = 16384u - a;
+    if (x < 0) a = 32768u - a;
+    if (y < 0) a = 65536u - a;
+    return a & 0xffffu;
+}
+
+static void p2_setup(void)
+{
+    for (u32 idx = 0u; idx < 8192u; idx++) {
+        const s32 i = (s32)((idx >> 6) ^ 64u) - 64, q = (s32)(idx & 63u);
+        g_p2_lut[idx] = (u8)((p2_angle16(2 * q + 1, 2 * i + 1) + 128u) >> 8);
+    }
+    /* cos and sin of k/256 of a turn by rotating (1, 0) in steps of pi/128, in double */
+    double cr = 1.0, ci = 0.0;
+    const double dc = 0.99969881869620424, ds = 0.024541228522912288;
+    for (int k = 0; k < 256; k++) {
+        g_p2_cos[k] = (float)cr; g_p2_sin[k] = (float)ci;
+        const double nr = cr * dc - ci * ds, ni = cr * ds + ci * dc;
+        cr = nr; ci = ni;
+    }
+    g_p2_init = 1;
+}
+
+static inline u32 p2_phase_byte(u32 w)
+{
+    const u32 s = (u32)((s32)w >> 31);
+    const u32 v = w ^ s;
+    return g_p2_lut[((v & 127u) << 6) | ((v >> 16) & 63u)] ^ (s & 128u);
+}
+
+static inline u64 p2_frq(void) { u64 v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v ? v : 1u; }
+static inline s32 p2_round(float x) { return (s32)(x + (x >= 0.0f ? 0.5f : -0.5f)); }
+
+/* s: n samples [a b]; ph: the combined phase */
+static void p2_pair(const u8 *s, int n, int lo, int hi, int pair, u8 *ph)
+{
+    if (!pair) {
+        for (int k = 0; k < n; k++) ph[k] = s[2 * k];
+        g_p2c.have = 0;
+        return;
+    }
+    if (!g_p2c.have || lo != g_p2c.lo || hi != g_p2c.hi) { g_p2c.have = 0; g_p2c.lo = lo; g_p2c.hi = hi; }
+    /* this frame's mean phase difference and each one's second-difference variance (every other sample) */
+    float cr = 0, ci = 0, sa = 0, sb = 0;
+    int m = 0;
+    for (int k = 2; k < n; k += 2) {
+        const u8 a = s[2 * k], b = s[2 * k + 1], d = (u8)(a - b);
+        cr += g_p2_cos[d]; ci += g_p2_sin[d];
+        const int da = (signed char)(u8)(a - 2 * s[2 * k - 2] + s[2 * k - 4]);
+        const int db = (signed char)(u8)(b - 2 * s[2 * k - 1] + s[2 * k - 3]);
+        sa += (float)(da * da); sb += (float)(db * db); m++;
+    }
+    if (m) { sa /= (float)m; sb /= (float)m; }
+    if (g_p2c.have) {
+        g_p2c.cr += P2_SUM_K * (cr - g_p2c.cr); g_p2c.ci += P2_SUM_K * (ci - g_p2c.ci);
+        g_p2c.va += P2_SUM_K * (sa - g_p2c.va); g_p2c.vb += P2_SUM_K * (sb - g_p2c.vb);
+    } else { g_p2c.cr = cr; g_p2c.ci = ci; g_p2c.va = sa; g_p2c.vb = sb; g_p2c.have = 1; }
+    /* the angle of the summed differences in 1/256 turn */
+    u8 rot = 0u;
+    {
+        const float ar = g_p2c.cr < 0 ? -g_p2c.cr : g_p2c.cr, ai = g_p2c.ci < 0 ? -g_p2c.ci : g_p2c.ci;
+        const float big = ar > ai ? ar : ai;
+        if (big > 0.0f) {
+            const float sc = 30000.0f / big;
+            rot = (u8)((p2_angle16(p2_round(g_p2c.ci * sc), p2_round(g_p2c.cr * sc)) + 128u) >> 8);
+        }
+    }
+    float wa = 1.0f / (g_p2c.va + 0.5f), wb = 1.0f / (g_p2c.vb + 0.5f);
+    const float g = P2_LEVEL / (wa + wb);
+    wa *= g; wb *= g;
+    for (int k = 0; k < n; k++) {
+        const u8 a = s[2 * k], b = (u8)(s[2 * k + 1] + rot);
+        float zi = wa * g_p2_cos[a] + wb * g_p2_cos[b], zq = wa * g_p2_sin[a] + wb * g_p2_sin[b];
+        const float ai = zi < 0 ? -zi : zi, aq = zq < 0 ? -zq : zq, big = ai > aq ? ai : aq;
+        if (big > 63.0f) { const float r = 63.0f / big; zi *= r; zq *= r; }
+        const s32 ii = p2_round(zi), qq = p2_round(zq);
+        ph[k] = (u8)p2_phase_byte(((u32)ii & 0xffffu) | ((u32)qq << 16));
+    }
+}
+
+/* after a change of receivers everything is turned so that the phase goes on as before */
+static void p2_join(u8 *ph, int n, int ant, int unbroken)
+{
+    if (n < 2) return;
+    if (unbroken && ant != g_p2j.ant) g_p2j.turn = (u8)(g_p2j.last + g_p2j.step - ph[0]);
+    g_p2j.ant = ant;
+    if (g_p2j.turn) for (int i = 0; i < n; i++) ph[i] = (u8)(ph[i] + g_p2j.turn);
+    g_p2j.last = ph[n - 1];
+    g_p2j.step = (u8)(ph[n - 1] - ph[n - 2]);
+}
+
+static int p2_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
+{
+    if (g_prereq_stream && prereq_flush(fd, tmo) != 0) return -1;
+    if (g_x4q_head != g_x4q_tail) x4q_drain();
+    if (!g_p2_init) p2_setup();
+    if (g_x4l_reset) { g_p2c.have = 0; g_p2j.ant = -1; g_p2j.turn = 0; g_p2_prev_ok = 0; g_x4l_reset = 0; }
+    __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    const u32 frames = P2_FRAMES;
+    struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_X4, frames, 15u, P2_N, g_x4_live == 3u ? 6u : 2u };
+    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) { stream_fail_log("p2 req", -1); return -1; }
+    if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) { stream_fail_log("p2 hdr", -1); return -1; }
+    g_stream_hdr_us = now_us();
+    g_arr_bnd = 1;
+    if (rsp->magic != ODJI_MAGIC || rsp->cmd != CMD_IQ_STREAM_X4) { stream_fail_log("p2 hdrbad", (s64)rsp->cmd); return -1; }
+    u32 queued = 0u, seq = 0u, done = 0u, got_st = 0u, e_lost = 0u, e_recs = 0u;
+    u32 st[16];
+    int ok = 1, first = 1;
+    for (u32 i = 0u; i < X4L_URBS; i++) {
+        mset(&g_x4l_urbs[i], 0, sizeof(g_x4l_urbs[i]));
+        g_x4l_urbs[i].type          = USBDEVFS_URB_TYPE_BULK;
+        g_x4l_urbs[i].endpoint      = EP_IN;
+        g_x4l_urbs[i].buffer        = g_x4l_buf[i];
+        g_x4l_urbs[i].buffer_length = (s32)X4L_BUFLEN;
+        if (sys_ioctl(fd, USBDEVFS_SUBMITURB, &g_x4l_urbs[i]) < 0) { ok = 0; break; }
+        queued++;
+    }
+    while (ok && queued > 0u && !got_st) {
+        struct usbdevfs_urb *u = NULL;
+        s64 rr = sys_ioctl(fd, USBDEVFS_REAPURBNDELAY, &u);
+        if (rr == -11) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            struct timespec ts = { (s64)(tmo / 1000u), (s64)((tmo % 1000u) * 1000000u) };
+            s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+            if (pr == -4) continue;
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP))) { ok = 0; break; }
+            continue;
+        }
+        if (rr < 0 || !u) { ok = 0; break; }
+        if (prereq_is_urb(u)) continue;
+        queued--;
+        if (u->status < 0) { ok = 0; break; }
+        const u32 alen = (u32)u->actual_length;
+        const u32 *fh = (const u32 *)u->buffer;
+        if (alen == 64u && fh[0] == 0x53544158u) {
+            for (int k = 0; k < 16; k++) st[k] = fh[k];
+            got_st = 1u;
+            continue;
+        }
+        const u32 take = fh[3] & 0xffffu;
+        const u32 comb = (fh[3] >> 25) & 1u;     /* the hook combined the pair: one phase byte a sample */
+        if (alen < 16u || fh[0] != P2_MAGIC || take == 0u || take > P2_N || alen != 16u + (comb ? take : 2u * take)) {
+            g_p2_bad++; ok = 0; break;
+        }
+        if (fh[1] != seq) g_p2_bad++;
+        seq = fh[1] + 1u;
+        if (first) { first = 0; g_p2_prev_ok = 0; }
+        if (fh[2]) { x4l_fill(fh[2]); e_lost += fh[2]; g_p2_prev_ok = 0; }
+        const int lo = (int)((fh[3] >> 16) & 3u), hi = (int)((fh[3] >> 20) & 3u), pair = (int)((fh[3] >> 24) & 1u);
+        const u32 pid = (u32)lo | ((u32)hi << 2) | ((u32)pair << 4) | (((fh[3] >> 26) & 1u) << 5);
+        if (pair) g_p2_pairs++; else g_p2_single++;
+        g_p2_last_pair = pid;
+        u64 t0, t1;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+        u8 *const ph = comb ? (u8 *)(fh + 4) : g_p2_ph;   /* the URB's own buffer: turned in place */
+        if (!comb) p2_pair((const u8 *)(fh + 4), (int)take, lo, hi, pair, g_p2_ph);
+        p2_join(ph, (int)take, (int)pid, fh[2] == 0u && g_p2_prev_ok);
+        u8 prev = g_p2_prev;
+        for (u32 k = 0u; k < take; k++) {
+            s32 d = (signed char)(u8)(ph[k] - prev);
+            if (k == 0u && !g_p2_prev_ok) d = 0;
+            if (d < -127) d = -127;
+            g_p2_bb[k] = (u8)(s8)d;
+            prev = ph[k];
+        }
+        g_p2_prev = prev; g_p2_prev_ok = 1;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
+        g_p2_tk += t1 - t0;
+        bb_ring_push(g_p2_bb, take);
+        e_recs += take;
+        done++;
+        if (done < frames) {
+            u->status = 0; u->actual_length = 0; u->buffer_length = (s32)X4L_BUFLEN;
+            if (sys_ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
+            queued++;
+        }
+    }
+    if (queued > 0u) {
+        for (u32 i = 0u; i < X4L_URBS; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_x4l_urbs[i]);
+        while (queued > 0u) {
+            struct usbdevfs_urb *u = NULL;
+            if (sys_ioctl(fd, USBDEVFS_REAPURB, &u) < 0) break;
+            if (prereq_is_urb(u)) continue;
+            queued--;
+        }
+    }
+    if (!ok) { stream_fail_log("p2 data", (s64)done); return -1; }
+    if (!got_st && bulk_read_exact(fd, (u8 *)st, sizeof(st), tmo) != 0) { stream_fail_log("p2 stats", -1); return -1; }
+    g_p2_frames += done; g_p2_recs += e_recs; g_p2_lost += e_lost;
+    {
+        char b[260], *bp = b;
+        const u64 tot = (u64)e_recs + e_lost;
+        bp = buf_str(bp, "[p2] frames="); bp = buf_u64(bp, done);
+        bp = buf_str(bp, " lost_pm="); bp = buf_u64(bp, tot ? (u64)e_lost * 1000u / tot : 0u);
+        bp = buf_str(bp, " changes="); bp = buf_u64(bp, st[14]);
+        bp = buf_str(bp, " pair="); bp = buf_u64(bp, g_p2_last_pair & 3u); *bp++ = '/'; bp = buf_u64(bp, (g_p2_last_pair >> 2) & 3u);
+        bp = buf_str(bp, (g_p2_last_pair & 16u) ? " both" : " one");
+        bp = buf_str(bp, " ns="); bp = buf_u64(bp, e_recs ? g_p2_tk * 1000000000ull / p2_frq() / e_recs : 0u);
+        bp = buf_str(bp, " bad="); bp = buf_u64(bp, g_p2_bad);
+        bp = buf_str(bp, " ms="); bp = buf_u64(bp, (now_us() - g_stream_hdr_us) / 1000u);
+        bp = buf_str(bp, " tk="); bp = buf_u64(bp, st[12]);
+        bp = buf_str(bp, " cyc all/pack/usb="); bp = buf_u64(bp, st[3]); *bp++ = '/'; bp = buf_u64(bp, st[4]); *bp++ = '/'; bp = buf_u64(bp, st[5]);
+        bp = buf_str(bp, " back="); bp = buf_u64(bp, st[6]);
+        bp = buf_str(bp, " buf="); bp = buf_u64(bp, st[7]);
+        bp = buf_str(bp, " pw0..3=");
+        for (int r = 0; r < 4; r++) { bp = buf_u64(bp, (u64)st[8 + r]); *bp++ = r < 3 ? '/' : '\n'; }
+        sys_write(1, b, (size_t)(bp - b));
+        g_p2_tk = 0u;
+    }
+    rsp->status = 0u;
+    g_last_in_us = now_us();
+    return 0;
+}
+
+#define ALT_BLK      32768u
+#define ALT_BLKS     64u
+#define ALT_MAGIC    0x31424b52u
+static u8  g_alt_blk[ALT_BLK] __attribute__((aligned(64)));
+static u8  g_alt_all[ALT_BLKS * ALT_BLK] __attribute__((aligned(64)));
+static u64 g_alt_next, g_alt_lost, g_alt_samp, g_alt_log_us;
+static int g_alt_have;
+static u32 g_alt_refused;
+
+/* one request of the alternative hook: ALT_BLKS blocks of FM bytes, each with a 32-byte header carrying the
+ * absolute index of its first sample; a gap between blocks is lost signal and filled as such */
+/* one setup command to the alternative hook, its answer read and logged */
+static u32 alt_cmd(int fd, u32 cmd, u32 a0)
+{
+    struct odji_req req = { ODJI_MAGIC, cmd, a0, 0u, 0u, 0u };
+    struct odji_rsp r = { 0u, 0u, 0xffffffffu, 0u };
+    u8 pay[64];
+    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
+        bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) == 0 && r.len && r.len <= sizeof(pay))
+        bulk_read_exact(fd, pay, r.len, 1000);
+    char b[80], *bp = b;
+    bp = buf_str(bp, "[alt] cmd "); bp = buf_u64(bp, cmd); bp = buf_str(bp, " status 0x");
+    bp = buf_hex16(bp, r.status >> 16); bp = buf_hex16(bp, r.status & 0xffffu); *bp++ = '\n';
+    sys_write(1, b, (size_t)(bp - b));
+    return r.status;
+}
+
+/* the second core's counters and memory map (as the hook's own receiver reads them), to the log */
+static void alt_cp_status(int fd)
+{
+    {   /* the hook's own profile: cpt blocks samples overruns stalls backlog tot_lo tot_hi inv demod clean usb blkmax cache */
+        struct odji_req req = { ODJI_MAGIC, 21u, 0u, 0u, 0u, 0u };
+        struct odji_rsp r;
+        u32 w[14];
+        if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
+            bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) == 0 && r.len == 56u &&
+            bulk_read_exact(fd, (u8 *)w, 56u, 1000) == 0) {
+            char b[260], *bp = b;
+            bp = buf_str(bp, "[altprof]");
+            for (u32 k = 0u; k < 14u; k++) { *bp++ = ' '; bp = buf_u64(bp, w[k]); }
+            *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+        }
+    }
+    static const u32 at[5] = { 0x611ff000u, 0x611ff040u, 0x611ff100u, 0xe000ed78u, 0xe000ef90u }, nw[5] = { 14u, 24u, 36u, 4u, 4u };
+    for (u32 i = 0u; i < 5u; i++) {
+        struct odji_req req = { ODJI_MAGIC, 2u, at[i], nw[i], 0u, 0u };
+        struct odji_rsp r;
+        u32 w[40];
+        if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req) ||
+            bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) != 0 || r.len != nw[i] * 4u ||
+            bulk_read_exact(fd, (u8 *)w, r.len, 1000) != 0) { out_str("[alt] cp-status read failed\n"); return; }
+        for (u32 j = 0u; j < nw[i]; j += 4u) {
+            char b[120], *bp = b;
+            bp = buf_str(bp, "[altcp] "); bp = buf_hex16(bp, (at[i] + j * 4u) & 0xffffu);
+            for (u32 k = j; k < j + 4u && k < nw[i]; k++) { *bp++ = ' '; bp = buf_hex16(bp, w[k] >> 16); bp = buf_hex16(bp, w[k] & 0xffffu); }
+            *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+        }
+    }
+}
+
+/* the radio main core's MPU regions (RNR selected by a write, RBAR/RASR read), while no stream runs */
+static void alt_ap_mpu(int fd)
+{
+    for (u32 r = 0u; r < 16u; r++) {
+        u32 m[6 + 2] = { ODJI_MAGIC, 8u, 1u, 0u, 0u, 0u, 0xe000ed98u, r };
+        struct odji_rsp rs;
+        if (bulk_xfer(fd, EP_OUT, m, sizeof(m), 2000) != (s64)sizeof(m) ||
+            bulk_read_exact(fd, (u8 *)&rs, sizeof(rs), 3000) != 0) return;
+        if (rs.len) { u8 t[64]; if (rs.len <= 64u) bulk_read_exact(fd, t, rs.len, 1000); }
+        struct odji_req req = { ODJI_MAGIC, 2u, 0xe000ed9cu, 2u, 0u, 0u };
+        u32 w[2] = {0};
+        if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req) ||
+            bulk_read_exact(fd, (u8 *)&rs, sizeof(rs), 3000) != 0 || rs.len != 8u ||
+            bulk_read_exact(fd, (u8 *)w, 8u, 1000) != 0) return;
+        char b[80], *bp = b;
+        bp = buf_str(bp, "[altap] region "); bp = buf_u64(bp, r); *bp++ = ' ';
+        bp = buf_hex16(bp, w[0] >> 16); bp = buf_hex16(bp, w[0] & 0xffffu); *bp++ = ' ';
+        bp = buf_hex16(bp, w[1] >> 16); bp = buf_hex16(bp, w[1] & 0xffffu); *bp++ = '\n';
+        sys_write(1, b, (size_t)(bp - b));
+    }
+    u32 m[6 + 2] = { ODJI_MAGIC, 8u, 1u, 0u, 0u, 0u, 0xe000ed98u, 12u };
+    struct odji_rsp rs;
+    if (bulk_xfer(fd, EP_OUT, m, sizeof(m), 2000) == (s64)sizeof(m)) bulk_read_exact(fd, (u8 *)&rs, sizeof(rs), 3000);
+}
+
+static int alt_send_req(int fd)
+{
+    struct odji_req req = { ODJI_MAGIC, 18u, 3u, 5u, ALT_BLKS * ALT_BLK, 1u | (1u << 13) | (1u << 20) };
+    return bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) ? 0 : -1;
+}
+
+/* a command for the hook while a stream request is queued: read that response away first */
+static void alt_drain(int fd)
+{
+    struct odji_rsp r;
+    g_alt_pending = 0;
+    if (bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000) != 0) return;
+    for (u32 left = r.len; left; ) {
+        u32 n = left < ALT_BLK ? left : ALT_BLK;
+        if (bulk_read_exact(fd, g_alt_blk, n, 3000) != 0) return;
+        left -= n;
+    }
+}
+
+static int alt_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
+{
+    if (g_alt_cfg_fd != fd) {
+        g_alt_pending = 0;
+        if (alt_set_cfg(fd) != 0) { stream_fail_log("alt cfg", -1); return -1; }
+        g_alt_cfg_fd = fd;
+    }
+    {   /* after each tune, as the hook's own receiver does: tune held, slow DC cal, search held, 32 KiB USB TX */
+        static u32 s_nf_setup;
+        if (s_nf_setup != g_alt_tuned) {
+            s_nf_setup = g_alt_tuned;
+            alt_cmd(fd, 20u, 1u);
+            alt_cmd(fd, 23u, 1u);
+            alt_cmd(fd, 22u, 1u);
+            alt_cmd(fd, 26u, 32768u);
+        }
+    }
+    {
+        static u32 s_ep;
+        if (++s_ep == 30u) { if (g_alt_pending) alt_drain(fd); alt_cp_status(fd); alt_ap_mpu(fd); }
+    }
+    /* the next request is sent while this one still delivers (as the hook expects), so the stream never stops */
+    if (!g_alt_pending && alt_send_req(fd) != 0) { stream_fail_log("alt req", -1); return -1; }
+    g_alt_pending = 0;
+    const u64 t_req = now_us();
+    if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0 || rsp->magic != ODJI_MAGIC || rsp->cmd != 18u) {
+        stream_fail_log("alt hdr", -1); g_alt_cfg_fd = -1; return -1;
+    }
+    g_stream_hdr_us = now_us();
+    if (rsp->status != 0u || rsp->len != ALT_BLKS * ALT_BLK) {
+        if (rsp->len && rsp->len <= sizeof(g_alt_blk)) bulk_read_exact(fd, g_alt_blk, rsp->len, tmo);
+        if (rsp->status != g_alt_refused) {
+            char b[80], *bp = b;
+            bp = buf_str(bp, "[alt] stream refused, status 0x"); bp = buf_hex16(bp, rsp->status >> 16);
+            bp = buf_hex16(bp, rsp->status & 0xffffu); *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+        }
+        g_alt_refused = rsp->status;
+        return -1;
+    }
+    g_alt_refused = 0u;
+    /* the next request queued now; the whole window read in one pipelined transfer, so USB never waits on us */
+    if (alt_send_req(fd) != 0) { stream_fail_log("alt prefetch", -1); return -1; }
+    g_alt_pending = 1;
+    if (bulk_read_exact(fd, g_alt_all, ALT_BLKS * ALT_BLK, tmo) != 0) { stream_fail_log("alt data", -1); g_alt_pending = 0; g_alt_cfg_fd = -1; return -1; }
+    int lvl_done = 0;
+    for (u32 k = 0u; k < ALT_BLKS; k++) {
+        u8 *blk = g_alt_all + k * ALT_BLK;
+        const u32 *h = (const u32 *)(const void *)blk;
+        const u32 ns = h[6];
+        if (h[0] != ALT_MAGIC || ns > ALT_BLK - 32u) { stream_fail_log("alt blk", (s64)h[0]); return -1; }
+        if (!ns) continue;                              /* an empty block carries no position */
+        const u64 abs = (u64)h[2] | ((u64)h[3] << 32);
+        if (!g_alt_have || abs < g_alt_next) {          /* a new stream: the decoder starts over here */
+            __atomic_store_n(&g_bb_seam_wr, __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        } else if (abs > g_alt_next) {
+            const u64 gap = abs - g_alt_next;
+            g_alt_lost += gap;
+            x4l_fill(gap > 2000000u ? 2000000u : (u32)gap);
+        }
+        if (ns) { if (!lvl_done) { alt_level(blk + 32, ns); lvl_done = 1; } bb_ring_push(blk + 32, ns); }
+        g_alt_next = abs + ns; g_alt_have = 1; g_alt_samp += ns;
+    }
+    rsp->status = 0u;
+    g_last_in_us = now_us();
+    const u64 now = now_us();
+    if (now - g_alt_log_us >= 4000000ULL) {
+        char b[220], *bp = b;
+        bp = buf_str(bp, "[alt] samples="); bp = buf_u64(bp, g_alt_samp);
+        bp = buf_str(bp, " hdr_ms="); bp = buf_u64(bp, (g_stream_hdr_us - t_req) / 1000ULL);
+        bp = buf_str(bp, " epoch_ms="); bp = buf_u64(bp, (now - t_req) / 1000ULL);
+        bp = buf_str(bp, " abs="); bp = buf_u64(bp, g_alt_next);
+        bp = buf_str(bp, " lost_pm="); bp = buf_u64(bp, (g_alt_samp + g_alt_lost) ? g_alt_lost * 1000ULL / (g_alt_samp + g_alt_lost) : 0ULL);
+        bp = buf_str(bp, " tip="); if (g_alt_tip_log < 0) { *bp++ = 45; bp = buf_u64(bp, (u64)(-g_alt_tip_log)); } else bp = buf_u64(bp, (u64)g_alt_tip_log);
+        *bp++ = '\n';
+        sys_write(1, b, (size_t)(bp - b));
+        g_alt_log_us = now; g_alt_samp = g_alt_lost = 0ULL;
+    }
+    return 0;
+}
+
+/* ---- tg hook receiver: the reader of its packed stream; the frames go to our four-receiver combiner ---- */
+static inline u64 cntvct_now(void);
+static inline u64 cntfrq_hz(void);
+#include "tghook/iq_pack.h"
+#define TG_URBS     128u
+#define TG_URB_LEN  32768u
+#define TG_CHUNK    64u
+#define TG_FLAGS    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_STRIDE(4) | IQP_F_FOUR | IQP_F_FAST_GAIN)
+static u8 g_tg_buf[TG_URBS][TG_URB_LEN] __attribute__((aligned(64)));
+static struct usbdevfs_urb g_tg_in[TG_URBS], g_tg_out;
+static struct odji_req g_tg_outreq, g_tg_q, g_tg_more;
+static u32 g_tg_queued, g_tg_out_busy, g_tg_head, g_tg_pos, g_tg_len, g_tg_have;
+static u8 g_tg_frame[TG_URB_LEN] __attribute__((aligned(16)));     /* the spare: a frame for a full queue */
+/* The frames wait here for the four-receiver combiner (x4_front_main / x4_back_main, x4comb.c), which turns them
+ * into the int8 FM baseband of the ring and so into our decoder. Frame k of the queue lives in g_tg_ring[k % TG_RING];
+ * the queue holds at most X4Q_N < TG_RING frames, so a frame is never overwritten before the combiner took it. */
+#define TG_RING 128u
+static u8 g_tg_ring[TG_RING][TG_URB_LEN] __attribute__((aligned(64)));
+static u32 g_tg_carry;
+static struct iqp_stats g_tg_st;
+static u64 g_tg_samp, g_tg_lost, g_tg_ringlost, g_tg_paused, g_tg_log_us;
+static u32 g_tg_frames, g_tg_pk_max, g_tg_gain;
+static int g_tg_fd_cur = -1;
+static u64 g_tg_wait_us;
+
+static int tg_submit(struct usbdevfs_urb *u, u32 ep, void *data, u32 len)
+{
+    mset(u, 0, sizeof(*u));
+    u->type = USBDEVFS_URB_TYPE_BULK;
+    u->endpoint = (u8)ep;
+    u->buffer = data;
+    u->buffer_length = (s32)len;
+    return sys_ioctl(g_tg_fd_cur, USBDEVFS_SUBMITURB, u) < 0 ? -1 : 0;
+}
+
+static int tg_submit_in(u32 i)
+{
+    if (tg_submit(&g_tg_in[i], EP_IN, g_tg_buf[i], TG_URB_LEN) < 0) return -1;
+    g_tg_queued++;
+    return 0;
+}
+
+static struct usbdevfs_urb *tg_reap(u32 ms)
+{
+    for (;;) {
+        struct usbdevfs_urb *u = NULL;
+        if (sys_ioctl(g_tg_fd_cur, USBDEVFS_REAPURBNDELAY, &u) == 0) {
+            if (u == &g_tg_out) g_tg_out_busy = 0; else g_tg_queued--;
+            return u;
+        }
+        struct pollfd pfd = { g_tg_fd_cur, POLLOUT, 0 };
+        struct timespec ts = { (s64)(ms / 1000u), (s64)((ms % 1000u) * 1000000u) };
+        const u64 tw = now_us();
+        s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+        g_tg_wait_us += now_us() - tw;
+        if (pr == -4) continue;
+        if (pr <= 0 || (pfd.revents & ~POLLOUT)) return NULL;
+    }
+}
+
+static int tg_ask(const struct odji_req *q)
+{
+    if (g_tg_out_busy) return -1;
+    g_tg_outreq = *q;
+    if (tg_submit(&g_tg_out, EP_OUT, &g_tg_outreq, sizeof(g_tg_outreq)) < 0) return -1;
+    g_tg_out_busy = 1;
+    return 0;
+}
+
+static int tg_read_exact(void *dst, u32 n)
+{
+    u8 *o = (u8 *)dst;
+    while (n) {
+        if (g_tg_have && g_tg_pos < g_tg_len) {
+            u32 c = g_tg_len - g_tg_pos < n ? g_tg_len - g_tg_pos : n;
+            const u8 *src = g_tg_buf[(g_tg_head + TG_URBS - 1u) % TG_URBS] + g_tg_pos;
+            u32 i = 0u;
+            if ((((u64)o | (u64)src) & 7u) == 0u) for (; i + 8u <= c; i += 8u) *(u64 *)(void *)(o + i) = *(const u64 *)(const void *)(src + i);
+            for (; i < c; i++) o[i] = src[i];
+            o += c; n -= c; g_tg_pos += c;
+            continue;
+        }
+        if (g_tg_have) { g_tg_have = 0; if (tg_submit_in((g_tg_head + TG_URBS - 1u) % TG_URBS) < 0) return -1; }
+        struct usbdevfs_urb *u = tg_reap(1000u);
+        if (!u || u->status != 0) return -1;
+        if (u == &g_tg_out) continue;
+        if (u != &g_tg_in[g_tg_head]) return -1;
+        g_tg_len = (u32)u->actual_length; g_tg_pos = 0u; g_tg_have = 1;
+        g_tg_head = (g_tg_head + 1u) % TG_URBS;
+    }
+    return 0;
+}
+
+static void tg_queue_stop(void)
+{
+    for (u32 i = 0u; i < TG_URBS; i++) sys_ioctl(g_tg_fd_cur, USBDEVFS_DISCARDURB, &g_tg_in[i]);
+    if (g_tg_out_busy) sys_ioctl(g_tg_fd_cur, USBDEVFS_DISCARDURB, &g_tg_out);
+    while ((g_tg_queued > 0u || g_tg_out_busy) && tg_reap(500u)) { }
+    g_tg_queued = 0u; g_tg_out_busy = 0u;
+}
+
+/* stream off: the URBs taken back, and what the hook still sends read away (it gives up on the broken transfer) */
+static void tg_stop(int fd)
+{
+    if (!g_tg_run) return;
+    g_tg_fd_cur = fd;
+    tg_queue_stop();
+    g_tg_run = 0;
+    sleep_us(300000u);
+    u8 junk[16384];
+    while (bulk_xfer(fd, EP_IN, junk, sizeof(junk), 50) > 0) { }
+}
+
+/* The O4 search's gain tables and the receivers' DC words (the hook's view/radio.c gain_msg): all three gains
+ * `db`, slow DC tracking only, and the search let run so that the next window takes them */
+static void tg_gain_idle(int fd, int db)
+{
+    static const u32 GA[5][3] = {
+        { 0x71277468u, 0x0aec1900u, 0x06121e2du }, { 0x712775a4u, 0x0aec1900u, 0x06121e2du },
+        { 0x712776e0u, 0x0aec1900u, 0x06121e2du }, { 0x7127781cu, 0x0aec1900u, 0x06121e28u },
+        { 0x71277958u, 0x0aec1900u, 0x06121e2du } };
+    static const u32 DC[8] = { 0x7120ebd4u, 0x7120ebf0u, 0x7120ec0cu, 0x7120ec28u,
+                               0x7120ec44u, 0x7120ec60u, 0x7120ec7cu, 0x7120ec98u };
+    struct { struct odji_req q; u32 w[2 * 5 + 8 + 1][2]; } m;
+    const u32 g = (u8)(s8)db;
+    u32 n = 0u;
+    for (u32 i = 0u; i < 5u; i++) {
+        m.w[n][0] = GA[i][0];      m.w[n++][1] = (GA[i][1] & 0xffffu) | g << 16 | g << 24;
+        m.w[n][0] = GA[i][0] + 4u; m.w[n++][1] = (GA[i][2] & ~0xffu) | g;
+    }
+    for (u32 i = 0u; i < 8u; i++) { m.w[n][0] = DC[i]; m.w[n++][1] = 0x00000100u; }
+    m.w[n][0] = 0x7302a690u; m.w[n++][1] = 0xe027e146u;
+    m.q = (struct odji_req){ ODJI_MAGIC, CMD_W32_BATCH, n, 0u, 0u, 0u };
+    struct odji_rsp r;
+    if (bulk_xfer(fd, EP_OUT, &m, sizeof(m), 1000) != (s64)sizeof(m)) return;
+    bulk_read_exact(fd, (u8 *)&r, sizeof(r), 3000);
+}
+
+static u64 g_tg_exit_us, g_tg_out_us, g_tg_out_max;
+static u32 g_tg_reqs, g_tg_fresh_n;
+static int tg_stream_epoch(int fd, struct odji_rsp *rsp, u32 tmo)
+{
+    (void)tmo;
+    {
+        const u64 t = now_us();
+        if (g_tg_exit_us) { const u64 d = t - g_tg_exit_us; g_tg_out_us += d; if (d > g_tg_out_max) g_tg_out_max = d; }
+    }
+    g_tg_fd_cur = fd;
+    if (!g_tg_run) {
+        static int rt;
+        if (!rt) { rt = 1; set_stream_rt_prio(10); }   /* late by a few ms, the hook's 3 ms ring overruns */
+        x4q_drain();                                   /* a new stream: the combiner starts over, a seam for the decoder */
+        fm_cvbs_x4_reset(&g_x4l);
+        g_x4q_seam = 1u; g_tg_carry = 0u;
+        g_tg_head = g_tg_pos = g_tg_len = g_tg_have = g_tg_queued = g_tg_out_busy = 0u;
+        for (u32 i = 0u; i < TG_URBS; i++) if (tg_submit_in(i) < 0) { stream_fail_log("tg urb", -1); tg_queue_stop(); return -1; }
+        const u32 hdr = (u32)sizeof(struct iqp_frame_hdr);
+        g_tg_q = (struct odji_req){ ODJI_MAGIC, CMD_IQ_STREAM_PACKED, TG_CHUNK, 0x0fu, (TG_URB_LEN - 1024u - hdr) / 8u, TG_FLAGS | IQP_F_KEEP };
+        g_tg_more = g_tg_q; g_tg_more.a3 |= IQP_F_CONTINUE;
+        if (tg_ask(&g_tg_q) < 0) { stream_fail_log("tg ask", -1); tg_queue_stop(); return -1; }
+        g_tg_run = 1;
+    }
+    /* one request's answer: a header, its frames, the hook's statistics; the next request goes out at once */
+    struct odji_rsp r;
+    if (tg_read_exact(&r, sizeof(r)) < 0 || r.magic != ODJI_MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) goto broke;
+    g_stream_hdr_us = now_us();
+    const u32 f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
+    const u32 bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : n) + (u32)sizeof(struct iqp_frame_hdr);
+    if (bytes > TG_URB_LEN) goto broke;
+    g_tg_reqs++; if (!IQP_STATUS_RESUMED(r.status)) g_tg_fresh_n++;
+    if (tg_ask(&g_tg_more) < 0) goto broke;
+    u32 ep_pk = 0u;
+    for (u32 i = 0u; i < g_tg_q.a0; i++) {
+        const u32 qh = g_x4q_head, fill = qh - __atomic_load_n(&g_x4q_tail, __ATOMIC_ACQUIRE);
+        if (fill > g_x4q_max) g_x4q_max = fill;
+        const int full = fill >= X4Q_N;
+        u8 *slot = full ? g_tg_frame : g_tg_ring[qh % TG_RING];
+        if (tg_read_exact(slot, bytes) < 0) goto broke;
+        struct iqp_frame_hdr *h = (struct iqp_frame_hdr *)(void *)slot;
+        if (h->magic != IQP_MAGIC || h->n * 8u + sizeof(*h) > bytes) goto broke;
+        g_tg_frames++;
+        g_tg_lost += h->lost;
+        if (h->peak > g_tg_pk_max) g_tg_pk_max = h->peak;
+        if (h->peak > ep_pk) ep_pk = h->peak;
+        if (h->shift >= IQP_GAIN_LEAST) g_tg_gain = h->shift;
+        /* the combiner is behind, or a stub of a frame at a receiver pause: its samples go as lost, the decoder keeps time */
+        if (full || h->n < 64u || (h->fmt & IQP_FMT_MASK) != IQP_FMT_IQ8X4) {
+            g_tg_carry += h->n + h->lost;
+            if (full) { g_x4q_drop++; g_x4l_lost += h->n; }
+            continue;
+        }
+        g_tg_samp += h->n;
+        x4q_slot_t *q = &g_x4q[qh % X4Q_N];
+        q->src = (const int8_t *)(const void *)(slot + sizeof(*h));
+        q->urb = NULL;
+        q->n = h->n;
+        q->fused = 0u;
+        q->lost = g_tg_carry + h->lost;
+        q->seam = g_x4q_seam;
+        g_tg_carry = 0u; g_x4q_seam = 0u;
+        g_x4l_recs += h->n; g_x4l_lost += h->lost; g_x4l_frames++;
+        __atomic_store_n(&g_x4q_head, qh + 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_x4q_fwait, __ATOMIC_SEQ_CST)) futex_wake(&g_x4q_head, 1u);
+    }
+    {   /* the signal level for the HUD and the recorder, as the single-receiver stream's header gives it */
+        const u32 pk = ep_pk > 2047u ? 2047u : ep_pk;
+        __atomic_store_n(&g_bb_pk_iq, pk, __ATOMIC_RELAXED);
+    }
+    struct iqp_stats st;
+    if (tg_read_exact(&st, sizeof(st)) < 0 || st.magic != IQP_STATS_MAGIC) goto broke;
+    g_tg_ringlost += st.lost; g_tg_paused += st.paused;
+    g_tg_st = st;
+    g_tg_q = g_tg_more;
+    rsp->magic = ODJI_MAGIC; rsp->cmd = CMD_IQ_STREAM_PACKED; rsp->status = 0u; rsp->len = 0u;
+    g_last_in_us = now_us();
+    {
+        const u64 now = now_us();
+        if (now - g_tg_log_us >= 4000000ULL) {
+            char b[400], *bp = b;
+            bp = buf_str(bp, "[tg] samples="); bp = buf_u64(bp, g_tg_samp);
+            bp = buf_str(bp, " frames="); bp = buf_u64(bp, g_tg_frames);
+            bp = buf_str(bp, " lost="); bp = buf_u64(bp, g_tg_lost);
+            bp = buf_str(bp, " ringlost="); bp = buf_u64(bp, g_tg_ringlost);
+            bp = buf_str(bp, " paused="); bp = buf_u64(bp, g_tg_paused);
+            bp = buf_str(bp, " peak="); bp = buf_u64(bp, g_tg_pk_max);
+            bp = buf_str(bp, " gain_db="); if (g_tg_gain >= IQP_GAIN_ZERO) bp = buf_u64(bp, g_tg_gain - IQP_GAIN_ZERO); else { *bp++ = 45; bp = buf_u64(bp, IQP_GAIN_ZERO - g_tg_gain); }
+            bp = buf_str(bp, " win_ms="); bp = buf_u64(bp, (now - g_tg_log_us) / 1000ULL);
+            bp = buf_str(bp, " outside_ms="); bp = buf_u64(bp, g_tg_out_us / 1000ULL); bp = buf_str(bp, " max_ms="); bp = buf_u64(bp, g_tg_out_max / 1000ULL);
+            bp = buf_str(bp, " ppoll_ms="); bp = buf_u64(bp, g_tg_wait_us / 1000ULL); g_tg_wait_us = 0ULL;
+            bp = buf_str(bp, " reqs="); bp = buf_u64(bp, g_tg_reqs); bp = buf_str(bp, " restarted="); bp = buf_u64(bp, g_tg_fresh_n); g_tg_reqs = g_tg_fresh_n = 0u;
+            g_tg_out_us = g_tg_out_max = 0ULL;
+            bp = buf_str(bp, " | req: samples="); bp = buf_u64(bp, g_tg_st.samples);
+            bp = buf_str(bp, " ticks="); bp = buf_u64(bp, g_tg_st.ticks);
+            bp = buf_str(bp, " pack_kc="); bp = buf_u64(bp, g_tg_st.pack_cycles_lo / 1000u);
+            bp = buf_str(bp, " usb_kc="); bp = buf_u64(bp, g_tg_st.usb_cycles_lo / 1000u);
+            bp = buf_str(bp, " cyc_tick="); bp = buf_u64(bp, g_tg_st.cycles_per_tick);
+            bp = buf_str(bp, " backlog="); bp = buf_u64(bp, g_tg_st.max_backlog);
+            bp = buf_str(bp, " ccr="); bp = buf_hex16(bp, g_tg_st.ccr >> 16);
+            *bp++ = '\n';
+            sys_write(1, b, (size_t)(bp - b));
+            x4l_log();                                 /* the combiner: its reference, the four powers, its timing */
+            g_tg_log_us = now; g_tg_samp = g_tg_lost = g_tg_ringlost = g_tg_paused = 0ULL; g_tg_frames = 0u; g_tg_pk_max = 0u;
+        }
+    }
+    g_tg_exit_us = now_us();
+    return 0;
+broke:
+    stream_fail_log("tg stream", -1);
+    tg_queue_stop();
+    g_tg_run = 0;
+    sleep_us(300000u);
+    {
+        u8 junk[16384];
+        while (bulk_xfer(fd, EP_IN, junk, sizeof(junk), 50) > 0) { }
+    }
+    return -1;
+}
+
+static int stream_epoch(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3, struct odji_rsp *rsp, u32 tmo)
+{
+    if (tg_hook_on()) return tg_stream_epoch(fd, rsp, tmo);
+    if (alt_hook_on()) return alt_stream_epoch(fd, rsp, tmo);
+    if (g_x4_live) {
+        if ((g_x4_live == 2u || g_x4_live == 4u ? x4_stream_epoch(fd, rsp, tmo) : p2_stream_epoch(fd, rsp, tmo)) == 0) { g_x4l_fail = 0u; return 0; }
+        if (++g_x4l_fail >= 3u) {
+            g_x4_live = 0u;
+            sys_write(1, "[x4] live off: the hook does not serve the four-receiver stream\n", 64);
+        }
+        return -1;
+    }
+    if (g_x4q_head != g_x4q_tail) x4q_drain();
+    return s2_cmd_stream_to_ring(fd, cmd, a0, a1, a2, a3, rsp, tmo);
 }
 
 /* How long a parfor helper keeps spinning after a slice before it sleeps on the futex. A strip runs
@@ -3615,8 +4836,17 @@ static void demod_worker_main(void)
             g_demod.tbc_pred_field_lines = (next_slice == 0 && g_gapfill && s_s0_pred < 6u &&
                                             next_field_l > 250.0) ? next_field_l : -1.0;
             g_demod.strip_pred = 0;
-            int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
-                                                    next_slice, num_strips, &v_rel);
+            int seam_skip = 0;
+            if (g_seam_guard) {
+                const u64 seam = __atomic_load_n(&g_bb_seam_wr, __ATOMIC_ACQUIRE);
+                if ((double)seam > stream_vsync_abs && seam < win_end) {
+                    g_demod.hole_since_vs = 1;
+                    if (next_slice != 0) seam_skip = 1;
+                }
+            }
+            int sl_ok = seam_skip ? 0 : fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
+                                                                    next_slice, num_strips, &v_rel);
+            if (seam_skip) { g_demod.strip_fail = 12; g_demod.strip_fail_arg = 0; }
             g_demod.hole_s = 0; g_demod.hole_e = 0;   /* the full-field paths must not see a stale range */
             const int sl_pred = (sl_ok && next_slice == 0 && g_demod.strip_pred) ? 1 : 0;
             if (next_slice == 0) {
@@ -3634,7 +4864,8 @@ static void demod_worker_main(void)
                 else if (!win_hole) s_s0_miss++;
             }
             if (!sl_ok && g_gapfill && s_fw_run < (u32)num_strips &&
-                !(next_slice == 0 && s_s0_miss >= 3u)) {
+                !(next_slice == 0 && (s_s0_miss >= 3u || g_demod.hole_since_vs))) {
+                /* (after a hole the predicted origin may be off by whole lines: relock at once) */
                 /* Flywheel: the hook keeps the sample timeline across its DMA gaps, so the next strip
                  * is where the prediction says. Keep the old picture in this band and go on; strip 0
                  * re-measures the V-sync once it decodes again. A real signal loss runs out of the
@@ -3645,7 +4876,9 @@ static void demod_worker_main(void)
                 if (is_last_st) {
                     /* publish the field anyway (old content in the failed bands) so the display
                      * cadence and the DVR/live output stay at the field rate */
-                    g_demod.blit_yoff_q8 = is_pal ? 0 : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
+                    g_demod.blit_vsoft = g_vsoft;
+                    g_demod.blit_yoff_q8 = is_pal ? ((next_field_l > 312.5) ? -(g_bob_q8 * 3) / 2 : (g_bob_q8 * 3) / 2)
+                                          : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
                     render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, g_pipe_dbm, cur_ant,
                                            g_pipe_hsync, ++g_shm_seq_counter, 1, (const s8 *)g_slice_buf,
                                            win_len, next_slice, num_strips);
@@ -3739,7 +4972,9 @@ static void demod_worker_main(void)
                 stream_vsync_abs = (double)win_start + v_rel;
             }
             if (next_slice == 0) next_field_l = g_demod.tbc_field_lines;
-            g_demod.blit_yoff_q8 = is_pal ? 0 : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
+            g_demod.blit_vsoft = g_vsoft;
+            g_demod.blit_yoff_q8 = is_pal ? ((next_field_l > 312.5) ? -(g_bob_q8 * 3) / 2 : (g_bob_q8 * 3) / 2)
+                                          : ((next_field_l > 262.5) ? -g_bob_q8 : g_bob_q8);
             render_live_video_band(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant,
                                    hs, seq_now, 1, (const s8 *)g_slice_buf, win_len,
                                    next_slice, num_strips);
@@ -4739,6 +5974,8 @@ int c_main(int argc, char **argv)
     int pipe_pending_reset = 0;
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
+    (void)spawn_worker_thread(x4_back_main, g_x4b_stack + sizeof(g_x4b_stack), CLONE_THREAD_FLAGS);
+    (void)spawn_worker_thread(x4_front_main, g_x4f_stack + sizeof(g_x4f_stack), CLONE_THREAD_FLAGS);
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
     int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
     g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
@@ -5125,6 +6362,90 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-outgap ")) {
                             s32 v = parse_dec(line + 11);
                             g_out_gap_us = (v < 0) ? 0u : (v > 20000 ? 20000u : (u32)v);
+                        } else if (starts_with(line, "set-seam ")) {
+                            g_seam_guard = parse_dec(line + 9) ? 1 : 0;
+                        } else if (starts_with(line, "x4-bench ")) {
+                            if (fd >= 0) x4_bench(fd, parse_dec(line + 9));
+                            pipe_pending_reset = 1;
+                        } else if (starts_with(line, "x4-zdump")) {
+                            /* "x4-zdump": 48 frames as the live stream gets them (header, records straight from the
+                             * hook's ring, zero-length packet), records only into x4dump_z.bin, with each frame's
+                             * read sizes checked */
+                            struct odji_req zq = { ODJI_MAGIC, CMD_IQ_STREAM_X4, 48u, 15u, X4L_N, 1u };
+                            u32 zgot = 0u, zbad = 0u, zlost = 0u, zsz = 0u;
+                            int zok = (fd >= 0) && (!g_prereq_stream || prereq_flush(fd, 3000u) == 0) &&
+                                      bulk_xfer(fd, EP_OUT, &zq, sizeof(zq), 2000) == (s64)sizeof(zq) &&
+                                      bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 3000) == 0 && rsp.magic == ODJI_MAGIC;
+                            for (u32 fi = 0u; zok && fi < 48u; fi++) {
+                                u8 *zb = g_x4l_buf[0];
+                                s64 a = bulk_xfer(fd, EP_IN, zb, X4L_BUFLEN, 3000);
+                                const u32 *zh = (const u32 *)(const void *)zb;
+                                if (a != 16 || zh[0] != X4L_MAGIC) { zbad++; zsz = (u32)a; zok = 0; break; }
+                                zlost += zh[2];
+                                s64 b = bulk_xfer(fd, EP_IN, g_iq_buf + zgot, X4L_N * 8u, 3000);
+                                if (b != (s64)(X4L_N * 8u)) { zbad++; zsz = (u32)b; zok = 0; break; }
+                                zgot += X4L_N * 8u;
+                                s64 z = bulk_xfer(fd, EP_IN, zb, X4L_BUFLEN, 3000);
+                                if (z != 0) { zbad++; zsz = 0x80000000u | (u32)z; }
+                                if (z == 64) break;
+                            }
+                            u32 zst[16];
+                            if (zok) bulk_read_exact(fd, (u8 *)zst, sizeof(zst), 3000);
+                            if (zgot) write_file_atomic(ODJI_DIR "/x4dump.tmp", ODJI_DIR "/x4dump_z.bin", g_iq_buf, zgot);
+                            char zb2[160], *zq2 = zb2;
+                            zq2 = buf_str(zq2, "[x4zdump] bytes="); zq2 = buf_u64(zq2, zgot);
+                            zq2 = buf_str(zq2, " bad="); zq2 = buf_u64(zq2, zbad);
+                            zq2 = buf_str(zq2, " size="); zq2 = buf_u64(zq2, zsz);
+                            zq2 = buf_str(zq2, " lost="); zq2 = buf_u64(zq2, zlost);
+                            zq2 = buf_str(zq2, zok ? " ok\n" : " FAILED\n");
+                            sys_write(1, zb2, (size_t)(zq2 - zb2));
+                            pipe_pending_reset = 1;
+                        } else if (starts_with(line, "x4-dump")) {
+                            /* "x4-dump [tag]": 48 frames of the hook's four-receiver stream, records only, into
+                             * x4dump_<tag>.bin (1.15 MB), and the hook's receiver stats into the log */
+                            const char *ta = line + 7;
+                            while (*ta == ' ') ta++;
+                            char dp[96], *pp = dp;
+                            pp = buf_str(pp, ODJI_DIR "/x4dump_");
+                            for (int q = 0; q < 16 && ((*ta >= 'a' && *ta <= 'z') || (*ta >= '0' && *ta <= '9')); q++) *pp++ = *ta++;
+                            pp = buf_str(pp, ".bin");
+                            *pp = 0;
+                            while (*ta == ' ') ta++;
+                            u32 dmask = (*ta >= '1' && *ta <= '9') ? (u32)parse_dec(ta) : 15u;
+                            if (dmask == 0u || dmask > 15u) dmask = 15u;
+                            const u32 dfr = 48u, dfb = 16u + 3000u * 8u;
+                            struct odji_req dreq = { ODJI_MAGIC, CMD_IQ_STREAM_X4, dfr, dmask, 3000u, 0u };
+                            u32 dgot = 0u, dbad = 0u, dlost = 0u, dst[16] = { 0 };
+                            int dok = (fd >= 0) &&
+                                      (!g_prereq_stream || prereq_flush(fd, 3000u) == 0) &&
+                                      bulk_xfer(fd, EP_OUT, &dreq, sizeof(dreq), 2000) == (s64)sizeof(dreq) &&
+                                      bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 3000) == 0 &&
+                                      rsp.magic == ODJI_MAGIC && rsp.cmd == CMD_IQ_STREAM_X4;
+                            for (u32 fi = 0u; dok && fi < dfr; fi++) {
+                                if (bulk_read_exact(fd, g_x4l_buf[0], dfb, 3000) != 0) { dok = 0; break; }
+                                const u32 *dh = (const u32 *)(const void *)g_x4l_buf[0];
+                                if (dh[0] != X4L_MAGIC || dh[3] != 3000u) dbad++;
+                                dlost += dh[2];
+                                const u8 *src = g_x4l_buf[0] + 16;
+                                for (u32 b = 0u; b < 3000u * 8u; b++) g_iq_buf[dgot + b] = src[b];
+                                dgot += 3000u * 8u;
+                            }
+                            if (dok && bulk_read_exact(fd, (u8 *)dst, sizeof(dst), 3000) != 0) dok = 0;
+                            if (dgot) write_file_atomic(ODJI_DIR "/x4dump.tmp", dp, g_iq_buf, dgot);
+                            char db[260], *bq = db;
+                            bq = buf_str(bq, "[x4dump] "); bq = buf_str(bq, dp);
+                            bq = buf_str(bq, " bytes="); bq = buf_u64(bq, dgot);
+                            bq = buf_str(bq, " bad="); bq = buf_u64(bq, dbad);
+                            bq = buf_str(bq, " lost="); bq = buf_u64(bq, dlost);
+                            bq = buf_str(bq, " pw0..3=");
+                            for (int r = 0; r < 4; r++) { bq = buf_u64(bq, (u64)dst[8 + r]); *bq++ = r < 3 ? '/' : ' '; }
+                            bq = buf_str(bq, "ctl=0x"); bq = buf_hex16(bq, dst[15] >> 16); bq = buf_hex16(bq, dst[15] & 0xffffu);
+                            bq = buf_str(bq, dok ? " ok\n" : " FAILED\n");
+                            sys_write(1, db, (size_t)(bq - db));
+                            pipe_pending_reset = 1;
+                        } else if (starts_with(line, "set-x4 ")) {
+                            const u32 xv = parse_dec(line + 7), xon = xv > 4u ? 1u : xv;   /* 1: two receivers' phases, 2: all four raw, 3: the best one alone, 4: combined on the radio */
+                            if (xon != g_x4_live) { g_x4_live = xon; g_x4l_reset = 1; g_x4l_fail = 0u; pipe_pending_reset = 1; }
                         } else if (starts_with(line, "set-prereq ")) {
                             g_prereq_on = parse_dec(line + 11) ? 1 : 0;
                         } else if (starts_with(line, "set-nice-dec ")) {
@@ -5135,6 +6456,8 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-idle-ms ")) {
                             s32 v = parse_dec(line + 12);
                             g_idle_ms = (v < 0) ? 0u : (v > 1000 ? 1000u : (u32)v);
+                        } else if (starts_with(line, "set-vsoft ")) {
+                            g_vsoft = parse_dec(line + 10) ? 1 : 0;
                         } else if (starts_with(line, "set-bob ")) {
                             s32 v = parse_dec(line + 8);
                             g_bob_q8 = (v < -128) ? -128 : (v > 128 ? 128 : v);
@@ -5344,6 +6667,7 @@ int c_main(int argc, char **argv)
             } else {
                 asel = g_auto_ant_idx & 3u;
             }
+            if (alt_hook_on() || tg_hook_on()) { is_probe = 0; asel = 0u; }   /* the alternative hook always combines all four */
             int cur_vmode = g_video_mode;
             {
                 /* 20 MHz needs the full 15.36 MSPS colour path (not FAST B/W) */
@@ -5464,7 +6788,7 @@ int c_main(int argc, char **argv)
                 bb_resume_worker();
 
                 u64 t_u0 = now_us();
-                if (s2_cmd_stream_to_ring(fd, CMD_IQ_FIELD_FM, epoch_bytes * g_epoch_mul, asel, 0u, fm_flags,
+                if (stream_epoch(fd, CMD_IQ_FIELD_FM, epoch_bytes * g_epoch_mul, asel, 0u, fm_flags,
                                           &rsp, 3000) == 0) {
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
@@ -5477,7 +6801,7 @@ int c_main(int argc, char **argv)
                         if (gap_us > s_gap_max) s_gap_max = gap_us;
                         if (hdr_us > s_hdr_max) s_hdr_max = hdr_us;
                         s_gap_t0 = now_us();
-                        if ((++s_diag_n & 63u) == 0u) {
+                        if ((++s_diag_n & 63u) == 0u && !tg_hook_on()) {   /* a command would stop the tg stream */
                             struct odji_rsp prsp;
                             u32 info[8] = { 0 };
                             if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &prsp, info, sizeof(info), 1000) == 0) {

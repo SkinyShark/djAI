@@ -259,6 +259,24 @@ cmd_setup() {
             HOOK_BIN="$VENDOR_ODJI/s2_ap_hook_g3.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$ODJI_DIR/s2_ap_hook_g3.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="/data/local/tmp/s2_ap_hook.bin"
+            # $ODJI_DIR/alt_hook: the alternative hook (sdr/althook) and its second-core image instead
+            if [ -f "$ODJI_DIR/alt_hook" ] && [ -f "$ODJI_DIR/s2_ap_hook_alt.bin" ]; then
+                HOOK_BIN="$ODJI_DIR/s2_ap_hook_alt.bin"
+                ALT_HOOK=1
+            fi
+            # The default: the second alternative hook (sdr/tghook), I/Q of all four receivers to the goggles, combined
+            # and decoded by the daemon. $ODJI_DIR/own_hook (or alt_hook) keeps the hook above. $ODJI_DIR/tg_hook tells
+            # the daemon which hook is in the radio.
+            TG_BIN="$VENDOR_ODJI/s2_ap_hook_tg.bin"
+            [ -f "$TG_BIN" ] || TG_BIN="$ODJI_DIR/s2_ap_hook_tg.bin"
+            if [ ! -f "$ODJI_DIR/own_hook" ] && [ "${ALT_HOOK:-0}" != 1 ] && [ -f "$TG_BIN" ]; then
+                HOOK_BIN="$TG_BIN"
+                ALT_HOOK=0
+                TG_HOOK=1
+                touch "$ODJI_DIR/tg_hook" 2>/dev/null || true
+            else
+                rm -f "$ODJI_DIR/tg_hook" 2>/dev/null || true
+            fi
             OMC_CHECK_ADDR="0x894"
             OMC_SLOT="0x898"
             EXPECTED_OMC="0000a625"
@@ -371,10 +389,56 @@ cmd_setup() {
     lk_send_cmd "mc 0x61128000 0x51000 $copy_hex" 250000 >/dev/null
     lk_send_cmd "mw $OMC_SLOT 0x00051001" 200000 >/dev/null
 
+    # Four-receiver combining on the radio's second core (set-x4 4): its image into unused CP ITCM, the
+    # mailbox cleared, the CP's idle loop turned into a branch to it. Only on the firmware whose idle
+    # loop is the expected word; skipped with $ODJI_DIR/no_cp_fuse or without the image.
+    CP_BIN="$VENDOR_ODJI/s2_cp_fuse.bin"
+    [ -f "$CP_BIN" ] || CP_BIN="$ODJI_DIR/s2_cp_fuse.bin"
+    CP_MBOX=0x733bc000
+    if [ "${ALT_HOOK:-0}" = 1 ]; then CP_BIN="$ODJI_DIR/s2_cp_alt.bin"; CP_MBOX=0x611ff000; fi
+    if [ "${TG_HOOK:-0}" = 1 ]; then CP_BIN=/nonexistent; fi     # it combines on the goggles, not on the second core
+    if [ -f "$CP_BIN" ] && [ ! -f "$ODJI_DIR/no_cp_fuse" ]; then
+        idle="$(lk_send_cmd "dw 0x70004118 1" 200000)"
+        if printf '%s' "$idle" | grep -qi "e7fdbf30"; then
+            cp_len_hex="$(printf '0x%x' "$(wc -c < "$CP_BIN" | tr -d ' ')")"
+            out="$(DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbdownload "$CP_BIN" 2>&1)"
+            if printf '%s' "$out" | grep -q OKAY && lk_sync_prompt; then
+                lk_send_cmd "mc 0x61128000 0x7006e500 $cp_len_hex" 250000 >/dev/null
+                first="$(od -A n -t x4 -N 4 "$CP_BIN" | tr -d ' ')"
+                if lk_send_cmd "dw 0x7006e500 1" 200000 | grep -qi "$first"; then
+                    off=0
+                    while [ "$off" -lt 56 ]; do
+                        lk_send_cmd "mw $(printf '0x%x' $((CP_MBOX + off))) 0x00000000" 60000 >/dev/null
+                        off=$((off + 4))
+                    done
+                    # park the CP on 0x4118 (b .) first: a single 32-bit store of the branch could be taken half-written
+                    lk_send_cmd "mw 0x70004118 0xe7fde7fe" 60000 >/dev/null
+                    usleep 20000 2>/dev/null || sleep 1
+                    lk_send_cmd "mw 0x70004118 0xb9f2f06a" 60000 >/dev/null
+                    if lk_send_cmd "dw 0x70004118 1" 200000 | grep -qi "b9f2f06a"; then
+                        log_msg "second-core combiner loaded ($cp_len_hex bytes)"
+                    else
+                        log_msg "warning: CP idle branch not confirmed"
+                    fi
+                else
+                    log_msg "warning: CP image readback mismatch, second core left stock"
+                fi
+            else
+                log_msg "warning: CP image download failed: $out"
+                lk_sync_prompt
+            fi
+        else
+            log_msg "CP idle word not the expected one ($idle): second core left stock"
+        fi
+    fi
+
     # Expand L1C calibrated Band 4 in volatile RAM to 5470.5-5969.5 MHz (RX only)
     popup_set "SETUP" "80" "SETTING UP ANALOG RF..." "EXPANDING 5.8 GHZ ANALOG RX BAND"
     pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 250000)"
-    if printf '%s' "$pre_l1c" | grep -qi "0a8009eb"; then
+    # not with tg_hook: that hook tunes, holds the search and sets the gain itself, on the stock search code
+    if [ "${TG_HOOK:-0}" = 1 ]; then
+        log_msg "tg hook: L1C left stock"
+    elif printf '%s' "$pre_l1c" | grep -qi "0a8009eb"; then
         if [ "$prod" = "e3t_zv902" ]; then
             lk_send_cmd "mw 0x71047078 0x00000000" 60000 >/dev/null
             lk_send_cmd "mw 0x71047084 0x0adf08ec" 60000 >/dev/null
@@ -436,7 +500,8 @@ cmd_setup() {
     log_msg "hooked AP enumerated 2ca3:1020 at $node"
 
     popup_set "SETUP" "92" "SETTING UP ANALOG RF..." "STARTING 5.8 GHZ RF FRONT-END"
-    setprop dji.sdrs_agent_service 1 2>/dev/null || true
+    # tg_hook: the stock radio service stays off while that hook runs (it writes the radio's calibration back)
+    [ "${TG_HOOK:-0}" = 1 ] || setprop dji.sdrs_agent_service 1 2>/dev/null || true
     sleep 2
 
     popup_set "SETUP" "96" "SETTING UP ANALOG RF..." "VERIFYING ANALOG RX LINK"
