@@ -564,6 +564,7 @@ def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: b
 REQUIRED_PAYLOAD = [
     "s2_ap_hook_g3.bin",
     "s2_ap_hook.bin",
+    "s2_ap_hook_tg.bin",
     "s2_sdr_daemon",
     "s2_usb3_ctl",
     "die_probe",
@@ -597,6 +598,9 @@ def verify_local_payload() -> dict[str, str]:
     hook_sz = (PAYLOAD_DIR / "s2_ap_hook_g3.bin").stat().st_size
     if hook_sz > 24576:
         raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 24 KiB limit ({hook_sz} > 24576 B)")
+    tg_sz = (PAYLOAD_DIR / "s2_ap_hook_tg.bin").stat().st_size
+    if tg_sz > 24576:
+        raise SystemExit(f"ERROR: s2_ap_hook_tg.bin exceeds 24 KiB limit ({tg_sz} > 24576 B)")
     ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 24576 B).")
     return hashes
 
@@ -1029,6 +1033,7 @@ def run_install(
 mkdir -p /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg
 cp {stage}/s2_ap_hook_g3.bin /vendor/odji/
 cp {stage}/s2_ap_hook.bin /vendor/odji/
+cp {stage}/s2_ap_hook_tg.bin /vendor/odji/
 cp {stage}/s2_sdr_daemon /vendor/odji/
 cp {stage}/s2_usb3_ctl /vendor/odji/
 cp {stage}/die_probe /vendor/odji/

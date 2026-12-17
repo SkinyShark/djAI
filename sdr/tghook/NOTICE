@@ -1,17 +1,13 @@
-sdr/tghook: second alternative Sparrow2 AP hook for four-antenna reception (the receivers' 8-bit
-I/Q sent over USB, combined on the goggles: maximal-ratio combining and a 6 MHz channel filter),
-with the hook following the receive level itself.
+sdr/tghook: second alternative Sparrow2 AP hook for four-antenna reception: the 8-bit I/Q of all four
+receivers sent over USB, with the hook following the receive level itself. The default hook on Goggles 3
+(s2_rf_switch.sh; ODJI_DIR/own_hook keeps the project's own hook).
 Copyright (C) 2026 the DJIGoggles3Analog contributors
 Copyright (c) 2026 Zuim
 Licensed under the GNU Affero General Public License, version 3 or later (COPYING).
-Parts derived from OpenDJI (MIT, Copyright (c) 2026 LAP87 and contributors) keep their notices
-in the files.
+Parts derived from OpenDJI (MIT, Copyright (c) 2026 LAP87 and contributors, LICENSE.OpenDJI) keep
+their notices in the files.
 Modified for this project: include paths, built with arm-none-eabi-gcc (build_tg.sh).
 
-The daemon (s2_sdr_daemon.c, tg_* functions) and the loader (s2_rf_switch.sh) use these files
-and the same terms apply to them. Enabled by the file ODJI_DIR/tg_hook.
-
-The picture decoder of the same project is used for this path as well, unchanged: fm_cvbs_demod.c/.h
-(OpenDJI, MIT, LICENSE.OpenDJI; built under other names by tg_cvbs.c and tg_names.h), offset.c/.h and
-video.h (AGPL). tg_view.c feeds it as that project's view does and scales its fields into the daemon's
-640x360 canvas; libc_min.c holds the few C library functions they need in the daemon's -nostdlib build.
+Only the hook comes from that project. The daemon reads its stream (s2_sdr_daemon.c, tg_* functions,
+under the same terms) and hands the frames to this project's own four-receiver combiner (x4comb.c),
+FM decoder (fm_cvbs_demod.c) and display.

@@ -1,0 +1,9 @@
+s2_ap_hook_tg.bin — the four-antenna receive hook loaded into the goggles' radio
+AGPL-3.0-or-later (see LICENSE), with MIT parts from OpenDJI (see LICENSE.OpenDJI); notices in NOTICE.
+
+The djAI installer ships this binary. Its complete, corresponding source is in the djAI repository,
+folder sdr/tghook (build: sh sdr/tghook/build_tg.sh):
+
+    https://github.com/SkinyShark/djAI
+
+You may download, study, modify and redistribute it under the AGPL-3.0.

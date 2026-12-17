@@ -257,11 +257,18 @@ cmd_setup() {
                 HOOK_BIN="$ODJI_DIR/s2_ap_hook_alt.bin"
                 ALT_HOOK=1
             fi
-            # $ODJI_DIR/tg_hook: the second alternative hook (sdr/tghook), I/Q of all four receivers to the goggles
-            if [ -f "$ODJI_DIR/tg_hook" ] && [ -f "$ODJI_DIR/s2_ap_hook_tg.bin" ]; then
-                HOOK_BIN="$ODJI_DIR/s2_ap_hook_tg.bin"
+            # The default: the second alternative hook (sdr/tghook), I/Q of all four receivers to the goggles, combined
+            # and decoded by the daemon. $ODJI_DIR/own_hook (or alt_hook) keeps the hook above. $ODJI_DIR/tg_hook tells
+            # the daemon which hook is in the radio.
+            TG_BIN="$VENDOR_ODJI/s2_ap_hook_tg.bin"
+            [ -f "$TG_BIN" ] || TG_BIN="$ODJI_DIR/s2_ap_hook_tg.bin"
+            if [ ! -f "$ODJI_DIR/own_hook" ] && [ "${ALT_HOOK:-0}" != 1 ] && [ -f "$TG_BIN" ]; then
+                HOOK_BIN="$TG_BIN"
                 ALT_HOOK=0
                 TG_HOOK=1
+                touch "$ODJI_DIR/tg_hook" 2>/dev/null || true
+            else
+                rm -f "$ODJI_DIR/tg_hook" 2>/dev/null || true
             fi
             OMC_CHECK_ADDR="0x894"
             OMC_SLOT="0x898"

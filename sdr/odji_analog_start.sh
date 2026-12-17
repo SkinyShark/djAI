@@ -112,6 +112,7 @@ $ADB push "$SCRIPT_DIR/s2_rf_switch.sh" /data/local/tmp/odji/s2_rf_switch.sh >/d
 $ADB push "$SCRIPT_DIR/odji_ensure_live.sh" /data/local/tmp/odji/odji_ensure_live.sh >/dev/null
 $ADB push "$SCRIPT_DIR/s2_ap_hook_g3.bin" /data/local/tmp/odji/s2_ap_hook_g3.bin >/dev/null
 $ADB push "$SCRIPT_DIR/s2_ap_hook.bin" /data/local/tmp/odji/s2_ap_hook.bin >/dev/null
+[ -f "$SCRIPT_DIR/s2_ap_hook_tg.bin" ] && $ADB push "$SCRIPT_DIR/s2_ap_hook_tg.bin" /data/local/tmp/odji/s2_ap_hook_tg.bin >/dev/null
 adb_sh "chmod +x /data/local/tmp/s2_usb3_ctl /data/local/tmp/s2_sdr_daemon /data/local/tmp/odji/s2_rf_switch.sh /data/local/tmp/odji/odji_ensure_live.sh"
 
 echo "[3/4] Deploying ODJI UI mods to /data/local/tmp/odji/ (zero /vendor writes)..."
