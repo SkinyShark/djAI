@@ -266,7 +266,7 @@ _MODS = ["mod_display_hook.so", "mod_input_guard.so", "mod_switch_aircraft.so",
 def do_start(with_ui=True):
     # Preflight: the shipped payload must carry the goggles binaries.
     required = ["s2_usb3_ctl", "s2_sdr_daemon", "s2_rf_switch.sh",
-                "odji_ensure_live.sh", "s2_ap_hook_g3.bin", "s2_ap_hook.bin"]
+                "odji_ensure_live.sh", "s2_ap_hook_g3.bin", "s2_ap_hook.bin", "s2_ap_hook_tg.bin"]
     missing = [r for r in required if not (PAYLOAD / r).is_file()]
     if missing:
         log("ERROR: missing payload file(s): %s" % ", ".join(missing))
@@ -294,6 +294,8 @@ def do_start(with_ui=True):
     push(PAYLOAD / "odji_ensure_live.sh", "/data/local/tmp/odji/odji_ensure_live.sh")
     push(PAYLOAD / "s2_ap_hook_g3.bin", "/data/local/tmp/odji/s2_ap_hook_g3.bin")
     push(PAYLOAD / "s2_ap_hook.bin", "/data/local/tmp/odji/s2_ap_hook.bin")
+    # the four-antenna hook, the default on Goggles 3 (s2_rf_switch.sh)
+    push(PAYLOAD / "s2_ap_hook_tg.bin", "/data/local/tmp/odji/s2_ap_hook_tg.bin")
     sh("chmod +x /data/local/tmp/s2_usb3_ctl /data/local/tmp/s2_sdr_daemon "
        "/data/local/tmp/odji/s2_rf_switch.sh /data/local/tmp/odji/odji_ensure_live.sh")
 
