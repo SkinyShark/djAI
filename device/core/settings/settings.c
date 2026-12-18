@@ -1328,7 +1328,7 @@ static int handle_key(tg_ui *ui, console_t *c, const frame_t *f, int key) {
         if (g_modrow[*sel] == ROW_PICTURE) {
             if (key != TG_UI_OK) return 0;
             if (toggle_picture() < 0) { c->note = "Not done"; c->failed = 1; return 0; }
-            return 1;   /* the console closes: what is behind it is what is wanted */
+            return 0;   /* the menu stays; the picture behind it goes or comes, the row's words follow */
         }
         c->page = g_modrow[*sel];
         c->field = 0;
