@@ -499,12 +499,20 @@ static int request_launch(const char *id, int publish, char *path, size_t n) {
 enum { TAB_FLY, TAB_VIDEO, TAB_PICTURE, TAB_SOUND, TAB_LOOK, TAB_SYSTEM, TAB_LOGS, NTABS };
 #define TAB_MODS_LAST TAB_LOOK
 
+/* setting apply_at_once: live settings are saved as they change; off, they wait for Apply like the rest */
+static int g_at_once;
+static void read_at_once(void) {
+    char v[8];
+    g_at_once = tgc_cfg_get("core.settings", "apply_at_once", v, sizeof v) > 0 && v[0] == '1';
+}
+#define LIVE(fd) ((fd)->live && g_at_once)
+
 static int mod_tab(const modset_t *m) {
     static const struct { const char *id; int tab; } where[] = {
         { "analog", TAB_FLY }, { "aircraft_list", TAB_FLY },
         { "pcdisplay", TAB_VIDEO }, { "screencast", TAB_VIDEO }, { "network", TAB_VIDEO },
         { "core.display", TAB_PICTURE }, { "osd_fonts", TAB_PICTURE },
-        { "sounds", TAB_SOUND }, { "background", TAB_LOOK },
+        { "sounds", TAB_SOUND }, { "background", TAB_LOOK }, { "core.settings", TAB_LOOK },
     };
     for (size_t i = 0; i < sizeof where / sizeof where[0]; i++)
         if (m->id && !strcmp(m->id, where[i].id)) return where[i].tab;
@@ -699,10 +707,10 @@ static void build_page(frame_t *f, modset_t *m) {
     for (int i = 0; i < m->nf; i++) {
         const field_t *fd = &m->f[i];
         if (fd->kind == TG_ITEM_ROW) { strings += shown(m, fd); continue; }
-        staged |= !fd->live;
+        staged |= !LIVE(fd);
         if (!shown(m, fd)) continue;
         page_add(f, (tg_ui_item){ .label = fd->label, .kind = fd->kind,
-                                  .tag = strcmp(fd->value, fd->orig) ? "edited" : fd->live ? "live" : NULL,
+                                  .tag = strcmp(fd->value, fd->orig) ? "edited" : LIVE(fd) ? "live" : NULL,
                                   .value = fd->kind == TG_ITEM_SLIDER ? field_value(fd) : fd->value,
                                   .pos = fd->kind == TG_ITEM_SLIDER ? integer(fd->value) : 0, .min = fd->min, .max = fd->max },
                  ROW_FIELD, i);
@@ -1040,6 +1048,7 @@ static uint64_t screen_hash(const tg_ui_screen *s) {
 
 static void render(tg_ui *ui, console_t *c, frame_t *f) {
     g_strn = 0;
+    read_at_once();
     f->n = f->first_line = f->pinned = 0;
     tg_ui_tab tabs[NTABS];
     build_tabs(tabs);
@@ -1101,7 +1110,7 @@ static int page_field_key(tg_ui *ui, console_t *c, modset_t *m, int i, int key) 
         if (to < 0) return to == -2;
         snprintf(fd->value, sizeof fd->value, "%s", fd->opt[to]);
     } else if (key == TG_UI_LEFT || key == TG_UI_RIGHT || key == TG_UI_OK) change(fd, key == TG_UI_LEFT ? -1 : 1);
-    if (fd->live && save_live(m, fd) < 0) { c->note = "Not saved"; c->failed = 1; }
+    if (LIVE(fd) && save_live(m, fd) < 0) { c->note = "Not saved"; c->failed = 1; }
     c->follow = i;   /* rows above it may come or go */
     return 0;
 }

@@ -1,14 +1,41 @@
 {
   "schema": 2,
   "id": "core.settings",
-  "name": "Settings",
+  "name": "Menu",
   "version": "1.3.0",
   "summary": "The goggles' console (More → tinkerglass): Home, a page per installed mod with its switches, settings and status, and the logs.",
   "license": "AGPL-3.0-or-later",
-  "build": { "bins": { "tinkerglass_settings": { "src": ["settings.c"], "use": ["ui"] } } },
-  "assets": ["assets/settings-icon.rgba"],
+  "build": {
+    "bins": {
+      "tinkerglass_settings": {
+        "src": [
+          "settings.c"
+        ],
+        "use": [
+          "ui"
+        ]
+      }
+    }
+  },
+  "assets": [
+    "assets/settings-icon.rgba"
+  ],
   "menu": [
-    { "label": "tinkerglass", "subtitle": "The installed mods: their switches, settings, status and logs", "icon": "assets/settings-icon.rgba",
-      "run": "tinkerglass_settings", "priority": 100 }
-  ]
+    {
+      "label": "tinkerglass",
+      "subtitle": "The installed mods: their switches, settings, status and logs",
+      "icon": "assets/settings-icon.rgba",
+      "run": "tinkerglass_settings",
+      "priority": 100
+    }
+  ],
+  "config": {
+    "apply_at_once": {
+      "type": "bool",
+      "label": "Apply changes at once",
+      "default": false,
+      "live": true,
+      "help": "On: a setting marked live takes effect as you change it (a background shows at once). Off: every change waits for Apply or for leaving the page."
+    }
+  }
 }
