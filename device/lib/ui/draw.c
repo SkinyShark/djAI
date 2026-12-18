@@ -9,17 +9,18 @@
 #include <string.h>
 
 #include "ui_internal.h"
+#include "djai_mark.h"
 
 /* ---- palette (the app's dark theme) ------------------------------------ */
-#define C_BG_TOP     0xff0c1416u
-#define C_BG_BOTTOM  0xff050a0bu
-#define C_LINE       0x30ffffffu
-#define C_TEXT       0xffe8f1f1u
-#define C_MUTED      0xffa3b5b7u
-#define C_ACCENT     0xff5fd4c4u
-#define C_ACCENT_INK 0xff062320u
-#define C_MARK_END   0xff5ab4f0u   /* the mark's gradient runs from the accent to this */
-#define C_OFF        0xff3a4b4eu
+/* djAI look: black glass, lime marks, Geist letters */
+#define C_BG_TOP     0xff040607u
+#define C_BG_BOTTOM  0xff040607u
+#define C_LINE       0x24ffffffu
+#define C_TEXT       0xfff1f6eeu
+#define C_MUTED      0xff99a39bu
+#define C_ACCENT     0xffc6ff34u
+#define C_ACCENT_INK 0xff040607u
+#define C_OFF        0xff2a302bu
 #define C_DANGER     0xffff6b6bu
 #define C_FAIL       0xffe5534bu   /* the pill of a note that reports a failure */
 
@@ -257,42 +258,39 @@ static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w,
 
 /* ---- screens ----------------------------------------------------------- */
 
-/* The mark of docs/images/mark.svg, its front lens `size` px wide at (x, y); the back lens lies
- * 132/248 of that to the right. The back ring is drawn last, at 45 %, so it shows over the front
- * one where they cross, as in the SVG. The rings' gradient runs corner to corner of the ring's
- * 208-unit box (the SVG's objectBoundingBox), 248 units with the stroke. */
-static uint32_t mark_color(float t) {
-    uint32_t c = 0;
-    for (int sh = 0; sh < 24; sh += 8) {
-        float a = (C_ACCENT >> sh) & 255, b = (C_MARK_END >> sh) & 255;
-        c |= (uint32_t)(a + (b - a) * t + 0.5f) << sh;
-    }
-    return 0xff000000u | c;
-}
-
-static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
-
-static void mark_lens(tg_ui *ui, float cx, float cy, float u, int ring_only, unsigned alpha) {
-    int x0 = (int)(cx - 124 * u) - 1, x1 = (int)(cx + 124 * u) + 2;
-    int y0 = (int)(cy - 124 * u) - 1, y1 = (int)(cy + 124 * u) + 2;
-    for (int py = y0; py < y1; py++) {
-        if (py < 0 || py >= TG_UI_H) continue;
-        for (int px = x0; px < x1; px++) {
-            if (px < 0 || px >= TG_UI_W) continue;
-            float dx = px + 0.5f - cx, dy = py + 0.5f - cy, d = sqrtf(dx * dx + dy * dy);
-            float ring = clamp01(0.5f + 20 * u - fabsf(d - 104 * u));
-            float t = clamp01(((dx + 104 * u) + (dy + 104 * u)) / (416 * u));
-            if (ring > 0) blend(&ui->px[(size_t)py * TG_UI_W + px], (mark_color(t) & 0xffffffu) | alpha << 24, (unsigned)(ring * 255));
-            float dot = ring_only ? 0 : clamp01(0.5f + 38 * u - d);
-            if (dot > 0) blend(&ui->px[(size_t)py * TG_UI_W + px], C_ACCENT, (unsigned)(dot * 255));
+/* the djAI wordmark, `size` px high, its top left at (x, y); returns its width */
+static int brand_mark(tg_ui *ui, int x, int y, int size) {
+    int h = size, w = DJAI_MARK_W * size / DJAI_MARK_H;
+    for (int dy = 0; dy < h; dy++) {
+        if (y + dy < 0 || y + dy >= TG_UI_H) continue;
+        int sy0 = dy * DJAI_MARK_H / h, sy1 = (dy + 1) * DJAI_MARK_H / h;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int dx = 0; dx < w; dx++) {
+            if (x + dx < 0 || x + dx >= TG_UI_W) continue;
+            int sx0 = dx * DJAI_MARK_W / w, sx1 = (dx + 1) * DJAI_MARK_W / w;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            unsigned sum = 0, n = 0;
+            for (int sy = sy0; sy < sy1 && sy < DJAI_MARK_H; sy++)
+                for (int sx = sx0; sx < sx1 && sx < DJAI_MARK_W; sx++) { sum += DJAI_MARK[sy * DJAI_MARK_W + sx]; n++; }
+            if (n && sum) blend(&ui->px[(size_t)(y + dy) * TG_UI_W + x + dx], C_TEXT, sum / n);
         }
     }
+    return w;
 }
 
-static void brand_mark(tg_ui *ui, int x, int y, int size) {
-    float u = size / 248.0f, cy = y + size / 2.0f;
-    mark_lens(ui, x + size / 2.0f, cy, u, 0, 255);
-    mark_lens(ui, x + size / 2.0f + 132 * u, cy, u, 1, 115);
+/* djAI's bar: a band with both ends slanted like a gill, the top `lean` px right of the foot */
+static void slant(tg_ui *ui, int x, int y, int w, int h, uint32_t argb) {
+    int lean = h / 4;
+    for (int dy = 0; dy < h; dy++) {
+        if (y + dy < 0 || y + dy >= TG_UI_H) continue;
+        float off = lean * (float)(h - dy) / h;
+        int x0 = x + (int)off, x1 = x + w - lean + (int)off;
+        uint32_t *row = ui->px + (size_t)(y + dy) * TG_UI_W;
+        float f0 = off - (int)off;
+        if (x0 >= 0 && x0 < TG_UI_W) blend(&row[x0], argb, (unsigned)((1 - f0) * 255));
+        for (int px = x0 + 1; px < x1; px++) if (px >= 0 && px < TG_UI_W) blend(&row[px], argb, 255);
+        if (x1 >= 0 && x1 < TG_UI_W) blend(&row[x1], argb, (unsigned)(f0 * 255));
+    }
 }
 
 #define PANEL_X 400
@@ -300,21 +298,22 @@ static void brand_mark(tg_ui *ui, int x, int y, int size) {
 
 /* popup card: opaque (only its rounded corners let the UI show); the edge is the accent
  * at 23 % over the card, mixed in advance */
-#define C_CARD       0xff0b1315u
-#define C_CARD_EDGE  0xff1e3f3du
+#define C_CARD       0xff040607u
+#define C_CARD_EDGE  0xff1c221du
+#define CARD_R       14
 
 void tg_ui_message(tg_ui *ui, const char *title, const char *text) {
     ui_state_message(ui, title, text);
     if (ui->popup) {
         memset(ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4);
-        tg_ui_rect(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, 40, C_CARD);
-        tg_ui_outline(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, 40, 2, C_CARD_EDGE);
+        tg_ui_rect(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, CARD_R, C_CARD);
+        tg_ui_outline(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, CARD_R, 2, C_CARD_EDGE);
     } else {
         tg_ui_gradient(ui, C_BG_TOP, C_BG_BOTTOM);
     }
     int bx = PANEL_X, by = 150;
-    brand_mark(ui, bx, by + 4, 56);
-    text_fit(ui, TG_FONT_TITLE, bx + 114, by - 2, title, PANEL_W - 114, C_TEXT);
+    int mw = brand_mark(ui, bx, by, 64);
+    text_fit(ui, TG_FONT_TITLE, bx + mw + 40, by - 2, title, PANEL_W - mw - 40, C_TEXT);
     if (text) text_fit(ui, TG_FONT_BODY, PANEL_X, by + 110, text, PANEL_W, C_MUTED);
 }
 
@@ -372,8 +371,8 @@ static void dot(tg_ui *ui, int x, int y, uint32_t c) { tg_ui_rect(ui, x, y, 20, 
 #define PAD 26
 #define RAIL_W 300
 #define PANE_GAP 24
-#define TAB_H 100
-#define TAB_GAP 10
+#define TAB_H 72
+#define TAB_GAP 6
 #define P_ROW 96
 #define P_ROW_GAP 10
 #define P_HERO 152
@@ -391,12 +390,12 @@ static void dot(tg_ui *ui, int x, int y, uint32_t c) { tg_ui_rect(ui, x, y, 20, 
 #define P_STRIP_GAP 14
 #define P_BAR 84
 
-#define C_RAIL        0xff091113u
-#define C_RAIL_ROW    0xff101d20u
-#define C_PANE_TILE   0xff122226u
-#define C_PANE_SEL    0xff1a2f33u
-#define C_PANE_CHIP   0xff1c2d30u
-#define C_ACCENT_DEEP 0xff123a35u
+#define C_RAIL        0xff040607u
+#define C_RAIL_ROW    0xff040607u
+#define C_PANE_TILE   0xff0b0f0cu
+#define C_PANE_SEL    0xff4f6b18u   /* the chosen row: lime, dimmed */
+#define C_PANE_CHIP   0xff1a201bu
+#define C_ACCENT_DEEP 0xff4f6b18u
 #define C_SCRIM       0xc0000000u
 
 typedef struct { int x, y, w, h; } pb;
@@ -427,19 +426,16 @@ static void chip(tg_ui *ui, int x, int y, int w, const char *text, uint32_t fg, 
 }
 
 static void draw_tab(tg_ui *ui, const tg_ui_tab *t, pb r, int active, int rail_focus, int dim) {
-    uint32_t bg, fg;
-    if (dim && active) { bg = 0xff12262au; fg = 0xff6fb3adu; }
-    else if (dim) { bg = C_RAIL_ROW; fg = 0xff657678u; }
-    else if (active && rail_focus) { bg = C_ACCENT; fg = C_ACCENT_INK; }
-    else if (active) { bg = C_ACCENT_DEEP; fg = C_ACCENT; }
-    else { bg = C_RAIL_ROW; fg = C_MUTED; }
-    tg_ui_rect(ui, r.x, r.y, r.w, r.h, 20, bg);
-    if (active && rail_focus && !dim) tg_ui_outline(ui, r.x - 2, r.y - 2, r.w + 4, r.h + 4, 22, 2, C_ACCENT);
-    else if (!active) tg_ui_outline(ui, r.x, r.y, r.w, r.h, 20, 1, 0x14ffffff);
-    tg_icon(ui, t->icon, r.x + 14, r.y + (r.h - 34) / 2, 34, 4, fg);
+    uint32_t fg;
+    if (active && !dim) { slant(ui, r.x, r.y, r.w, r.h, C_ACCENT); fg = C_ACCENT_INK; }
+    else if (active) { slant(ui, r.x, r.y, r.w, r.h, C_ACCENT_DEEP); fg = C_TEXT; }
+    else fg = dim ? 0xff5f6761u : C_MUTED;
+    (void)rail_focus;
+    int lx = r.x + 30;
+    if (t->icon) { tg_icon(ui, t->icon, lx, r.y + (r.h - 34) / 2, 34, 4, fg); lx += 48; }
     int vw = t->value ? tg_ui_text_width(ui, TG_FONT_SMALL, t->value) : 0;
-    int max = r.w - 62 - 16 - (vw ? vw + 12 : 0) - (t->dot ? 24 : 0);
-    text_fit(ui, TG_FONT_STRONG, r.x + 62, r.y + (r.h - 48) / 2 + 2, t->label, max, fg);
+    int max = r.w - (lx - r.x) - 30 - (vw ? vw + 12 : 0) - (t->dot ? 24 : 0);
+    text_fit(ui, active ? TG_FONT_STRONG : TG_FONT_BODY, lx, r.y + (r.h - 48) / 2 + 2, t->label, max, fg);
     if (t->value) {
         int vy = r.y + (r.h - 37) / 2;
         if (t->dot) dot(ui, r.x + r.w - 14 - vw - 24, vy + 10, t->dot);
@@ -483,18 +479,10 @@ static void draw_head(tg_ui *ui, const tg_ui_screen *s, pb c, int px, int pw) {
         tend -= sw + 22;
     }
     text_fit(ui, TG_FONT_TITLE, px, y + 34, s->head.title, tend - px, C_TEXT);
-    tg_ui_rect(ui, px, y + 115, pw, 1, 0, C_LINE);
 }
 
 static void row_shell(tg_ui *ui, pb r, int focused, int danger) {
-    tg_ui_rect(ui, r.x, r.y, r.w, r.h, 18, focused ? C_PANE_SEL : C_PANE_TILE);
-    if (focused) {
-        uint32_t e = danger ? C_DANGER : C_ACCENT;
-        tg_ui_outline(ui, r.x, r.y, r.w, r.h, 18, 2, e);
-        tg_ui_rect(ui, r.x + 2, r.y + (r.h - 40) / 2, 5, 40, 3, e);
-    } else if (danger) {
-        tg_ui_outline(ui, r.x, r.y, r.w, r.h, 18, 1, 0x55ff6b6b);
-    }
+    if (focused) slant(ui, r.x - 12, r.y, r.w + 24, r.h, danger ? 0xff7a2626u : C_PANE_SEL);
 }
 
 static void draw_hero(tg_ui *ui, const tg_ui_item *it, pb r) {
@@ -585,7 +573,7 @@ static void pane_row(tg_ui *ui, const tg_ui_item *it, pb r, int focused) {
     row_shell(ui, r, focused, it->danger);
     int lx = r.x + 26, vw = 0;
     if (it->icon) {
-        tg_icon(ui, it->icon, lx, r.y + (r.h - 28) / 2, 28, it->level, it->danger ? C_DANGER : C_MUTED);
+        tg_icon(ui, it->icon, lx, r.y + (r.h - 28) / 2, 28, it->level, it->danger && !focused ? C_DANGER : focused ? C_TEXT : C_MUTED);
         lx += 40;
     }
     switch (it->kind) {
@@ -657,7 +645,7 @@ static void pane_row(tg_ui *ui, const tg_ui_item *it, pb r, int focused) {
     int maxw = rx - vw - 24 - lx;
     int tagw = it->tag ? tg_ui_text_width(ui, TG_FONT_SMALL, it->tag) + 34 : 0;
     int lw = text_fit(ui, focused ? TG_FONT_STRONG : TG_FONT_BODY, lx, ty, it->label, maxw - tagw,
-                      it->danger ? C_DANGER : C_TEXT);
+                      it->danger && !focused ? C_DANGER : C_TEXT);
     if (it->tag) chip(ui, lx + lw + 14, ty + (lh - 34) / 2, tagw - 12, it->tag, C_MUTED, C_PANE_CHIP);
     if (it->detail) text_fit(ui, TG_FONT_SMALL, lx, ty + 46, it->detail, maxw, C_MUTED);
 }
@@ -891,8 +879,8 @@ void tg_ui_pane(tg_ui *ui, const tg_ui_screen *s) {
     pane_text(s);
 #endif
     memset(ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4);
-    tg_ui_rect(ui, c.x, c.y, c.w, c.h, 40, C_CARD);
-    tg_ui_outline(ui, c.x, c.y, c.w, c.h, 40, 2, C_CARD_EDGE);
+    tg_ui_rect(ui, c.x, c.y, c.w, c.h, CARD_R, C_CARD);
+    tg_ui_outline(ui, c.x, c.y, c.w, c.h, CARD_R, 2, C_CARD_EDGE);
     pb rail = { c.x + PAD, c.y + PAD, RAIL_W, c.h - 2 * PAD };
     int px = rail.x + rail.w + PANE_GAP;
     int pw = c.x + c.w - PAD - px;
@@ -910,14 +898,13 @@ void tg_ui_pane(tg_ui *ui, const tg_ui_screen *s) {
     int pin_y = foot - pin_h;
     int bottom = pin ? pin_y - 12 : foot;
 
-    tg_ui_rect(ui, rail.x, rail.y, rail.w, rail.h, 28, C_RAIL);
-    tg_ui_outline(ui, rail.x, rail.y, rail.w, rail.h, 28, 1, C_LINE);
-    int bx = rail.x + 22, by = rail.y + 18;
-    brand_mark(ui, bx, by + 1, 34);
-    tg_ui_text(ui, TG_FONT_STRONG, bx + 64, by - 2, "tinkerglass", C_TEXT);
-    tg_ui_rect(ui, rail.x + 22, rail.y + 74, rail.w - 44, 1, 0, C_LINE);
+    brand_mark(ui, rail.x + 30, rail.y + 30, 60);
     for (int i = 0; i < s->ntabs && i < 8; i++) {
-        pb t = { rail.x + 12, rail.y + 92 + i * (TAB_H + TAB_GAP), rail.w - 24, TAB_H };
+        pb t = { rail.x, rail.y + 150 + i * (TAB_H + TAB_GAP), rail.w, TAB_H };
+        if (i == s->ntabs - 1 && s->ntabs > 3) {   /* the last page stands apart at the foot, under a line */
+            t.y = rail.y + rail.h - TAB_H;
+            tg_ui_rect(ui, rail.x + 30, t.y - 18, rail.w - 60, 1, 0, C_LINE);
+        }
         draw_tab(ui, &s->tabs[i], t, i == s->tab, s->focus == 0, s->dim_rail);
     }
     draw_live(ui, s, rail);

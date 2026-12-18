@@ -334,8 +334,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ===================================================================
-Atkinson Hyperlegible 1.006 (fonts, device/lib/ui/font; mods/osd_fonts) and
-Atkinson Hyperlegible Mono (device/lib/ui/font, the log screen)
+Geist and Geist Mono 1.10.0 (device/lib/ui/font)
+===================================================================
+Copyright 2026 The Geist Project Authors (https://github.com/vercel/geist-font)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1,
+copied below.
+
+===================================================================
+Atkinson Hyperlegible 1.006 (fonts, mods/osd_fonts)
 ===================================================================
 Copyright 2020 Braille Institute of America, Inc.
 Copyright 2020-2024 The Atkinson Hyperlegible Mono Project Authors

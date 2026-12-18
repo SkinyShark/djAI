@@ -35,8 +35,10 @@
     "picture": {
       "type": "enum",
       "label": "Background",
-      "default": "tinkerglass",
+      "default": "Sharkskin",
       "options": [
+        "Sharkskin",
+        "Sharkskin 3D",
         "tinkerglass",
         "Aurora",
         "Stars",

@@ -495,7 +495,29 @@ static int request_launch(const char *id, int publish, char *path, size_t n) {
     return rc == 0;
 }
 
-enum { TAB_HOME, TAB_MODS, TAB_LOGS, TAB_SYSTEM, NTABS };
+/* djAI look: the rail carries the pages by what they are for; each mod's page sits on one of them */
+enum { TAB_FLY, TAB_VIDEO, TAB_PICTURE, TAB_SOUND, TAB_LOOK, TAB_SYSTEM, TAB_LOGS, NTABS };
+#define TAB_MODS_LAST TAB_LOOK
+
+static int mod_tab(const modset_t *m) {
+    static const struct { const char *id; int tab; } where[] = {
+        { "analog", TAB_FLY }, { "aircraft_list", TAB_FLY },
+        { "pcdisplay", TAB_VIDEO }, { "screencast", TAB_VIDEO }, { "network", TAB_VIDEO },
+        { "core.display", TAB_PICTURE }, { "osd_fonts", TAB_PICTURE },
+        { "sounds", TAB_SOUND }, { "background", TAB_LOOK },
+    };
+    for (size_t i = 0; i < sizeof where / sizeof where[0]; i++)
+        if (m->id && !strcmp(m->id, where[i].id)) return where[i].tab;
+    return TAB_PICTURE;
+}
+
+/* the rows of a page of mods: which mod each row opens */
+static int g_modrow[MAX_MODS], g_nmodrow;
+static int mods_on_tab(int tab) {
+    int n = 0;
+    for (int i = 0; i < g_nmods; i++) if (mod_tab(&g_mods[i]) == tab) n++;
+    return n;
+}
 
 typedef struct { tg_ui_item it[MAX_ROWS]; int n, first_line, pinned; } frame_t;   /* pinned: tg_ui_screen's */
 
@@ -550,7 +572,7 @@ static const char *home_value(const home_t *h) {
 }
 
 /* A mod's reading shows once: as one of the cards on top, else as a STATUS row */
-static void build_home(frame_t *f) {
+__attribute__((unused)) static void build_home(frame_t *f) {
     int cards = 0, carded[MAX_MODS] = { 0 };
     for (int i = 0; i < g_nhome && cards < TG_HOME_CARDS; i++) {
         const home_t *h = &g_home[i];
@@ -618,10 +640,13 @@ static int app_shows_on(const app_t *a) { return a->want >= 0 ? a->want : a->on;
 
 /* The list: a row per mod that has a page. Its switch, if it has one, says on or off; entering is the only
  * way to change anything. */
-static void build_mods(frame_t *f) {
-    if (!g_nmods) add(f, (tg_ui_item){ .label = "No mods", .kind = TG_ITEM_NOTE });
+static void build_mods(frame_t *f, int tab) {
+    g_nmodrow = 0;
+    if (!mods_on_tab(tab)) add(f, (tg_ui_item){ .label = "Nothing here yet", .kind = TG_ITEM_NOTE });
     for (int i = 0; i < g_nmods; i++) {
         modset_t *m = &g_mods[i];
+        if (mod_tab(m) != tab) continue;
+        g_modrow[g_nmodrow++] = i;
         const app_t *sw = NULL;
         for (int k = 0; k < m->napp && !sw; k++) if (g_apps[m->app[k]].kind == APP_TOGGLE) sw = &g_apps[m->app[k]];
         const char *detail = mod_preview(m);
@@ -634,7 +659,7 @@ static void build_mods(frame_t *f) {
 static const struct { int action, icon, danger; const char *label, *question, *consequence, *ok; } actions[] = {
     { ACT_REBOOT, TG_ICON_REBOOT, 1, "Reboot", "Reboot the goggles?", "The mods start again after the reboot.", "Reboot now" },
     { ACT_POWER_OFF, TG_ICON_SYSTEM, 1, "Power off", "Power off the goggles?", "The goggles turn off until you press the power button.", "Power off now" },
-    { ACT_NONE, TG_ICON_NONE, 0, "TINKERGLASS", NULL, NULL, NULL },
+    { ACT_NONE, TG_ICON_NONE, 0, "MODS", NULL, NULL, NULL },
     { ACT_STOP, TG_ICON_DISABLE, 0, "Stop until reboot", "Stop tinkerglass?", "The mods stop now and start again after the next reboot. Settings stay.", "Stop" },
     { ACT_OFF, TG_ICON_UNINSTALL, 1, "Turn off permanently", "Turn off tinkerglass?", "It stays off after reboots, until you turn it on from the PC.", "Turn off" },
 };
@@ -844,11 +869,14 @@ static void build_logs(frame_t *f) {
 }
 
 static void build_tabs(tg_ui_tab *tabs) {
-    tabs[TAB_HOME] = (tg_ui_tab){ .label = "Home", .icon = TG_ICON_HOME };
-    tabs[TAB_MODS] = (tg_ui_tab){ .label = "Mods", .icon = TG_ICON_APPS, .value = g_nmods ? strf("%d", g_nmods) : NULL };
-    tabs[TAB_LOGS] = (tg_ui_tab){ .label = "Logs", .icon = TG_ICON_LOGS, .dot = g_error_total ? TG_UI_DOT_RED : 0,
+    tabs[TAB_FLY] = (tg_ui_tab){ .label = "Fly", .icon = TG_ICON_NONE };
+    tabs[TAB_VIDEO] = (tg_ui_tab){ .label = "Video", .icon = TG_ICON_NONE };
+    tabs[TAB_PICTURE] = (tg_ui_tab){ .label = "Picture", .icon = TG_ICON_NONE };
+    tabs[TAB_SOUND] = (tg_ui_tab){ .label = "Sound", .icon = TG_ICON_NONE };
+    tabs[TAB_LOOK] = (tg_ui_tab){ .label = "Look", .icon = TG_ICON_NONE };
+    tabs[TAB_LOGS] = (tg_ui_tab){ .label = "Logs", .icon = TG_ICON_NONE, .dot = g_error_total ? TG_UI_DOT_RED : 0,
                                   .value = g_error_total ? strf("%d", g_error_total) : NULL };
-    tabs[TAB_SYSTEM] = (tg_ui_tab){ .label = "System", .icon = TG_ICON_SYSTEM };
+    tabs[TAB_SYSTEM] = (tg_ui_tab){ .label = "System", .icon = TG_ICON_NONE };
 }
 
 #define MAX_AFTER 8
@@ -898,9 +926,10 @@ static void remember_load(console_t *c) {
     tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_SETTINGS_REMEMBER);
     if (tgc_read(p, b, sizeof b) <= 0) return;
     /* the second number is the layout: 1 is Home, Mods, Logs, System (0 had Apps and Settings) */
-    int tab, layout, sel[NTABS];
-    if (sscanf(b, "%d %d %d %d %d %d", &tab, &layout, &sel[0], &sel[1], &sel[2], &sel[3]) != NTABS + 2 ||
-        layout != 1 || tab < 0 || tab >= NTABS) return;
+    int tab, layout, sel[NTABS], used = 0, k = 0;
+    if (sscanf(b, "%d %d%n", &tab, &layout, &used) != 2 || layout != 2 || tab < 0 || tab >= NTABS) return;
+    for (const char *q = b + used; k < NTABS && sscanf(q, "%d%n", &sel[k], &used) == 1; q += used) k++;
+    if (k != NTABS) return;
     c->tab = tab;
     memcpy(c->sel, sel, sizeof sel);
 }
@@ -908,7 +937,9 @@ static void remember_load(console_t *c) {
 static void remember_save(const console_t *c) {
     char p[TGC_PATH_MAX], b[128];
     tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_SETTINGS_REMEMBER);
-    snprintf(b, sizeof b, "%d 1 %d %d %d %d\n", c->tab, c->sel[0], c->sel[1], c->sel[2], c->sel[3]);
+    int n = snprintf(b, sizeof b, "%d 2", c->tab);
+    for (int i = 0; i < NTABS; i++) n += snprintf(b + n, sizeof b - n, " %d", c->sel[i]);
+    snprintf(b + n, sizeof b - n, "\n");
     tgc_write_str(p, b);
 }
 
@@ -952,7 +983,6 @@ static int refresh(console_t *c) {
 static int *selection(console_t *c) { return c->page >= 0 ? &c->field : &c->sel[c->tab]; }
 
 static const log_line *lines_on_tab(int tab, int *n) {
-    if (tab == TAB_HOME) { *n = g_nerr; return g_errors; }
     if (tab == TAB_LOGS) { *n = g_nlog; return g_log; }
     *n = 0;
     return NULL;
@@ -1031,11 +1061,7 @@ static void render(tg_ui *ui, console_t *c, frame_t *f) {
         head.title = m->name;
         hint = mod_changes(m) ? "BACK  apply & leave" : "BACK  mods";
     } else switch (c->tab) {
-    case TAB_HOME:
-        build_home(f);
-        head.status = *c->uptime && *c->storage ? strf("%s  ·  %s", c->uptime, c->storage) : *c->uptime ? c->uptime : c->storage;
-        break;
-    case TAB_MODS: build_mods(f); break;
+    case TAB_FLY: case TAB_VIDEO: case TAB_PICTURE: case TAB_SOUND: case TAB_LOOK: build_mods(f, c->tab); break;
     case TAB_LOGS: build_logs(f); break;
     case TAB_SYSTEM:
         for (size_t i = 0; i < sizeof actions / sizeof actions[0]; i++)
@@ -1046,7 +1072,7 @@ static void render(tg_ui *ui, console_t *c, frame_t *f) {
     }
     restore_selection(c, f);
     tg_ui_screen sc = { .tabs = tabs, .ntabs = NTABS, .tab = c->tab, .focus = c->content, .dim_rail = c->page >= 0,
-                        .head = head, .live = footer, .nlive = nfooter, .items = f->it, .n = f->n, .sel = *selection(c), .pinned = f->pinned, .hint = hint };
+                        .head = head, .live = footer, .nlive = 0, .items = f->it, .n = f->n, .sel = *selection(c), .pinned = f->pinned, .hint = hint };
     /* a log or status change often shows nowhere (an info line on Home): a full redraw costs ~0.1 s of CPU */
     uint64_t h = screen_hash(&sc);
     if (h == g_drawn) return;
@@ -1198,22 +1224,16 @@ static int handle_key(tg_ui *ui, console_t *c, const frame_t *f, int key) {
     if (*sel < 0 || (key != TG_UI_OK && key != TG_UI_RIGHT)) return 0;
     if (c->tab == TAB_LOGS && key != TG_UI_OK) return 0;
     if (c->tab == TAB_LOGS) return *sel < log_pills() ? logs_key(ui, *sel) : log_detail(ui, f, *sel);
-    if (c->tab == TAB_MODS) {
-        c->page = *sel;
+    if (c->tab <= TAB_MODS_LAST) {
+        if (*sel < 0 || *sel >= g_nmodrow) return 0;
+        c->page = g_modrow[*sel];
         c->field = 0;
         c->follow = -1;
-        load_values(&g_mods[*sel]);
+        load_values(&g_mods[c->page]);
         return 0;
     }
     if (key != TG_UI_OK) return 0;
     switch (c->tab) {
-    case TAB_HOME: {
-        const log_line *l = &g_errors[*sel - f->first_line];
-        c->tab = TAB_LOGS;
-        g_src = l->src; g_filter[0] = 0; g_view_dirty = 1;   /* the level stays: every level shows errors */
-        c->anchor[TAB_LOGS] = g_jump = l->id;
-        break;
-    }
     case TAB_SYSTEM: return system_key(ui, c, *sel);
     }
     return 0;
