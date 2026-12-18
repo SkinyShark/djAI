@@ -674,25 +674,32 @@ static int app_shows_on(const app_t *a) { return a->want >= 0 ? a->want : a->on;
 
 /* The list: a row per mod that has a page. Its switch, if it has one, says on or off; entering is the only
  * way to change anything. */
+static void mod_row(frame_t *f, int i) {
+    modset_t *m = &g_mods[i];
+    g_modrow[g_nmodrow++] = i;
+    const app_t *sw = NULL;
+    for (int k = 0; k < m->napp && !sw; k++) if (g_apps[m->app[k]].kind == APP_TOGGLE) sw = &g_apps[m->app[k]];
+    const char *detail = mod_preview(m);
+    if (!detail && m->napp && *g_apps[m->app[0]].subtitle) detail = g_apps[m->app[0]].subtitle;
+    add(f, (tg_ui_item){ .label = m->name, .detail = detail, .kind = TG_ITEM_SUBMENU,
+                         .value = sw ? (app_shows_on(sw) ? "On" : "Off") : NULL });
+}
+
+/* A page of mods. Fly: Analog FPV first, then Back to DJI O4 while analog is on, then the rest. */
 static void build_mods(frame_t *f, int tab) {
     g_nmodrow = 0;
+    int first = -1;
+    for (int i = 0; i < g_nmods; i++)
+        if (tab == TAB_FLY && g_mods[i].id && !strcmp(g_mods[i].id, "analog")) first = i;
+    if (first >= 0) mod_row(f, first);
     if (tab == TAB_FLY && analog_on()) {
         g_modrow[g_nmodrow++] = ROW_LEAVE;
         add(f, (tg_ui_item){ .label = "Back to DJI O4", .detail = "Leave analog: the picture goes, the home shows",
                              .kind = TG_ITEM_ACTION });
     }
     if (!mods_on_tab(tab)) add(f, (tg_ui_item){ .label = "Nothing here yet", .kind = TG_ITEM_NOTE });
-    for (int i = 0; i < g_nmods; i++) {
-        modset_t *m = &g_mods[i];
-        if (mod_tab(m) != tab) continue;
-        g_modrow[g_nmodrow++] = i;
-        const app_t *sw = NULL;
-        for (int k = 0; k < m->napp && !sw; k++) if (g_apps[m->app[k]].kind == APP_TOGGLE) sw = &g_apps[m->app[k]];
-        const char *detail = mod_preview(m);
-        if (!detail && m->napp && *g_apps[m->app[0]].subtitle) detail = g_apps[m->app[0]].subtitle;
-        add(f, (tg_ui_item){ .label = m->name, .detail = detail, .kind = TG_ITEM_SUBMENU,
-                             .value = sw ? (app_shows_on(sw) ? "On" : "Off") : NULL });
-    }
+    for (int i = 0; i < g_nmods; i++)
+        if (i != first && mod_tab(&g_mods[i]) == tab) mod_row(f, i);
 }
 
 static const struct { int action, icon, danger; const char *label, *question, *consequence, *ok; } actions[] = {
