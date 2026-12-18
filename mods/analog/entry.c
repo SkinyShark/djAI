@@ -321,6 +321,16 @@ static void leave_step(void)
         TG_LOG(H, TG_WARN, "the leave command could not be written");
 }
 
+/* The console's Record (Video page): it leaves analog/record-press, the press goes where the quick bar's
+ * Record goes (record.c), as a short press: start, or stop a recording that runs */
+static char g_record[256];
+static void console_record_step(void)
+{
+    if (!g_record[0] || access(g_record, F_OK) != 0) return;
+    unlink(g_record);
+    TG_LOG(H, TG_INFO, "record pressed in the console: %s", record_press(RECORD_BY_QUICK_BAR, 0) ? "done" : "not while digital");
+}
+
 static int service_runs(void)
 {
     int fd = open(g_lock, O_RDWR | O_CLOEXEC);
@@ -528,6 +538,7 @@ static void *worker(void *arg)
     for (;;) {
         flying_step();
         leave_step();
+        console_record_step();
         entry_step();
         service_step();
         stock_ui_step();
@@ -555,6 +566,8 @@ int analog_entry_start(const tg_host *host)
     snprintf(g_enter, sizeof g_enter, "%s/analog-enter", g_dir);
     snprintf(g_menu, sizeof g_menu, "%s/menu.cmd", g_dir);
     snprintf(g_leave, sizeof g_leave, "%s/analog-leave", g_dir);
+    snprintf(g_record, sizeof g_record, "%s/record-press", g_dir);
+    unlink(g_record);     /* a press from before this UI is stale */
     snprintf(g_launch, sizeof g_launch, "%s/%s", TG_PATH_RUN, TG_FILE_LAUNCH);
     snprintf(g_lock, sizeof g_lock, "%s/service.lock", g_dir);      /* view/service.h */
     snprintf(g_radio, sizeof g_radio, "%s/radio", g_dir);

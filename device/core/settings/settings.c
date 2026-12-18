@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "tg_request.h"
@@ -519,10 +520,15 @@ static int mod_tab(const modset_t *m) {
     return TAB_PICTURE;
 }
 
-/* Back to DJI O4 on the Fly page while analog is on: what the analog mod does when an aircraft is chosen
- * (entry.c): "set-mode digital" for its service, mode=0 in its conf; the picture goes, the home shows */
-#include "../../../mods/analog/files_lock.h"
-#define ROW_LEAVE (-1)
+/* Hide the analog picture on the Fly page while analog is on: the analog mod's service takes the picture
+ * away while somebody holds analog/list.lock (as for its channel list and the Album) and brings it back
+ * when the lock goes; the radio stays analog. A small process of this program holds it
+ * (--hold-picture) while run/analog-picture-hidden exists and analog is on. */
+#include <signal.h>
+#include <sys/file.h>
+#define ROW_PICTURE (-1)
+#define ROW_RECORD (-2)
+#define PICTURE_HIDDEN "analog-picture-hidden"
 static int analog_on(void) {
     char p[TGC_PATH_MAX], b[2048];
     tgc_join(p, sizeof p, TG_PATH_ANALOG_DIR, "analog.conf");
@@ -533,16 +539,50 @@ static int analog_on(void) {
         if (!strncmp(l, "mode=", 5)) return l[5] == '1';
     return 0;
 }
-static int leave_analog(void) {
-    char cmd[TGC_PATH_MAX], conf[TGC_PATH_MAX];
-    tgc_join(cmd, sizeof cmd, TG_PATH_ANALOG_DIR, "analog.cmd");
-    tgc_join(conf, sizeof conf, TG_PATH_ANALOG_DIR, "analog.conf");
-    if (cmd_append(cmd, "set-mode digital") != 0) return -1;
-    int lock = files_lock(conf);
-    if (lock < 0) return -1;
-    int rc = files_mode_locked(conf, 0, 1);
-    close(lock);
-    return rc;
+static void hidden_flag(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, PICTURE_HIDDEN); }
+static int picture_hidden(void) { char p[TGC_PATH_MAX]; hidden_flag(p, sizeof p); return access(p, F_OK) == 0; }
+
+static int hold_picture(void) {
+    char lockp[TGC_PATH_MAX], flag[TGC_PATH_MAX];
+    tgc_join(lockp, sizeof lockp, TG_PATH_ANALOG_DIR, "list.lock");
+    hidden_flag(flag, sizeof flag);
+    int fd = open(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int held = -1;
+    for (int i = 0; fd >= 0 && i < 200 && (held = flock(fd, LOCK_EX | LOCK_NB)) != 0; i++) usleep(10000);
+    if (held != 0) { tgc_log('W', "settings", "analog picture: the lock is busy"); unlink(flag); return 1; }
+    tgc_log('I', "settings", "analog picture hidden");
+    while (access(flag, F_OK) == 0 && analog_on()) usleep(250000);
+    unlink(flag);
+    close(fd);
+    tgc_log('I', "settings", "analog picture shown again");
+    return 0;
+}
+
+/* Record on the Video page while analog is on: the analog mod's worker takes analog/record-press within
+ * 0.25 s and presses the quick bar's Record (DJI's recorder; a second press stops it) */
+static int press_record(void) {
+    char p[TGC_PATH_MAX];
+    tgc_join(p, sizeof p, TG_PATH_ANALOG_DIR, "record-press");
+    return tgc_write_str(p, "1\n");
+}
+
+static int toggle_picture(void) {
+    char flag[TGC_PATH_MAX];
+    hidden_flag(flag, sizeof flag);
+    if (picture_hidden()) return unlink(flag);   /* the holder sees it within 0.25 s and lets go */
+    if (tgc_write_str(flag, "1\n") < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { unlink(flag); return -1; }
+    if (pid == 0) {
+        setsid();
+        if (fork() != 0) _exit(0);
+        for (int fd = 3; fd < 1024; fd++) close(fd);   /* none of the console's screen or buttons */
+        execl("/proc/self/exe", "tinkerglass_settings", "--hold-picture", (char *)NULL);
+        _exit(127);
+    }
+    int st;
+    waitpid(pid, &st, 0);
+    return 0;
 }
 
 /* the rows of a page of mods: which mod each row opens */
@@ -693,8 +733,15 @@ static void build_mods(frame_t *f, int tab) {
         if (tab == TAB_FLY && g_mods[i].id && !strcmp(g_mods[i].id, "analog")) first = i;
     if (first >= 0) mod_row(f, first);
     if (tab == TAB_FLY && analog_on()) {
-        g_modrow[g_nmodrow++] = ROW_LEAVE;
-        add(f, (tg_ui_item){ .label = "Back to DJI O4", .detail = "Leave analog: the picture goes, the home shows",
+        int hidden = picture_hidden();
+        g_modrow[g_nmodrow++] = ROW_PICTURE;
+        add(f, (tg_ui_item){ .label = hidden ? "Show analog picture" : "Hide analog picture",
+                             .detail = hidden ? "The picture comes back" : "The background shows; analog stays on",
+                             .kind = TG_ITEM_ACTION });
+    }
+    if (tab == TAB_VIDEO && analog_on()) {
+        g_modrow[g_nmodrow++] = ROW_RECORD;
+        add(f, (tg_ui_item){ .label = "Record", .detail = "Starts a recording, or stops the one running (DJI's REC sign shows it)",
                              .kind = TG_ITEM_ACTION });
     }
     if (!mods_on_tab(tab)) add(f, (tg_ui_item){ .label = "Nothing here yet", .kind = TG_ITEM_NOTE });
@@ -1273,10 +1320,15 @@ static int handle_key(tg_ui *ui, console_t *c, const frame_t *f, int key) {
     if (c->tab == TAB_LOGS) return *sel < log_pills() ? logs_key(ui, *sel) : log_detail(ui, f, *sel);
     if (c->tab <= TAB_MODS_LAST) {
         if (*sel < 0 || *sel >= g_nmodrow) return 0;
-        if (g_modrow[*sel] == ROW_LEAVE) {
+        if (g_modrow[*sel] == ROW_RECORD) {
             if (key != TG_UI_OK) return 0;
-            if (leave_analog() < 0) { c->note = "Not done"; c->failed = 1; return 0; }
-            return 1;   /* the console closes: the home is what is wanted */
+            if (press_record() < 0) { c->note = "Not done"; c->failed = 1; return 0; }
+            return 1;   /* the console closes: the REC sign is on the picture */
+        }
+        if (g_modrow[*sel] == ROW_PICTURE) {
+            if (key != TG_UI_OK) return 0;
+            if (toggle_picture() < 0) { c->note = "Not done"; c->failed = 1; return 0; }
+            return 1;   /* the console closes: what is behind it is what is wanted */
         }
         c->page = g_modrow[*sel];
         c->field = 0;
@@ -1328,6 +1380,7 @@ static void publish_close(const console_t *c) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--hold-picture")) return hold_picture();
     tgc_log('I', "settings", "start");
     g_sources[0].label = "tinkerglass";
     tgc_join(g_sources[0].path, sizeof g_sources[0].path, TG_PATH_LOG, TG_FILE_LOG);
