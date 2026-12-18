@@ -22,7 +22,7 @@ FACES = {"regular": ("Geist-Regular.ttf", None), "bold": ("Geist-SemiBold.ttf", 
 # name -> (face, size in px)
 FONTS = {"body": ("regular", 34), "strong": ("bold", 34), "small": ("regular", 26), "title": ("title", 52),
          "mono": ("mono", 26)}
-EXTRA = "·…–—‹›°×"
+EXTRA = "·…–—‹›°×" + "ÀÂÄÇÈÉÊËÎÏÔÖÙÛÜàâäçèéêëîïôöùûüßÁÍÑÓÚáíñóúìòÌÒ¡¿«»’œŒ"
 CHARS = [chr(c) for c in range(32, 127)] + list(EXTRA)
 
 

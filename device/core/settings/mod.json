@@ -18,7 +18,8 @@
     }
   },
   "assets": [
-    "assets/settings-icon.rgba"
+    "assets/settings-icon.rgba",
+    "assets/*.tsv"
   ],
   "menu": [
     {
@@ -30,6 +31,20 @@
     }
   ],
   "config": {
+    "language": {
+      "type": "enum",
+      "label": "Language",
+      "default": "English",
+      "options": [
+        "English",
+        "Deutsch",
+        "Français",
+        "Italiano",
+        "Español"
+      ],
+      "live": true,
+      "help": "The language of this menu and of every mod's settings."
+    },
     "apply_at_once": {
       "type": "bool",
       "label": "Apply changes at once",

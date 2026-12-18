@@ -10,6 +10,9 @@
 
 #include "ui_internal.h"
 #include "djai_mark.h"
+#include "tgc.h"
+#include "tg_contract.h"
+#include <time.h>
 
 /* ---- palette (the app's dark theme) ------------------------------------ */
 /* djAI look: black glass, lime marks, Geist letters */
@@ -200,15 +203,144 @@ int tg_ui_line_height(tg_ui *ui, int font) {
     return font >= 0 && font < TG_FONT_COUNT ? ui->font[font].line_h : 0;
 }
 
+
+/* ---- languages ------------------------------------------------------------
+ * djAI: what is drawn is looked up in core.settings' assets/lang/<code>.tsv ("English<TAB>words"),
+ * chosen by core.settings' setting `language`. Every app on tg_ui gets it, mod settings included
+ * (their names, labels and choices are drawn through here; what is stored stays English). A text
+ * not found whole is tried in pieces: between " · ", then a known label at its start
+ * ("Antennas All four"). Re-read at most once a second, so a new choice shows at the next redraw. */
+#define LANG_MAX 1024
+typedef struct { const char *en, *tr; unsigned h; } lang_ent;
+static lang_ent g_lang[LANG_MAX];
+static int g_nlang;
+static char *g_lang_buf;
+static char g_lang_code[8];
+static time_t g_lang_checked;
+
+static unsigned lang_hash(const char *s, size_t n) {
+    unsigned h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+    return h;
+}
+
+static void lang_load(void) {
+    time_t now = time(NULL);
+    if (now == g_lang_checked) return;
+    g_lang_checked = now;
+    char v[32] = "", code[8] = "";
+    if (tgc_cfg_get("core.settings", "language", v, sizeof v) <= 0) v[0] = 0;
+    static const char *const names[][2] = { { "Deutsch", "de" }, { "Français", "fr" }, { "Italiano", "it" }, { "Español", "es" } };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) if (!strcmp(v, names[i][0])) snprintf(code, sizeof code, "%s", names[i][1]);
+    if (!strcmp(code, g_lang_code)) return;
+    snprintf(g_lang_code, sizeof g_lang_code, "%s", code);
+    free(g_lang_buf);
+    g_lang_buf = NULL;
+    g_nlang = 0;
+    if (!*code) return;
+    char rel[96], path[TGC_PATH_MAX];
+    snprintf(rel, sizeof rel, TG_PATH_CURRENT "/core/assets/%s.tsv", code);
+    tgc_path(path, sizeof path, rel);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > (1 << 20) || !(g_lang_buf = malloc((size_t)n + 1))) { fclose(f); return; }
+    n = (long)fread(g_lang_buf, 1, (size_t)n, f);
+    fclose(f);
+    g_lang_buf[n] = 0;
+    for (char *l = g_lang_buf; l && *l && g_nlang < LANG_MAX;) {
+        char *nl = strchr(l, '\n');
+        if (nl) *nl = 0;
+        char *tab = strchr(l, '\t');
+        if (tab && tab > l && tab[1]) {
+            *tab = 0;
+            char *cr = strchr(tab + 1, '\r');
+            if (cr) *cr = 0;
+            g_lang[g_nlang++] = (lang_ent){ l, tab + 1, lang_hash(l, strlen(l)) };
+        }
+        l = nl ? nl + 1 : NULL;
+    }
+}
+
+static const char *lang_find(const char *s, size_t n) {
+    unsigned h = lang_hash(s, n);
+    for (int i = 0; i < g_nlang; i++)
+        if (g_lang[i].h == h && !strncmp(g_lang[i].en, s, n) && !g_lang[i].en[n]) return g_lang[i].tr;
+    return NULL;
+}
+
+/* one piece: whole, or a known label and then the rest (a value), each looked up */
+static void lang_piece(const char *s, size_t n, char *out, size_t cap) {
+    const char *t = lang_find(s, n);
+    if (t) { snprintf(out, cap, "%s", t); return; }
+    for (size_t k = n; k > 0; k--) {
+        if (s[k - 1] == ' ' || k == n) continue;
+        if (s[k] != ' ') continue;
+        const char *head = lang_find(s, k);
+        if (!head) continue;
+        const char *rest = s + k + 1;
+        size_t rn = n - k - 1;
+        const char *rt = lang_find(rest, rn);
+        if (rt) snprintf(out, cap, "%s %s", head, rt);
+        else snprintf(out, cap, "%s %.*s", head, (int)rn, rest);
+        return;
+    }
+    /* a name the table leaves alone and then a word it knows ("DJI Avata 2 on") */
+    const char *sp = NULL;
+    for (size_t k = 0; k < n; k++) if (s[k] == ' ') sp = s + k;
+    const char *last = sp ? lang_find(sp + 1, n - (size_t)(sp + 1 - s)) : NULL;
+    if (last) { snprintf(out, cap, "%.*s %s", (int)(sp - s), s, last); return; }
+    snprintf(out, cap, "%.*s", (int)n, s);
+}
+
+static const char *tr(const char *s) {
+    if (!s || !*s) return s;
+    lang_load();
+    if (!g_nlang) return s;
+    const char *t = lang_find(s, strlen(s));
+    if (t) return t;
+    static char ring[8][320];
+    static int next;
+    char *out = ring[next++ & 7];
+    size_t used = 0;
+    const char *p = s;
+    int changed = 0;
+    for (;;) {
+        const char *dot = strstr(p, " · ");
+        size_t n = dot ? (size_t)(dot - p) : strlen(p);
+        size_t lead = 0;
+        while (lead < n && p[lead] == ' ') lead++;
+        size_t trail = n;
+        while (trail > lead && p[trail - 1] == ' ') trail--;
+        char piece[256];
+        lang_piece(p + lead, trail - lead, piece, sizeof piece);
+        if (strncmp(piece, p + lead, trail - lead) || piece[trail - lead]) changed = 1;
+        used += (size_t)snprintf(out + used, sizeof ring[0] - used, "%.*s%s%.*s", (int)lead, p, piece, (int)(n - trail), p + trail);
+        if (used >= sizeof ring[0] - 1) return s;
+        if (!dot) break;
+        used += (size_t)snprintf(out + used, sizeof ring[0] - used, " · ");
+        if (used >= sizeof ring[0] - 1) return s;
+        p = dot + strlen(" · ");
+    }
+    return changed ? out : s;
+}
+
 int tg_ui_text_width(tg_ui *ui, int font, const char *s) {
     if (font < 0 || font >= TG_FONT_COUNT || !s) return 0;
+    s = tr(s);
     int w = 0;
     glyph_t g;
     while (*s) if (glyph(&ui->font[font], utf8_next(&s), &g) == 0) w += g.adv;
     return w;
 }
 
+static int text_raw(tg_ui *ui, int font, int x, int y, const char *s, uint32_t argb);
 int tg_ui_text(tg_ui *ui, int font, int x, int y, const char *s, uint32_t argb) {
+    return text_raw(ui, font, x, y, tr(s), argb);
+}
+static int text_raw(tg_ui *ui, int font, int x, int y, const char *s, uint32_t argb) {
     if (font < 0 || font >= TG_FONT_COUNT || !s) return 0;
     const ui_font *f = &ui->font[font];
     int pen = x;
@@ -235,6 +367,7 @@ int tg_ui_text(tg_ui *ui, int font, int x, int y, const char *s, uint32_t argb) 
 /* text cut to max_w with "…" */
 static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w, uint32_t argb) {
     if (!s || !*s || max_w <= 0) return 0;
+    s = tr(s);
     int ellipsis = tg_ui_text_width(ui, font, "…"), w = 0;
     const char *p = s, *fit = s;
     while (*p) {
@@ -243,7 +376,7 @@ static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w,
         if (w > max_w) break;
         if (w <= max_w - ellipsis) fit = p;
     }
-    if (w <= max_w) return tg_ui_text(ui, font, x, y, s, argb);
+    if (w <= max_w) return text_raw(ui, font, x, y, s, argb);
     if (ellipsis > max_w) return 0;
     char buf[256];
     size_t n = (size_t)(fit - s);
@@ -253,7 +386,7 @@ static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w,
     }
     memcpy(buf, s, n);
     memcpy(buf + n, "…", sizeof "…");
-    return tg_ui_text(ui, font, x, y, buf, argb);
+    return text_raw(ui, font, x, y, buf, argb);
 }
 
 /* ---- screens ----------------------------------------------------------- */
@@ -798,6 +931,7 @@ static int hint_key(tg_ui *ui, int x, int y, const char *name, int dir) {
 }
 
 static void hint_line(tg_ui *ui, int x, int y, int width, const char *line) {
+    line = tr(line);
     int end = x + width;
     const char *p = line;
     while (p && *p && x < end) {
@@ -982,7 +1116,7 @@ void tg_ui_pane(tg_ui *ui, const tg_ui_screen *s) {
     }
     if (more) {
         char m[32];
-        snprintf(m, sizeof m, "···  %d more", more);
+        snprintf(m, sizeof m, "···  %d %s", more, tr("more"));
         tg_ui_text(ui, TG_FONT_SMALL, px + (pw - tg_ui_text_width(ui, TG_FONT_SMALL, m)) / 2, end + 6, m, C_ACCENT);
     }
     if (first > 0) tg_ui_text(ui, TG_FONT_SMALL, px + pw / 2, top - 28, "···", C_MUTED);
