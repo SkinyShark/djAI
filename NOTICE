@@ -1,6 +1,10 @@
 tinkerglass — mod platform for DJI Goggles 3
 Copyright (c) 2026 Zuim
 
+This copy is a modified version (djAI look), changed from tinkerglass v0.4.0 in December 2026:
+menu look and layout, Geist fonts, frameless window, languages, hold-up menu key,
+hide-picture and record rows, flown-aircraft filter, Sharkskin backgrounds.
+
 tinkerglass is based on two AGPL-3.0 projects by grom-labs and keeps their notices:
 
 -------------------------------------------------------------------------------
