@@ -16,7 +16,6 @@ enum { BG_STOCK = -1, BG_MINE = -2 };    /* else a preset: an index into BG_PRES
 /* The shipped presets, in the order of mod.json's options; 0 is the default. A preset's
  * picture is assets/<slug>.jpg (1920x1080 JPEG), also shown in the web app. */
 static const struct { const char *name, *slug; } BG_PRESETS[] = {
-    { "Sharkskin", "sharkskin" },     { "Sharkskin 3D", "sharkskin3d" },
     { "tinkerglass", "tinkerglass" }, { "Aurora", "aurora" },
     { "Stars", "stars" },             { "Contours", "contours" },
 };
