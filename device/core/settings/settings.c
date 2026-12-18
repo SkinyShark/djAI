@@ -542,6 +542,16 @@ static int analog_on(void) {
 static void hidden_flag(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, PICTURE_HIDDEN); }
 static int picture_hidden(void) { char p[TGC_PATH_MAX]; hidden_flag(p, sizeof p); return access(p, F_OK) == 0; }
 
+/* what the picture really does: 0 shown, 1 going, 2 hidden, 3 coming back (the service takes a second or
+ * two to pause it, and a few to start it again) */
+static int picture_state(void) {
+    char p[TGC_PATH_MAX], b[64];
+    tgc_join(p, sizeof p, TG_PATH_ANALOG_DIR, "analog.status");
+    long n = tgc_read(p, b, sizeof b - 1);
+    int paused = n > 0 && !strncmp(b, "state=paused", 12);
+    return picture_hidden() ? (paused ? 2 : 1) : (paused ? 3 : 0);
+}
+
 static int hold_picture(void) {
     char lockp[TGC_PATH_MAX], flag[TGC_PATH_MAX];
     tgc_join(lockp, sizeof lockp, TG_PATH_ANALOG_DIR, "list.lock");
@@ -733,11 +743,12 @@ static void build_mods(frame_t *f, int tab) {
         if (tab == TAB_FLY && g_mods[i].id && !strcmp(g_mods[i].id, "analog")) first = i;
     if (first >= 0) mod_row(f, first);
     if (tab == TAB_FLY && analog_on()) {
-        int hidden = picture_hidden();
+        static const char *const detail[] = { "The background shows; analog stays on", "Hiding the picture…",
+                                              "The picture is hidden; analog stays on", "The picture is coming back…" };
+        int st = picture_state();
         g_modrow[g_nmodrow++] = ROW_PICTURE;
-        add(f, (tg_ui_item){ .label = hidden ? "Show analog picture" : "Hide analog picture",
-                             .detail = hidden ? "The picture comes back" : "The background shows; analog stays on",
-                             .kind = TG_ITEM_ACTION });
+        add(f, (tg_ui_item){ .label = st == 1 || st == 2 ? "Show analog picture" : "Hide analog picture",
+                             .detail = detail[st], .kind = TG_ITEM_ACTION });
     }
     if (tab == TAB_VIDEO && analog_on()) {
         g_modrow[g_nmodrow++] = ROW_RECORD;
@@ -1055,6 +1066,10 @@ static int refresh_interval(void) {
 
 static int refresh(console_t *c) {
     int changed = refresh_home();
+    static int picture = -1;            /* the Fly page's picture row follows the service */
+    int now = analog_on() ? picture_state() : -1;
+    changed |= now != picture;
+    picture = now;
     changed |= refresh_logs();
     for (int i = 0; i < g_napps; i++) {
         app_t *a = &g_apps[i];

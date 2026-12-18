@@ -20,10 +20,13 @@ typedef struct {
 #define UI_FRAMES 3
 
 /* popup mode: the card the UI shows over itself (core.display), most of the screen */
-#define POP_X 340
-#define POP_Y 70
-#define POP_W 1240
-#define POP_H 940
+#define POP_X 100
+#define POP_Y 30
+#define POP_W 1720
+#define POP_H 1020
+/* djAI look: the card fades into what is behind it over this many px, no edge */
+#define POP_FADE_X 60
+#define POP_FADE_Y 40
 
 struct tg_ui {
     char app[32];

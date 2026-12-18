@@ -278,6 +278,26 @@ static int brand_mark(tg_ui *ui, int x, int y, int size) {
     return w;
 }
 
+/* djAI's window: the card at r, solid inside, fading to nothing over POP_FADE_X/Y at its sides;
+ * returns the inner rectangle where content belongs */
+static void soft_card(tg_ui *ui, int x, int y, int w, int h, uint32_t argb) {
+    unsigned a0 = argb >> 24;
+    for (int dy = 0; dy < h; dy++) {
+        if (y + dy < 0 || y + dy >= TG_UI_H) continue;
+        int ey = dy < h - 1 - dy ? dy : h - 1 - dy;
+        float fy = ey >= POP_FADE_Y ? 1.0f : (ey + 0.5f) / POP_FADE_Y;
+        uint32_t *row = ui->px + (size_t)(y + dy) * TG_UI_W;
+        for (int dx = 0; dx < w; dx++) {
+            if (x + dx < 0 || x + dx >= TG_UI_W) continue;
+            int ex = dx < w - 1 - dx ? dx : w - 1 - dx;
+            float fx = ex >= POP_FADE_X ? 1.0f : (ex + 0.5f) / POP_FADE_X;
+            float f = fx * fy;
+            f = f * f * (3 - 2 * f);                 /* smooth, no visible line where the fade ends */
+            row[x + dx] = ((uint32_t)(a0 * f + 0.5f) << 24) | (argb & 0xffffffu);
+        }
+    }
+}
+
 /* djAI's bar: a band with both ends slanted like a gill, the top `lean` px right of the foot */
 static void slant(tg_ui *ui, int x, int y, int w, int h, uint32_t argb) {
     int lean = h / 4;
@@ -298,7 +318,7 @@ static void slant(tg_ui *ui, int x, int y, int w, int h, uint32_t argb) {
 
 /* popup card: opaque (only its rounded corners let the UI show); the edge is the accent
  * at 23 % over the card, mixed in advance */
-#define C_CARD       0xff040607u
+#define C_CARD       0xf0040607u   /* a touch see-through, as djAI's window */
 #define C_CARD_EDGE  0xff1c221du
 #define CARD_R       14
 
@@ -306,7 +326,7 @@ void tg_ui_message(tg_ui *ui, const char *title, const char *text) {
     ui_state_message(ui, title, text);
     if (ui->popup) {
         memset(ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4);
-        tg_ui_rect(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, CARD_R, C_CARD);
+        soft_card(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, C_CARD);
     } else {
         tg_ui_gradient(ui, C_BG_TOP, C_BG_BOTTOM);
     }
@@ -878,7 +898,10 @@ void tg_ui_pane(tg_ui *ui, const tg_ui_screen *s) {
     pane_text(s);
 #endif
     memset(ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4);
-    tg_ui_rect(ui, c.x, c.y, c.w, c.h, CARD_R, C_CARD);
+    if (ui->popup) {
+        soft_card(ui, c.x, c.y, c.w, c.h, C_CARD);
+        c = (pb){ c.x + POP_FADE_X, c.y + POP_FADE_Y, c.w - 2 * POP_FADE_X, c.h - 2 * POP_FADE_Y };
+    } else tg_ui_rect(ui, c.x, c.y, c.w, c.h, CARD_R, C_CARD);
     pb rail = { c.x + PAD, c.y + PAD, RAIL_W, c.h - 2 * PAD };
     int px = rail.x + rail.w + PANE_GAP;
     int pw = c.x + c.w - PAD - px;
