@@ -42,11 +42,12 @@
  *    The GUI stays visible around it; the buttons are kept from
  *    the UI as with the GUI-hide lease. The view goes when the lock does.
  *    A new popup slides in from the right edge (slide.h, limits.popup_slide_ms).
- *  - Console key: LEFT on the home screen (the UI's focus on its OSD view, the
- *    gate DJI's own cursor keys use) is kept from the UI and starts the
- *    console (core.settings) through a launch request; with a popup, a lease that
- *    takes LEFT (a hidden GUI, or LEFT among the claimed keys) or anything else of
- *    the UI open, LEFT is the UI's as before.
+ *  - Console key: UP held for CONSOLE_HOLD_MS on the home screen (the UI's focus on
+ *    its OSD view, the gate DJI's own cursor keys use) starts the console
+ *    (core.settings) through a launch request, also over a lease that claims UP
+ *    (analog's picture: a short UP stays its quick bar). Where UP is nobody's it is
+ *    kept from the UI; with a popup, a hidden GUI or anything else of the UI open,
+ *    UP is the UI's as before.
  *  - The overlay card: one mod's always-on picture (e.g. analog's reception HUD), in
  *    run/display/overlay (tg_popup.h) while it holds flock(LOCK_EX) on
  *    run/display/overlay.lock. A disabled group in the UI's root, as the status
@@ -110,6 +111,8 @@ static volatile int g_ui_busy;       /* the UI shows something that takes the bu
 static volatile int g_ui_home;       /* the UI's focus is on its OSD view: the home screen (UI thread) */
 static volatile int g_console_want;  /* the console key was pressed on the home screen; the worker asks */
 static volatile int g_console_key;   /* setting "console_key" */
+static volatile long g_up_since;     /* monotonic ms UP went down where it may open the console; 0: not held */
+#define CONSOLE_HOLD_MS 600
 #define MAX_CLAIM 6
 static unsigned g_claim[MAX_CLAIM];  /* the lease's keys, kept from a shown UI while it is not busy */
 static volatile int g_nclaim;
@@ -282,12 +285,18 @@ static ssize_t ui_read(int fd, void *buf, size_t count) {
         /* the console key, only where the UI itself would ignore it (see ui_tick) and LEFT is nobody's
          * else: not behind a popup or a hidden GUI, not among a shown GUI's claimed keys (analog's
          * lease shows the GUI and claims only UP) */
-        unsigned trigger = __atomic_load_n(&g_console_key, __ATOMIC_RELAXED) &&
-                           !kf_watched(TG_KEY_LEFT_CODE, drop, ndrop) &&
-                           __atomic_load_n(&g_ui_home, __ATOMIC_RELAXED) ? TG_KEY_LEFT_CODE : 0;
-        int fired = 0;
-        size_t n = kf_filter(&g_kf, (struct input_event *)buf, in, drop, ndrop, g_kf_codes, ncodes, trigger, &fired);
-        if (fired) __atomic_store_n(&g_console_want, 1, __ATOMIC_RELAXED);
+        int may_open = __atomic_load_n(&g_console_key, __ATOMIC_RELAXED) &&
+                       __atomic_load_n(&g_ui_home, __ATOMIC_RELAXED) && ndrop < ncodes &&
+                       !__atomic_load_n(&g_ui_busy, __ATOMIC_RELAXED);
+        unsigned trigger = may_open && !kf_watched(TG_KEY_UP_CODE, drop, ndrop) ? TG_KEY_UP_CODE : 0;
+        /* the hold is timed by the worker: UP down starts it, its release ends it */
+        const struct input_event *ev = (const struct input_event *)buf;
+        for (size_t i = 0; i < in; i++) {
+            if (ev[i].type != EV_KEY || ev[i].code != TG_KEY_UP_CODE) continue;
+            if (ev[i].value == 1 && may_open) { long t = mono_ms(); __atomic_store_n(&g_up_since, t ? t : 1, __ATOMIC_RELAXED); }
+            else if (ev[i].value == 0) __atomic_store_n(&g_up_since, 0, __ATOMIC_RELAXED);
+        }
+        size_t n = kf_filter(&g_kf, (struct input_event *)buf, in, drop, ndrop, g_kf_codes, ncodes, trigger, NULL);
         if (n < in) __atomic_fetch_add(&g_kf_dropped, in - n, __ATOMIC_RELAXED);
         if (n) return (ssize_t)(n * sizeof(struct input_event));
         /* only filtered keys: a non-blocking reader is told "nothing yet", a
@@ -1211,6 +1220,9 @@ static void *worker(void *arg) {
         int sample = ++badge_ticks * 20 >= TG_STATUS_BADGE_POLL_MS;
         if (sample) badge_ticks = 0;
         badge_sync(sample);
+        long up = __atomic_load_n(&g_up_since, __ATOMIC_RELAXED);
+        if (up && mono_ms() - up >= CONSOLE_HOLD_MS && __atomic_exchange_n(&g_up_since, 0, __ATOMIC_RELAXED))
+            __atomic_store_n(&g_console_want, 1, __ATOMIC_RELAXED);
         if (__atomic_exchange_n(&g_console_want, 0, __ATOMIC_RELAXED)) {
             /* a press on the goggles: core.menu starts it with TG_LAUNCHED_BY=menu, as a tap */
             static const char line[] = "core.settings --console-key\n";

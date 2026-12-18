@@ -9,6 +9,6 @@
   "config": {
     "status_icons": { "type": "enum", "label": "Status icons", "default": "all", "options": ["all", "active", "off"], "live": true, "help": "The status pills mods declare, on the goggles' screen next to DJI's own readouts. all: every pill, coloured when on and muted grey when off. active: only those that are on. off: none." },
     "double_tap": { "type": "bool", "label": "Double tap opens Real View", "default": true, "live": true, "help": "DJI's double tap on the goggles opens the front cameras' Real View. Off: a double tap no longer opens it; one while Real View is open still closes it." },
-    "console_key": { "type": "bool", "label": "Joystick left opens tinkerglass", "default": true, "live": true, "help": "On the home screen, push the joystick left to open this console. Left in DJI's menus, panels and dialogs stays DJI's." }
+    "console_key": { "type": "bool", "label": "Hold the joystick up to open the menu", "default": true, "live": true, "help": "On the home screen and over the analog picture, hold the joystick up for 0.6 s to open this menu. Up in DJI's menus, panels and dialogs stays DJI's." }
   }
 }

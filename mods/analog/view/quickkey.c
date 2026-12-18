@@ -30,6 +30,7 @@
 
 #define QUICK_ENTRY "analog.1"          /* mod.json's second menu entry (hidden): the quick bar */
 #define AGAIN_MS 800                    /* one press, one bar: the menu takes ~100 ms to start it */
+#define HOLD_MS 600                     /* held this long, UP opens the menu (core.display), not the bar */
 
 static pthread_t g_thread;
 static volatile int g_run, g_started;
@@ -79,16 +80,21 @@ static void *watch(void *arg)
     snprintf(dev, sizeof dev, "/dev/input/%s", TG_KEY_UP_DEV);
     int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { fprintf(stderr, "quickkey: %s: %s\n", dev, strerror(errno)); return NULL; }
-    long long last = 0;
+    long long last = 0, down = 0;
     while (g_run) {
         struct pollfd p = { fd, POLLIN, 0 };
         if (poll(&p, 1, 200) <= 0) continue;
         struct input_event ev[16];
         ssize_t n = read(fd, ev, sizeof ev);
         for (ssize_t i = 0; i < n / (ssize_t)sizeof ev[0]; i++) {
-            if (ev[i].type != EV_KEY || ev[i].code != TG_KEY_UP_CODE || ev[i].value != 1) continue;
+            if (ev[i].type != EV_KEY || ev[i].code != TG_KEY_UP_CODE) continue;
             long long now = mono_ms();
-            if (now - last < AGAIN_MS || buttons_taken()) continue;
+            /* the bar opens when a short press ends; a long one is the menu's */
+            if (ev[i].value == 1) { down = buttons_taken() ? 0 : now; continue; }
+            if (ev[i].value != 0 || !down) continue;
+            long long held = now - down;
+            down = 0;
+            if (held >= HOLD_MS || now - last < AGAIN_MS || buttons_taken()) continue;
             last = now;
             open_bar();
         }
