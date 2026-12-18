@@ -307,7 +307,6 @@ void tg_ui_message(tg_ui *ui, const char *title, const char *text) {
     if (ui->popup) {
         memset(ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4);
         tg_ui_rect(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, CARD_R, C_CARD);
-        tg_ui_outline(ui, ui->pop_x, ui->pop_y, ui->pop_w, ui->pop_h, CARD_R, 2, C_CARD_EDGE);
     } else {
         tg_ui_gradient(ui, C_BG_TOP, C_BG_BOTTOM);
     }
@@ -880,7 +879,6 @@ void tg_ui_pane(tg_ui *ui, const tg_ui_screen *s) {
 #endif
     memset(ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4);
     tg_ui_rect(ui, c.x, c.y, c.w, c.h, CARD_R, C_CARD);
-    tg_ui_outline(ui, c.x, c.y, c.w, c.h, CARD_R, 2, C_CARD_EDGE);
     pb rail = { c.x + PAD, c.y + PAD, RAIL_W, c.h - 2 * PAD };
     int px = rail.x + rail.w + PANE_GAP;
     int pw = c.x + c.w - PAD - px;
