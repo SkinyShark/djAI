@@ -1040,7 +1040,6 @@ int tg_ui_dialog(tg_ui *ui, const char *title, const char *text, const char *ok,
     for (;;) {
         restore(ui, base, box);
         tg_ui_rect(ui, x, y, w, h, 32, C_CARD);
-        tg_ui_outline(ui, x, y, w, h, 32, 2, danger ? 0x99ff6b6bu : C_CARD_EDGE);
         tg_ui_text(ui, TG_FONT_STRONG, x + 40, y + 30, title, C_TEXT);
         if (text) {
             char lines[3][160];
@@ -1147,7 +1146,6 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
     for (;;) {
         restore(ui, base, box);
         tg_ui_rect(ui, x, y, w, h, 32, C_CARD);
-        tg_ui_outline(ui, x, y, w, h, 32, 2, level == 2 ? 0x99ff6b6bu : C_CARD_EDGE);
         text_fit(ui, TG_FONT_STRONG, x + pad, y + 30, title, w - 2 * pad, tc);
         tg_ui_rect(ui, x + pad, y + 92, w - 2 * pad, 1, 0, C_LINE);
         for (int i = 0; i < vis && first + i < n; i++) {
@@ -1202,7 +1200,6 @@ int tg_ui_dropdown(tg_ui *ui, const char *title, const char *const *options, int
         if (sel >= start + vis) start = sel - vis + 1;
         restore(ui, base, box);
         tg_ui_rect(ui, x, y, w, h, 24, C_CARD);
-        tg_ui_outline(ui, x, y, w, h, 24, 2, C_CARD_EDGE);
         text_fit(ui, TG_FONT_SMALL, x + 22, y + 12, title, w - 44, C_ACCENT);
         for (int j = 0; j < vis && start + j < n; j++) {
             int i = start + j, oy = y + 16 + 37 + j * rowh;
