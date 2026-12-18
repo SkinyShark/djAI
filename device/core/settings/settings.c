@@ -519,6 +519,32 @@ static int mod_tab(const modset_t *m) {
     return TAB_PICTURE;
 }
 
+/* Back to DJI O4 on the Fly page while analog is on: what the analog mod does when an aircraft is chosen
+ * (entry.c): "set-mode digital" for its service, mode=0 in its conf; the picture goes, the home shows */
+#include "../../../mods/analog/files_lock.h"
+#define ROW_LEAVE (-1)
+static int analog_on(void) {
+    char p[TGC_PATH_MAX], b[2048];
+    tgc_join(p, sizeof p, TG_PATH_ANALOG_DIR, "analog.conf");
+    long n = tgc_read(p, b, sizeof b - 1);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+        if (!strncmp(l, "mode=", 5)) return l[5] == '1';
+    return 0;
+}
+static int leave_analog(void) {
+    char cmd[TGC_PATH_MAX], conf[TGC_PATH_MAX];
+    tgc_join(cmd, sizeof cmd, TG_PATH_ANALOG_DIR, "analog.cmd");
+    tgc_join(conf, sizeof conf, TG_PATH_ANALOG_DIR, "analog.conf");
+    if (cmd_append(cmd, "set-mode digital") != 0) return -1;
+    int lock = files_lock(conf);
+    if (lock < 0) return -1;
+    int rc = files_mode_locked(conf, 0, 1);
+    close(lock);
+    return rc;
+}
+
 /* the rows of a page of mods: which mod each row opens */
 static int g_modrow[MAX_MODS], g_nmodrow;
 static int mods_on_tab(int tab) {
@@ -650,6 +676,11 @@ static int app_shows_on(const app_t *a) { return a->want >= 0 ? a->want : a->on;
  * way to change anything. */
 static void build_mods(frame_t *f, int tab) {
     g_nmodrow = 0;
+    if (tab == TAB_FLY && analog_on()) {
+        g_modrow[g_nmodrow++] = ROW_LEAVE;
+        add(f, (tg_ui_item){ .label = "Back to DJI O4", .detail = "Leave analog: the picture goes, the home shows",
+                             .kind = TG_ITEM_ACTION });
+    }
     if (!mods_on_tab(tab)) add(f, (tg_ui_item){ .label = "Nothing here yet", .kind = TG_ITEM_NOTE });
     for (int i = 0; i < g_nmods; i++) {
         modset_t *m = &g_mods[i];
@@ -1235,6 +1266,11 @@ static int handle_key(tg_ui *ui, console_t *c, const frame_t *f, int key) {
     if (c->tab == TAB_LOGS) return *sel < log_pills() ? logs_key(ui, *sel) : log_detail(ui, f, *sel);
     if (c->tab <= TAB_MODS_LAST) {
         if (*sel < 0 || *sel >= g_nmodrow) return 0;
+        if (g_modrow[*sel] == ROW_LEAVE) {
+            if (key != TG_UI_OK) return 0;
+            if (leave_analog() < 0) { c->note = "Not done"; c->failed = 1; return 0; }
+            return 1;   /* the console closes: the home is what is wanted */
+        }
         c->page = g_modrow[*sel];
         c->field = 0;
         c->follow = -1;

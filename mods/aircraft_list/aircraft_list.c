@@ -23,6 +23,7 @@
  */
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "tg.h"
 #include "view.h"
@@ -45,6 +46,46 @@ static void *g_ds_ref, *g_ds_vmt;    /* DuStatusMenu::gUavSwitchDataSource */
 static at_fn g_at;
 static get_fn g_get;                 /* OnGetToSetUavType, first definition */
 
+/* only_flown: the list shows only the aircraft the goggles were ever set to (DJI's selected row: the
+ * one chosen or linked last), remembered in data/aircraft_list/flown, one product type per line */
+static volatile unsigned g_flown;    /* bit i: AL_TYPES[i] was selected once */
+static volatile int g_only_flown;
+static char g_flown_path[256];
+
+static unsigned read_flown(void) {
+    unsigned bits = 0;
+    FILE *f = g_flown_path[0] ? fopen(g_flown_path, "r") : NULL;
+    if (!f) return 0;
+    char line[32];
+    while (fgets(line, sizeof line, f)) {
+        int t = atoi(line);
+        for (int i = 0; i < AL_NTYPES; i++) if (AL_TYPES[i] == t) bits |= 1u << i;
+    }
+    fclose(f);
+    return bits;
+}
+
+static void note_flown(int type) {
+    for (int i = 0; i < AL_NTYPES; i++) {
+        if (AL_TYPES[i] != type) continue;
+        unsigned bit = 1u << i;
+        if (__atomic_fetch_or(&g_flown, bit, __ATOMIC_RELAXED) & bit) return;
+        FILE *f = g_flown_path[0] ? fopen(g_flown_path, "a") : NULL;
+        if (f) { fprintf(f, "%d\n", type); fclose(f); }
+        TG_LOG(H, TG_INFO, "aircraft %d remembered as flown", type);
+        return;
+    }
+}
+
+static unsigned effective_hide(void) {
+    unsigned hide = __atomic_load_n(&g_hide, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_only_flown, __ATOMIC_RELAXED)) {
+        unsigned flown = __atomic_load_n(&g_flown, __ATOMIC_RELAXED);
+        if (flown) hide |= ~flown & ((1u << AL_NTYPES) - 1);   /* nothing remembered yet: the list as set */
+    }
+    return hide;
+}
+
 /* The exported wrapper is preloaded into dji_glasses' children too, where tg_mod_init never ran:
  * resolve the real function lazily. */
 #define REAL(var, name) (var ? var : (var = (__typeof__(var))dlsym(RTLD_NEXT, name)))
@@ -61,9 +102,11 @@ static int marked_row(const char *ds) {
 
 static int row_hidden(int row) {
     const char *p = g_auto(g_ds_ref, g_ds_vmt);
-    return p && al_row_hidden((const int *)(p + DS_TABLE), *(const int *)(p + DS_LENGTH),
-                              marked_row(p), *(const int *)(p + DS_SELECTED),
-                              __atomic_load_n(&g_hide, __ATOMIC_RELAXED), row);
+    if (!p) return 0;
+    const int *lut = (const int *)(p + DS_TABLE);
+    int n = *(const int *)(p + DS_LENGTH), sel = *(const int *)(p + DS_SELECTED);
+    if (row == 0 && sel >= 0 && sel < n && n <= AL_LUT_MAX) note_flown(lut[sel]);   /* once per opening of the list */
+    return al_row_hidden(lut, n, marked_row(p), sel, effective_hide(), row);
 }
 
 __attribute__((visibility("default")))
@@ -90,8 +133,14 @@ static void log_hide(unsigned hide) {
     TG_LOG(H, TG_INFO, "%d of %d aircraft hidden", n, AL_NTYPES);
 }
 
+static int read_only_flown(void) {
+    char v[8] = "";
+    return H->cfg_get(NULL, "only_flown", v, sizeof v) > 0 && v[0] == '1';
+}
+
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     if (!(what & TG_CHANGED_CONFIG) || !active()) return;
+    __atomic_store_n(&g_only_flown, read_only_flown(), __ATOMIC_RELAXED);
     unsigned hide = read_hide();
     if (hide == __atomic_load_n(&g_hide, __ATOMIC_RELAXED)) return;
     __atomic_store_n(&g_hide, hide, __ATOMIC_RELAXED);
@@ -109,6 +158,10 @@ int tg_mod_init(const tg_host *host) {
         return 0;   /* harmless: the stock list, not a failed start */
     }
     __atomic_store_n(&g_hide, read_hide(), __ATOMIC_RELAXED);
+    char dir[200];
+    if (H->path(TG_PATH_KIND_DATA, NULL, dir, sizeof dir) > 0) snprintf(g_flown_path, sizeof g_flown_path, "%s/flown", dir);
+    __atomic_store_n(&g_flown, read_flown(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_only_flown, read_only_flown(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
     log_hide(g_hide);
     return 0;

@@ -28,6 +28,13 @@
     }
   },
   "config": {
+    "only_flown": {
+      "type": "bool",
+      "label": "Only aircraft I have flown",
+      "default": true,
+      "live": true,
+      "help": "On: the list shows only the aircraft the goggles were ever set to (remembered on the goggles); the switches below hide more. Off: the switches alone decide."
+    },
     "show_152": {
       "type": "bool",
       "label": "DJI Avata 2",

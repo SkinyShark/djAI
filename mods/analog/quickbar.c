@@ -110,16 +110,17 @@ static void band_step(int *b, int *c, int dir)
 #define BAR_X ((TG_UI_W - BAR_W) / 2)
 #define BAR_Y (TG_UI_H - BAR_H - 36)
 
-#define C_BAR      0xd8101214u
-#define C_BAR_EDGE 0x40ffffffu
-#define C_TILE     0xff1c1f23u
-#define C_TILE_ON  0xff2c3137u
-#define C_FOCUS    0xffffffffu
-#define C_CAPTION  0xff8e969du
-#define C_VALUE    0xffffffffu
-#define C_DIM      0xff5d656cu
-#define C_PENDING  0xffffb020u
-#define C_GOOD     0xff3ec46du
+/* djAI look: one dark band without a frame, every word on it; the chosen tile dimmed lime */
+#define C_BAR      0xf2040607u
+#define C_BAR_EDGE 0x24ffffffu
+#define C_TILE     0x00000000u
+#define C_TILE_ON  0xff4f6b18u
+#define C_FOCUS    0xffc6ff34u
+#define C_CAPTION  0xff99a39bu
+#define C_VALUE    0xfff1f6eeu
+#define C_DIM      0xff4a524cu
+#define C_PENDING  0xffffb347u
+#define C_GOOD     0xffc6ff34u
 
 enum { T_SEARCH, T_BAND, T_CHANNEL, T_FREQ, T_SIGNAL };
 
@@ -280,8 +281,7 @@ static void tile(tg_ui *ui, int i, int focused, const char *caption, const char 
                  uint32_t value_color, int arrows, int shift, uint32_t fill)
 {
     const int x = tile_x(i), y = BAR_Y + PAD;
-    tg_ui_rect(ui, x, y, TILE_W, TILE_H, 18, fill ? fill : focused ? C_TILE_ON : C_TILE);
-    if (focused) tg_ui_outline(ui, x, y, TILE_W, TILE_H, 18, 3, C_FOCUS);
+    if (fill || focused) tg_ui_rect(ui, x, y, TILE_W, TILE_H, 10, fill ? fill : C_TILE_ON);
     const int cw = tg_ui_text_width(ui, TG_FONT_SMALL, caption);
     tg_ui_text(ui, TG_FONT_SMALL, x + (TILE_W - cw) / 2, y + 14, caption, C_CAPTION);
     const int vw = tg_ui_text_width(ui, TG_FONT_TITLE, value);
@@ -301,8 +301,7 @@ static void draw(tg_ui *ui, const state_t *s, int focus, const char *search_note
 {
     uint32_t *px = tg_ui_pixels(ui);
     for (int y = BAR_Y; y < BAR_Y + BAR_H; y++) memset(px + (size_t)y * TG_UI_W + BAR_X, 0, BAR_W * 4);
-    tg_ui_rect(ui, BAR_X, BAR_Y, BAR_W, BAR_H, 28, C_BAR);
-    tg_ui_outline(ui, BAR_X, BAR_Y, BAR_W, BAR_H, 28, 1, C_BAR_EDGE);
+    tg_ui_rect(ui, BAR_X, BAR_Y, BAR_W, BAR_H, 14, C_BAR);
     const int sep = tile_x(T_FREQ) - SEP / 2 - GAP / 2;
     tg_ui_rect(ui, sep - 1, BAR_Y + PAD + 18, 2, TILE_H - 36, 1, C_BAR_EDGE);
 
