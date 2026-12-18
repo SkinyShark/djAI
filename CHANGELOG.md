@@ -4,6 +4,21 @@ What each tinkerglass release changes, and what it adds to the mod SDK and the c
 mod can require them in its manifest's `sdk` and `requires` ([docs/mods.md](docs/mods.md)).
 Newest first.
 
+## djAI 2.0.0 - 2026-12-18
+
+djAI on tinkerglass 0.4.0: the same mods and SDK, with djAI's look and these changes.
+
+- Menu: djAI look (lime on black, Geist type, djAI wordmark), no frame, pages on the left
+  (Fly, Video, Picture, Sound, Look, System, Logs), no home page or live box.
+- Languages: English, Deutsch, Français, Italiano, Español for the menu and every mod's
+  settings (Look > Menu > Language).
+- Menu opens by holding the joystick up; a short up opens the analog quick bar.
+- "Apply changes at once" (off by default): settings wait for Apply instead of changing live.
+- Fly: Analog FPV first; "Hide analog picture" shows the background while analog stays on.
+- Video: Record starts and stops DJI's recording of the analog picture.
+- Aircraft List: only the aircraft the goggles have connected to (remembered).
+- Background: Sharkskin and Sharkskin 3D, Sharkskin by default.
+
 ## 0.4.0 - 2026-12-14
 
 ### Added
