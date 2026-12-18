@@ -141,6 +141,7 @@ static int read_only_flown(void) {
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     if (!(what & TG_CHANGED_CONFIG) || !active()) return;
     __atomic_store_n(&g_only_flown, read_only_flown(), __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_flown, read_flown(), __ATOMIC_RELAXED);
     unsigned hide = read_hide();
     if (hide == __atomic_load_n(&g_hide, __ATOMIC_RELAXED)) return;
     __atomic_store_n(&g_hide, hide, __ATOMIC_RELAXED);
